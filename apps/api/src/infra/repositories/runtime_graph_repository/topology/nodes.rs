@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use super::super::query_fragments::{
     admitted_runtime_graph_bulk_nodes_query, admitted_runtime_graph_nodes_query,
-    bulk_current_graph_target_bodies, current_graph_target, runtime_graph_node_columns,
+    current_graph_target, current_node_sources, runtime_graph_node_columns,
     runtime_graph_nodes_by_ids_or_document_type_select_query,
 };
 use super::super::types::{RuntimeGraphNodeRow, RuntimeGraphQueryNodeRow};
@@ -155,7 +155,8 @@ pub async fn list_runtime_graph_query_nodes_by_ids_or_document_type(
     projection_version: i64,
     admitted_ids: &[Uuid],
 ) -> Result<Vec<RuntimeGraphQueryNodeRow>, sqlx::Error> {
-    sqlx::query_as::<_, RuntimeGraphQueryNodeRow>(sqlx::AssertSqlSafe(
+    let mut tx = begin_topology_scan_tx(pool).await?;
+    let rows = sqlx::query_as::<_, RuntimeGraphQueryNodeRow>(sqlx::AssertSqlSafe(
         runtime_graph_nodes_by_ids_or_document_type_select_query(
             "node.id, node.library_id, node.canonical_key, node.label, node.node_type,
              node.aliases_json, node.summary, node.support_count, node.projection_version,
@@ -165,8 +166,10 @@ pub async fn list_runtime_graph_query_nodes_by_ids_or_document_type(
     .bind(library_id)
     .bind(projection_version)
     .bind(admitted_ids)
-    .fetch_all(pool)
-    .await
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows)
 }
 
 /// Fetches slim node rows for all admitted nodes in one projection version.
@@ -225,22 +228,9 @@ pub async fn list_runtime_graph_topology_nodes_by_ids_or_document_type(
     admitted_ids: &[Uuid],
 ) -> Result<Vec<RuntimeGraphTopologyNodeRow>, sqlx::Error> {
     let mut tx = begin_topology_scan_tx(pool).await?;
-    let rows = sqlx::query_as::<_, RuntimeGraphTopologyNodeRow>(concat!(
-        "with admitted_id_set as materialized (
-            select distinct id from unnest($3::uuid[]) as id
-         ), candidates as materialized (
-            select node.id
-            from runtime_graph_node node
-            left join admitted_id_set aid on aid.id = node.id
-            where node.library_id = $1 and node.projection_version = $2
-              and (node.node_type = 'document' or aid.id is not null)
-         ), ",
-        bulk_current_graph_target_bodies!(
-            "node",
-            "",
-            "join candidates cand on cand.id = e.target_id"
-        ),
-        " select node.id, node.canonical_key, node.label, node.node_type, node.aliases_json,
+    let query = format!(
+        "with {}
+         select node.id, node.canonical_key, node.label, node.node_type, node.aliases_json,
              node.summary, node.support_count,
              node.metadata_json->'document_id' as document_id_json,
              node.metadata_json->'sub_type' as sub_type_json,
@@ -248,15 +238,18 @@ pub async fn list_runtime_graph_topology_nodes_by_ids_or_document_type(
              node.metadata_json->'entity_state' as entity_state_json,
              node.metadata_json->'relation_state' as relation_state_json
          from runtime_graph_node as node
-         join admitted on admitted.target_id = node.id
+         join admitted_n on admitted_n.target_id = node.id
          where node.library_id = $1 and node.projection_version = $2
-         order by node.node_type asc, node.label asc, node.created_at asc, node.id asc"
-    ))
-    .bind(library_id)
-    .bind(projection_version)
-    .bind(admitted_ids)
-    .fetch_all(&mut *tx)
-    .await?;
+           and (node.node_type = 'document' or node.id in (select id from unnest($3::uuid[]) as id))
+         order by node.node_type asc, node.label asc, node.created_at asc, node.id asc",
+        current_node_sources(),
+    );
+    let rows = sqlx::query_as::<_, RuntimeGraphTopologyNodeRow>(sqlx::AssertSqlSafe(query))
+        .bind(library_id)
+        .bind(projection_version)
+        .bind(admitted_ids)
+        .fetch_all(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(rows)
 }

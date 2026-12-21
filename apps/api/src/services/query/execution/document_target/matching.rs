@@ -6,13 +6,9 @@ use super::{BTreeSet, HashMap, LiteralKind, QueryIR, QueryScope, Uuid, current_q
 pub(super) const DOMINANT_DOCUMENT_SCORE_MULTIPLIER: f32 = 1.2;
 pub(super) const COMPARISON_DOCUMENT_TARGET_MIN_TOKENS: usize = 2;
 pub(super) const COMPARISON_DOCUMENT_TARGET_EXTRA_TOKEN_LIMIT: usize = 2;
-const EXPLICIT_DOCUMENT_REFERENCE_EXTENSIONS: &[&str] = &[
-    "md", "txt", "pdf", "docx", "csv", "tsv", "xls", "xlsx", "xlsb", "ods", "pptx", "png", "jpg",
-    "jpeg",
-];
 pub(super) const KNOWN_DOCUMENT_LABEL_EXTENSIONS: &[&str] = &[
-    "md", "txt", "pdf", "docx", "csv", "tsv", "xls", "xlsx", "xlsb", "ods", "pptx", "png", "jpg",
-    "jpeg",
+    "md", "txt", "pdf", "docx", "odt", "csv", "tsv", "xls", "xlsx", "xlsb", "ods", "pptx", "png",
+    "jpg", "jpeg",
 ];
 
 #[derive(Debug, Clone)]
@@ -289,7 +285,7 @@ fn explicit_document_format_markers(
     normalized_question
         .split_whitespace()
         .filter_map(|token| {
-            EXPLICIT_DOCUMENT_REFERENCE_EXTENSIONS.iter().find_map(|extension| {
+            KNOWN_DOCUMENT_LABEL_EXTENSIONS.iter().find_map(|extension| {
                 (*extension == token).then_some(*extension).and_then(|extension| {
                     values
                         .iter()
@@ -542,7 +538,7 @@ pub(crate) fn explicit_document_reference_literals(question: &str) -> Vec<String
             if stem.is_empty() {
                 return None;
             }
-            EXPLICIT_DOCUMENT_REFERENCE_EXTENSIONS.contains(&extension).then(|| token.to_string())
+            KNOWN_DOCUMENT_LABEL_EXTENSIONS.contains(&extension).then(|| token.to_string())
         })
         .filter(|token| seen.insert(token.clone()))
         .collect()

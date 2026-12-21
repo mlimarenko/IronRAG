@@ -70,32 +70,6 @@ where
     .await
 }
 
-pub async fn supersede_runtime_graph_summaries_for_target_with_executor<'e, E>(
-    executor: E,
-    library_id: Uuid,
-    target_kind: &str,
-    target_id: Uuid,
-    keep_source_truth_version: i64,
-) -> Result<u64, sqlx::Error>
-where
-    E: Executor<'e, Database = Postgres>,
-{
-    sqlx::query(
-        "delete from runtime_graph_\u{63}anonical_summary
-         where library_id = $1
-           and target_kind = $2
-           and target_id = $3
-           and source_truth_version <> $4",
-    )
-    .bind(library_id)
-    .bind(target_kind)
-    .bind(target_id)
-    .bind(keep_source_truth_version)
-    .execute(executor)
-    .await
-    .map(|result| result.rows_affected())
-}
-
 pub async fn supersede_runtime_graph_summaries_for_library_with_executor<'e, E>(
     executor: E,
     library_id: Uuid,

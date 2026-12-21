@@ -73,7 +73,7 @@ COPY --from=build-inputs /workspace/ ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,id=ironrag-cargo-git,sharing=locked \
     mkdir -p apps/api/src/bin/ironrag_extract apps/api/src/bin/ironrag_maintenance \
-        apps/api/benchmarks/grounded_query/lexical_replay crates/contracts/src \
+        crates/contracts/src \
  && printf 'fn main() {}\n' > apps/api/build.rs \
  && : > apps/api/src/lib.rs \
  && printf 'fn main() {}\n' > apps/api/src/main.rs \
@@ -81,7 +81,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sha
  && printf 'fn main() {}\n' > apps/api/src/bin/ironrag_cli.rs \
  && printf 'fn main() {}\n' > apps/api/src/bin/emit_openapi.rs \
  && printf 'fn main() {}\n' > apps/api/src/bin/ironrag_maintenance/main.rs \
- && printf 'fn main() {}\n' > apps/api/benchmarks/grounded_query/lexical_replay/main.rs \
  && : > crates/contracts/src/lib.rs \
  && cargo build --locked --release -p ironrag-backend \
       $(if [ -n "${CARGO_FEATURES}" ]; then echo "--features ${CARGO_FEATURES}"; fi) \
@@ -146,13 +145,15 @@ ADD --checksum=sha256:7789bf0b2338b781de388d83d7c473f9386c9ef638af110b5c1b3d1deb
 FROM debian:trixie-slim AS runtime
 WORKDIR /app
 COPY --from=sqlite-package /out/libsqlite3-0.deb /tmp/libsqlite3-0.deb
-# Minimum trixie-security fixes for CVE-2026-124851 and CVE-2026-136270.
+# Minimum trixie-security fixes for CVE-2026-124851, CVE-2026-136270 and CVE-2026-150246.
 RUN apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         adduser ca-certificates libssl3t64 libstdc++6 util-linux procps \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge "1.5.7+dfsg-1+deb13u1" \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc-bin)" ge "2.41-12+deb13u6" \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc6)" ge "2.41-12+deb13u6" \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' login.defs)" ge "1:4.17.5-0+deb13u1" \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' passwd)" ge "1:4.17.5-0+deb13u1" \
     && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Source)" = "sqlite3" \
     && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Version)" = "3.54.1-2" \
     && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Architecture)" = amd64 \

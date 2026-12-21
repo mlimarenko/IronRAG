@@ -112,6 +112,31 @@ pub trait RuntimeTask: Send + Sync + 'static {
     fn policy_failure(reason_code: &str, reason_summary_redacted: &str) -> Self::Failure;
 }
 
-pub trait StructuredRuntimeTask: RuntimeTask {}
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
 
-pub trait TextRuntimeTask: RuntimeTask {}
+    use crate::{
+        agent_runtime::{
+            task::RuntimeTaskRequest,
+            tasks::query_answer::{QueryAnswerTask, QueryAnswerTaskInput},
+        },
+        domains::agent_runtime::{RuntimeExecutionOwner, RuntimeSurfaceKind},
+    };
+
+    #[test]
+    fn text_runtime_request_preserves_surface_override() {
+        let request = RuntimeTaskRequest::<QueryAnswerTask>::new(
+            QueryAnswerTaskInput {
+                query_execution_id: Uuid::from_u128(1),
+                question: "Which documents are available?".to_string(),
+                prompt_history_text: None,
+                grounded_context_text: String::new(),
+            },
+            RuntimeExecutionOwner::query_execution(Uuid::from_u128(2)),
+        )
+        .with_surface_kind(RuntimeSurfaceKind::Ui);
+
+        assert_eq!(request.surface_kind_override, Some(RuntimeSurfaceKind::Ui));
+    }
+}

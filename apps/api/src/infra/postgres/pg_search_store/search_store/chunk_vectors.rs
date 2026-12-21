@@ -6,15 +6,6 @@ impl PgSearchStore {
         Ok(())
     }
 
-    pub(super) async fn ensure_chunk_vector_lane_for_library_impl(
-        &self,
-        dim: u64,
-        _library_id: Uuid,
-    ) -> anyhow::Result<()> {
-        self.ensure_chunk_vector_relation(dim).await?;
-        Ok(())
-    }
-
     pub(super) async fn upsert_chunk_vector_impl(
         &self,
         row: &KnowledgeChunkVectorRow,

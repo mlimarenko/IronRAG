@@ -463,6 +463,11 @@ dependencies:
     maxConnections: 100
     sharedBuffers: 128MB
     workMem: 4MB
+    maxWalSize: 1GB
+    effectiveCacheSize: 4GB
+    walBuffers: 16MB
+    walCompression: "off"
+    checkpointTimeout: 5min
     image:
       repository: pgvector/pgvector
       tag: 0.8.7-pg19-bookworm

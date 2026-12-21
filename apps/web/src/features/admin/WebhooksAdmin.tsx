@@ -1,5 +1,5 @@
 import { CheckboxGroup, Field, Select, TextField } from '@/components/ui'
-import { useId, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useId, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   Building2,
@@ -77,6 +77,264 @@ const WEBHOOK_STATUS_LABEL_KEY: Readonly<Record<WebhookStatus, string>> = {
   paused: 'common.paused',
 }
 
+function WebhookLibraryField({
+  picker,
+  libraryId,
+  selectable,
+  missingLibrary,
+  invalidLibrary,
+  onBlur,
+  onChange,
+}: Readonly<{
+  picker: ReturnType<typeof useLibraryPicker>
+  libraryId: string
+  selectable: boolean
+  missingLibrary: boolean
+  invalidLibrary: boolean
+  onBlur: () => void
+  onChange: (libraryId: string) => void
+}>) {
+  const { t } = useTranslation()
+  if (picker.failed) {
+    return (
+      <ErrorState
+        title={t('admin.libraries.loadFailed')}
+        onRetry={() => void picker.query.refetch()}
+        retrying={picker.query.isFetching}
+      />
+    )
+  }
+  if (!picker.complete) return <LoadingState />
+  const error = missingLibrary
+    ? t('admin.access.libraryUnavailable')
+    : invalidLibrary && t('admin.webhooks.libraryRequired')
+  return (
+    <Field label={t('common.library')} required error={error}>
+      {(control) => (
+        <Select
+          {...control}
+          value={selectable ? libraryId : ''}
+          disabled={!picker.options.length}
+          pending={picker.query.isFetching}
+          placeholder={
+            picker.options.length ? t('admin.webhooks.selectLibrary') : t('shell.noLibraries')
+          }
+          options={picker.options}
+          onBlur={onBlur}
+          onValueChange={onChange}
+        />
+      )}
+    </Field>
+  )
+}
+
+function WebhookCustomHeadersFieldset({
+  editing,
+  headers,
+  invalidHeaders,
+  headersErrorId,
+  addHeader,
+  onVisit,
+  onUpdateField,
+  onDelete,
+  onAdd,
+}: Readonly<{
+  editing: boolean
+  headers: WebhookForm['customHeaders']
+  invalidHeaders: boolean
+  headersErrorId: string
+  addHeader: RefObject<HTMLButtonElement | null>
+  onVisit: () => void
+  onUpdateField: (id: string, field: 'name' | 'value', value: string) => void
+  onDelete: (id: string) => void
+  onAdd: () => void
+}>) {
+  const { t } = useTranslation()
+  return (
+    <fieldset
+      className="field--wide field-group"
+      aria-describedby={invalidHeaders ? headersErrorId : undefined}
+    >
+      <legend>{t('admin.customHeaders')}</legend>
+      {editing && (
+        <div className="pui-field__description">{t('admin.webhooks.writeOnlyHeaders')}</div>
+      )}
+      {headers.map((header) => (
+        <div
+          className="header-editor"
+          key={header.id}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) onVisit()
+          }}
+        >
+          {(['name', 'value'] as const).map((field) => (
+            <TextField
+              key={field}
+              label={
+                field === 'name' ? t('admin.webhooks.headerName') : t('admin.webhooks.headerValue')
+              }
+              value={header[field]}
+              autoFocus={field === 'name'}
+              autoComplete="off"
+              aria-invalid={invalidHeaders && !header[field].trim()}
+              onChange={(event) => onUpdateField(header.id, field, event.target.value)}
+            />
+          ))}
+          <Button
+            size="sm"
+            onClick={() => {
+              onDelete(header.id)
+              addHeader.current?.focus()
+            }}
+          >
+            {t('common.delete')}
+          </Button>
+        </div>
+      ))}
+      <Button ref={addHeader} size="sm" disabled={headers.length >= 32} onClick={onAdd}>
+        <Plus size={13} />
+        {t('admin.webhooks.addHeader')}
+      </Button>
+      {invalidHeaders && (
+        <div className="pui-field__error" role="alert" id={headersErrorId}>
+          {t('admin.webhooks.headersInvalid')}
+        </div>
+      )}
+    </fieldset>
+  )
+}
+
+function isWebhookFormChanged(editing: boolean, form: WebhookForm, initialForm: WebhookForm) {
+  if (!editing) return true
+  return (
+    form.displayName.trim() !== initialForm.displayName ||
+    form.targetUrl !== initialForm.targetUrl ||
+    form.active !== initialForm.active ||
+    form.eventTypes.length !== initialForm.eventTypes.length ||
+    form.eventTypes.some((event) => !initialForm.eventTypes.includes(event)) ||
+    Boolean(form.secret || form.customHeaders.length)
+  )
+}
+
+function buildWebhookInitialForm(
+  subscription: ReturnType<typeof useWebhookDetail>['data'],
+): WebhookForm {
+  if (!subscription) return emptyWebhookForm()
+  return {
+    ...emptyWebhookForm(),
+    active: subscription.active,
+    displayName: subscription.displayName,
+    eventTypes: subscription.eventTypes,
+    libraryId: subscription.libraryId ?? '',
+    scope: subscription.libraryId ? 'library' : 'workspace',
+    targetUrl: subscription.targetUrl,
+  }
+}
+
+function buildUpdateWebhookBody(
+  form: WebhookForm,
+  headers: Record<string, string> | undefined,
+): UpdateSubscriptionRequest {
+  return {
+    active: form.active,
+    displayName: form.displayName.trim(),
+    eventTypes: form.eventTypes,
+    targetUrl: form.targetUrl,
+    ...(form.secret ? { secret: form.secret } : {}),
+    ...(headers ? { customHeaders: headers } : {}),
+  }
+}
+
+function buildCreateWebhookBody(
+  form: WebhookForm,
+  headers: Record<string, string> | undefined,
+): CreateSubscriptionRequest {
+  return {
+    displayName: form.displayName.trim(),
+    targetUrl: form.targetUrl,
+    eventTypes: form.eventTypes,
+    secret: form.secret,
+    ...(form.scope === 'library' ? { libraryId: form.libraryId } : {}),
+    ...(headers ? { customHeaders: headers } : {}),
+  }
+}
+
+function WebhookEditorFooter({
+  editing,
+  formId,
+  isError,
+  onClose,
+  pending,
+  valid,
+}: Readonly<{
+  editing: boolean
+  formId: string
+  isError: boolean
+  onClose: () => void
+  pending: boolean
+  valid: boolean
+}>) {
+  const { t } = useTranslation()
+  return (
+    <>
+      {isError && (
+        <span className="pui-field__error basis-full" role="alert">
+          {t(editing ? 'admin.webhooks.updateFailed' : 'admin.webhooks.createFailed')}
+        </span>
+      )}
+      <Button disabled={pending} onClick={onClose}>
+        {t('common.cancel')}
+      </Button>
+      <Button
+        type="submit"
+        form={formId}
+        variant="default"
+        disabled={!valid}
+        aria-disabled={pending}
+        aria-busy={pending}
+      >
+        {pending ? t('admin.saving') : t('common.save')}
+      </Button>
+    </>
+  )
+}
+
+function WebhookScopeField({
+  editing,
+  form,
+  libraries,
+  onScopeChange,
+}: Readonly<{
+  editing: boolean
+  form: WebhookForm
+  libraries: ReadonlyArray<{ id: string; name: string }>
+  onScopeChange: (scope: WebhookForm['scope']) => void
+}>) {
+  const { t } = useTranslation()
+  if (editing) {
+    const scopeValue =
+      form.scope === 'library'
+        ? (libraries.find(({ id }) => id === form.libraryId)?.name ?? t('common.library'))
+        : t('admin.webhooks.entireWorkspace')
+    return <TextField readOnly label={t('common.scope')} value={scopeValue} />
+  }
+  return (
+    <Field label={t('common.scope')}>
+      {(control) => (
+        <Select<WebhookForm['scope']>
+          {...control}
+          value={form.scope}
+          options={[
+            { value: 'workspace', label: t('admin.webhooks.entireWorkspace') },
+            { value: 'library', label: t('common.library') },
+          ]}
+          onValueChange={onScopeChange}
+        />
+      )}
+    </Field>
+  )
+}
+
 function WebhookEditor({
   fallbackFocus,
   onClose,
@@ -110,19 +368,10 @@ function WebhookEditor({
       editing &&
       (!detailQuery.isSuccess || !detailQuery.isFetchedAfterMount || detailQuery.isPaused),
   })
-  const initialForm = useMemo<WebhookForm>(() => {
-    const subscription = detailQuery.data
-    if (!subscription) return emptyWebhookForm()
-    return {
-      ...emptyWebhookForm(),
-      active: subscription.active,
-      displayName: subscription.displayName,
-      eventTypes: subscription.eventTypes,
-      libraryId: subscription.libraryId ?? '',
-      scope: subscription.libraryId ? 'library' : 'workspace',
-      targetUrl: subscription.targetUrl,
-    }
-  }, [detailQuery.data])
+  const initialForm = useMemo<WebhookForm>(
+    () => buildWebhookInitialForm(detailQuery.data),
+    [detailQuery.data],
+  )
   const form = formDraft ?? initialForm
   const mutation = editing ? updateWebhook : createWebhook
   const updateForm = (update: (current: WebhookForm) => WebhookForm) => {
@@ -131,16 +380,11 @@ function WebhookEditor({
   }
   const pending = mutation.isPending
   const selectable = picker.options.some(({ value }) => value === form.libraryId)
-  const missingLibrary = chooseLibrary && form.libraryId && picker.query.isSuccess && !selectable
+  const missingLibrary = Boolean(
+    chooseLibrary && form.libraryId && picker.query.isSuccess && !selectable,
+  )
   const errors = validateWebhookForm(form, { requireSecret: !editing })
-  const changed =
-    !editing ||
-    form.displayName.trim() !== initialForm.displayName ||
-    form.targetUrl !== initialForm.targetUrl ||
-    form.active !== initialForm.active ||
-    form.eventTypes.length !== initialForm.eventTypes.length ||
-    form.eventTypes.some((event) => !initialForm.eventTypes.includes(event)) ||
-    Boolean(form.secret || form.customHeaders.length)
+  const changed = isWebhookFormChanged(editing, form, initialForm)
   const valid =
     !deleting &&
     detailPhase === 'ready' &&
@@ -148,9 +392,28 @@ function WebhookEditor({
     !Object.keys(errors).length &&
     (!chooseLibrary || (picker.ready && selectable))
   const [visited, setVisited] = useState<Partial<Record<keyof WebhookFormErrors, boolean>>>({})
-  const invalid = (field: keyof WebhookFormErrors) => visited[field] && Boolean(errors[field])
+  const invalid = (field: keyof WebhookFormErrors) => Boolean(visited[field] && errors[field])
   const visit = (field: keyof WebhookFormErrors) =>
     setVisited((seen) => ({ ...seen, [field]: true }))
+  const updateCustomHeaderField = (id: string, field: 'name' | 'value', value: string) =>
+    updateForm((current) => ({
+      ...current,
+      customHeaders: current.customHeaders.map((candidate) =>
+        candidate.id === id ? { ...candidate, [field]: value } : candidate,
+      ),
+    }))
+  const deleteCustomHeader = (id: string) =>
+    updateForm((current) => ({
+      ...current,
+      customHeaders: current.customHeaders.filter((candidate) => candidate.id !== id),
+    }))
+  const addCustomHeader = () => {
+    const id = crypto.randomUUID()
+    updateForm((current) => ({
+      ...current,
+      customHeaders: [...current.customHeaders, { id, name: '', value: '' }],
+    }))
+  }
 
   const save = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -161,26 +424,13 @@ function WebhookEditor({
       onClose()
     }
     if (editing && subscriptionId) {
-      const body: UpdateSubscriptionRequest = {
-        active: form.active,
-        displayName: form.displayName.trim(),
-        eventTypes: form.eventTypes,
-        targetUrl: form.targetUrl,
-        ...(form.secret ? { secret: form.secret } : {}),
-        ...(headers ? { customHeaders: headers } : {}),
-      }
-      updateWebhook.mutate({ subscriptionId, body }, { onSuccess })
+      updateWebhook.mutate(
+        { subscriptionId, body: buildUpdateWebhookBody(form, headers) },
+        { onSuccess },
+      )
       return
     }
-    const body: CreateSubscriptionRequest = {
-      displayName: form.displayName.trim(),
-      targetUrl: form.targetUrl,
-      eventTypes: form.eventTypes,
-      secret: form.secret,
-      ...(form.scope === 'library' ? { libraryId: form.libraryId } : {}),
-      ...(headers ? { customHeaders: headers } : {}),
-    }
-    createWebhook.mutate({ body }, { onSuccess })
+    createWebhook.mutate({ body: buildCreateWebhookBody(form, headers) }, { onSuccess })
   }
 
   if (deleting) {
@@ -204,26 +454,14 @@ function WebhookEditor({
       title={t(editing ? 'admin.webhooks.editAction' : 'admin.webhooks.createAction')}
       wide
       footer={
-        <>
-          {mutation.isError && (
-            <span className="pui-field__error basis-full" role="alert">
-              {t(editing ? 'admin.webhooks.updateFailed' : 'admin.webhooks.createFailed')}
-            </span>
-          )}
-          <Button disabled={pending} onClick={onClose}>
-            {t('common.cancel')}
-          </Button>
-          <Button
-            type="submit"
-            form={formId}
-            variant="default"
-            disabled={!valid}
-            aria-disabled={pending}
-            aria-busy={pending}
-          >
-            {pending ? t('admin.saving') : t('common.save')}
-          </Button>
-        </>
+        <WebhookEditorFooter
+          editing={editing}
+          formId={formId}
+          isError={mutation.isError}
+          onClose={onClose}
+          pending={pending}
+          valid={valid}
+        />
       }
     >
       {detailPhase === 'loading' && <LoadingState />}
@@ -258,72 +496,25 @@ function WebhookEditor({
               updateForm((current) => ({ ...current, targetUrl: event.target.value }))
             }
           />
-          {editing ? (
-            <TextField
-              readOnly
-              label={t('common.scope')}
-              value={
-                form.scope === 'library'
-                  ? (libraries.find(({ id }) => id === form.libraryId)?.name ?? t('common.library'))
-                  : t('admin.webhooks.entireWorkspace')
-              }
+          <WebhookScopeField
+            editing={editing}
+            form={form}
+            libraries={libraries}
+            onScopeChange={(scope) =>
+              updateForm((current) => ({ ...current, scope, libraryId: '' }))
+            }
+          />
+          {chooseLibrary && (
+            <WebhookLibraryField
+              picker={picker}
+              libraryId={form.libraryId}
+              selectable={selectable}
+              missingLibrary={missingLibrary}
+              invalidLibrary={invalid('libraryId')}
+              onBlur={() => visit('libraryId')}
+              onChange={(libraryId) => updateForm((current) => ({ ...current, libraryId }))}
             />
-          ) : (
-            <Field label={t('common.scope')}>
-              {(control) => (
-                <Select<WebhookForm['scope']>
-                  {...control}
-                  value={form.scope}
-                  options={[
-                    { value: 'workspace', label: t('admin.webhooks.entireWorkspace') },
-                    { value: 'library', label: t('common.library') },
-                  ]}
-                  onValueChange={(scope) =>
-                    updateForm((current) => ({ ...current, scope, libraryId: '' }))
-                  }
-                />
-              )}
-            </Field>
           )}
-          {chooseLibrary &&
-            (picker.failed ? (
-              <ErrorState
-                title={t('admin.libraries.loadFailed')}
-                onRetry={() => void picker.query.refetch()}
-                retrying={picker.query.isFetching}
-              />
-            ) : !picker.complete ? (
-              <LoadingState />
-            ) : (
-              <Field
-                label={t('common.library')}
-                required
-                error={
-                  missingLibrary
-                    ? t('admin.access.libraryUnavailable')
-                    : invalid('libraryId') && t('admin.webhooks.libraryRequired')
-                }
-              >
-                {(control) => (
-                  <Select
-                    {...control}
-                    value={selectable ? form.libraryId : ''}
-                    disabled={!picker.options.length}
-                    pending={picker.query.isFetching}
-                    placeholder={
-                      picker.options.length
-                        ? t('admin.webhooks.selectLibrary')
-                        : t('shell.noLibraries')
-                    }
-                    options={picker.options}
-                    onBlur={() => visit('libraryId')}
-                    onValueChange={(libraryId) =>
-                      updateForm((current) => ({ ...current, libraryId }))
-                    }
-                  />
-                )}
-              </Field>
-            ))}
           {editing && (
             <Field label={t('common.status')}>
               {(control) => (
@@ -368,83 +559,17 @@ function WebhookEditor({
               updateForm((current) => ({ ...current, secret: event.target.value }))
             }
           />
-          <fieldset
-            className="field--wide field-group"
-            aria-describedby={invalid('customHeaders') ? headersErrorId : undefined}
-          >
-            <legend>{t('admin.customHeaders')}</legend>
-            {editing && (
-              <div className="pui-field__description">{t('admin.webhooks.writeOnlyHeaders')}</div>
-            )}
-            {form.customHeaders.map((header) => (
-              <div
-                className="header-editor"
-                key={header.id}
-                onBlur={(event) => {
-                  if (!event.currentTarget.contains(event.relatedTarget)) visit('customHeaders')
-                }}
-              >
-                {(['name', 'value'] as const).map((field) => (
-                  <TextField
-                    key={field}
-                    label={
-                      field === 'name'
-                        ? t('admin.webhooks.headerName')
-                        : t('admin.webhooks.headerValue')
-                    }
-                    value={header[field]}
-                    autoFocus={field === 'name'}
-                    autoComplete="off"
-                    aria-invalid={invalid('customHeaders') && !header[field].trim()}
-                    onChange={(event) =>
-                      updateForm((current) => ({
-                        ...current,
-                        customHeaders: current.customHeaders.map((candidate) =>
-                          candidate.id === header.id
-                            ? { ...candidate, [field]: event.target.value }
-                            : candidate,
-                        ),
-                      }))
-                    }
-                  />
-                ))}
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    updateForm((current) => ({
-                      ...current,
-                      customHeaders: current.customHeaders.filter(
-                        (candidate) => candidate.id !== header.id,
-                      ),
-                    }))
-                    addHeader.current?.focus()
-                  }}
-                >
-                  {t('common.delete')}
-                </Button>
-              </div>
-            ))}
-            <Button
-              ref={addHeader}
-              size="sm"
-              disabled={form.customHeaders.length >= 32}
-              onClick={() => {
-                const id = crypto.randomUUID()
-                updateForm((current) => ({
-                  ...current,
-                  customHeaders: [...current.customHeaders, { id, name: '', value: '' }],
-                }))
-              }}
-            >
-              <Plus size={13} />
-              {t('admin.webhooks.addHeader')}
-            </Button>
-            {invalid('customHeaders') && (
-              <div className="pui-field__error" role="alert" id={headersErrorId}>
-                {t('admin.webhooks.headersInvalid')}
-              </div>
-            )}
-          </fieldset>
+          <WebhookCustomHeadersFieldset
+            editing={editing}
+            headers={form.customHeaders}
+            invalidHeaders={invalid('customHeaders')}
+            headersErrorId={headersErrorId}
+            addHeader={addHeader}
+            onVisit={() => visit('customHeaders')}
+            onUpdateField={updateCustomHeaderField}
+            onDelete={deleteCustomHeader}
+            onAdd={addCustomHeader}
+          />
         </form>
       )}
     </Modal>

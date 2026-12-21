@@ -36,7 +36,7 @@ pub async fn search_runtime_graph_nodes_by_query_text(
                  and (
                     lower(n.label) like '%' || trim(word) || '%'
                     or lower(n.node_type) like '%' || trim(word) || '%'
-                    or coalesce(lower(n.summary), '') like '%' || trim(word) || '%'
+                    or lower(coalesce(n.summary, '')) like '%' || trim(word) || '%'
                     or exists (
                         select 1
                         from jsonb_array_elements_text(n.aliases_json) as alias(value)
@@ -119,18 +119,20 @@ pub async fn search_admitted_runtime_graph_entities_by_query_text(
          where n.library_id = $1
            and n.projection_version = $2
            and n.node_type <> 'document'
+           and n.summary is not null
+           and btrim(n.summary) <> ''
            and not (n.id = any($5::uuid[]))
            and (
-                coalesce(lower(n.summary), '') like '%' || $3 || '%'
+                lower(coalesce(n.summary, '')) like '%' || $3 || '%'
                 or exists (
                     select 1
                     from unnest($4::text[]) as term(value)
-                    where coalesce(lower(n.summary), '') like '%' || term.value || '%'
+                    where lower(coalesce(n.summary, '')) like '%' || term.value || '%'
                 )
            )
          order by
             case
-                when coalesce(lower(n.summary), '') like '%' || $3 || '%' then 0
+                when lower(coalesce(n.summary, '')) like '%' || $3 || '%' then 0
                 else 1
             end asc,
             n.support_count desc,

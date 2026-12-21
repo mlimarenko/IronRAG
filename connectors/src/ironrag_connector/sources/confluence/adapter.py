@@ -164,7 +164,7 @@ class ConfluenceAdapter(SourceAdapter):
 
         if not html:
             if not dependents:
-                log.warning("confluence.fetch.empty_body", page_id=ref.item_id)
+                log.info("confluence.fetch.empty_body", page_id=ref.item_id)
                 return SourceFetchDelete(
                     SourceDeleteEnforcement.REQUIRED,
                     "Confluence page has no ingestable body or attachments",

@@ -1,5 +1,5 @@
 use crate::{
-    agent_runtime::task::{RuntimeTask, RuntimeTaskSpec, StructuredRuntimeTask},
+    agent_runtime::task::{RuntimeTask, RuntimeTaskSpec},
     domains::agent_runtime::{
         RuntimeOutputMode, RuntimeRecoveryPolicy, RuntimeStageKind, RuntimeSurfaceKind,
         RuntimeTaskKind,
@@ -43,5 +43,3 @@ impl RuntimeTask for TechnicalFactExtractTask {
         }
     }
 }
-
-impl StructuredRuntimeTask for TechnicalFactExtractTask {}

@@ -52,6 +52,119 @@ export default function DocumentsPage() {
   )
 }
 
+function DocumentsReadinessAlert({
+  canConfigure,
+  libraryId,
+}: Readonly<{
+  canConfigure: boolean
+  libraryId: string
+}>) {
+  const { t } = useTranslation()
+  return (
+    <div className="documents-readiness" role="alert">
+      <AlertTriangle size={18} />
+      <div>
+        <strong>{t('documents.ingestionNotReady')}</strong>
+        <p>
+          {t(canConfigure ? 'documents.ingestionNotReadyDetail' : 'documents.askAdminForUpload')}
+        </p>
+      </div>
+      {canConfigure && <LibraryBindingsLink libraryId={libraryId} />}
+    </div>
+  )
+}
+
+function DocumentsUploadQueue({
+  pendingUploads,
+}: Readonly<{
+  pendingUploads: ReturnType<typeof useUploadQueueController>['pendingUploads']
+}>) {
+  const { t } = useTranslation()
+  return (
+    <div className="upload-file-list" role="status" aria-live="polite" aria-atomic="false">
+      {pendingUploads.map((upload) => (
+        <div key={`${upload.id}:${upload.state}`}>
+          <span>
+            <strong>{upload.name}</strong>
+            {upload.errorAction && <small>{upload.errorAction}</small>}
+          </span>
+          <Badge tone={upload.state === 'error' ? 'failed' : 'processing'}>
+            {uploadStateLabel(upload.state, t)}
+          </Badge>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function DocumentsTabContent({
+  canDelete,
+  canEdit,
+  canIngest,
+  columnPreferences,
+  documents,
+  fallbackFocus,
+  hasExpenses,
+  ingestionReady,
+  isEmptyLibrary,
+  list,
+  locale,
+  onColumnPreferencesChange,
+  onDocuments,
+  uploadReady,
+  url,
+  web,
+}: Readonly<{
+  canDelete: boolean
+  canEdit: boolean
+  canIngest: boolean
+  columnPreferences: TableColumnPreferences
+  documents: ReturnType<typeof useDocumentsQueries>
+  fallbackFocus: () => HTMLButtonElement | null
+  hasExpenses: boolean
+  ingestionReady: boolean
+  isEmptyLibrary: boolean
+  list: ReturnType<typeof useDocumentsListController>
+  locale: Locale
+  onColumnPreferencesChange: (next: TableColumnPreferences) => void
+  onDocuments: boolean
+  uploadReady: boolean
+  url: ReturnType<typeof useDocumentsPageUrlState>
+  web: ReturnType<typeof useWebIngestController>
+}>) {
+  const { t } = useTranslation()
+  if (onDocuments) {
+    return (
+      <ScreenState
+        scenario={isEmptyLibrary ? 'empty' : 'ready'}
+        emptyText={t('documents.noDocs')}
+        emptyHint={uploadReady ? t('documents.emptyUploadHint') : undefined}
+      >
+        <div className={`table-page__body${hasExpenses ? '' : ' [&>.cost-strip]:hidden'}`}>
+          <DocumentList
+            canWrite={canEdit || canDelete}
+            columnPreferences={columnPreferences}
+            documents={documents}
+            fallbackFocus={fallbackFocus}
+            list={list}
+            locale={locale}
+            onColumnPreferencesChange={onColumnPreferencesChange}
+            url={url}
+          />
+        </div>
+      </ScreenState>
+    )
+  }
+  return (
+    <WebIngestPanel
+      controller={web}
+      canWrite={canIngest && ingestionReady}
+      refreshing={documents.webRunsRefreshing}
+      failed={documents.webRunsFailed}
+    />
+  )
+}
+
 function DocumentsLibraryPage({
   activeLibrary,
   activeWorkspace,
@@ -148,12 +261,16 @@ function DocumentsLibraryPage({
     totalCount: documents.filteredTotal,
     loadedCount: documents.items.length,
   })
+  const pageClass = [
+    'documents-page',
+    onDocuments ? 'table-page' : '',
+    documents.selectedDoc ? 'documents-page--inspector' : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
 
   return (
-    <div
-      className={`documents-page${onDocuments ? ' table-page' : ''}${documents.selectedDoc ? ' documents-page--inspector' : ''}`}
-      {...(uploadReady ? uploads.dropTargetProps : {})}
-    >
+    <div className={pageClass} {...(uploadReady ? uploads.dropTargetProps : {})}>
       {uploadReady && uploads.dragOver && (
         <div className="drop-overlay">
           <FilePlus2 size={34} />
@@ -177,18 +294,7 @@ function DocumentsLibraryPage({
         }
       />
       {!activeLibrary.ingestionReady && canAdd && (
-        <div className="documents-readiness" role="alert">
-          <AlertTriangle size={18} />
-          <div>
-            <strong>{t('documents.ingestionNotReady')}</strong>
-            <p>
-              {t(
-                canConfigure ? 'documents.ingestionNotReadyDetail' : 'documents.askAdminForUpload',
-              )}
-            </p>
-          </div>
-          {canConfigure && <LibraryBindingsLink libraryId={activeLibrary.id} />}
-        </div>
+        <DocumentsReadinessAlert canConfigure={canConfigure} libraryId={activeLibrary.id} />
       )}
       {/*
         The visible upload queue is the only status owner and lives here, on
@@ -199,19 +305,7 @@ function DocumentsLibraryPage({
         re-reading the queue. Row keys include the state for the same reason: a
         state change swaps that row's node.
       */}
-      <div className="upload-file-list" role="status" aria-live="polite" aria-atomic="false">
-        {uploads.pendingUploads.map((upload) => (
-          <div key={`${upload.id}:${upload.state}`}>
-            <span>
-              <strong>{upload.name}</strong>
-              {upload.errorAction && <small>{upload.errorAction}</small>}
-            </span>
-            <Badge tone={upload.state === 'error' ? 'failed' : 'processing'}>
-              {uploadStateLabel(upload.state, t)}
-            </Badge>
-          </div>
-        ))}
-      </div>
+      <DocumentsUploadQueue pendingUploads={uploads.pendingUploads} />
       {list.batches.map((batch) => (
         <DocumentBatchProgress
           key={batch.id}
@@ -233,33 +327,24 @@ function DocumentsLibraryPage({
           { value: 'web', label: t('documents.tabs.webIngest') },
         ]}
       >
-        {onDocuments ? (
-          <ScreenState
-            scenario={isEmptyLibrary ? 'empty' : 'ready'}
-            emptyText={t('documents.noDocs')}
-            emptyHint={uploadReady ? t('documents.emptyUploadHint') : undefined}
-          >
-            <div className={`table-page__body${hasExpenses ? '' : ' [&>.cost-strip]:hidden'}`}>
-              <DocumentList
-                canWrite={canEdit || canDelete}
-                columnPreferences={columnPreferences}
-                documents={documents}
-                fallbackFocus={fallbackFocus}
-                list={list}
-                locale={locale}
-                onColumnPreferencesChange={onColumnPreferencesChange}
-                url={url}
-              />
-            </div>
-          </ScreenState>
-        ) : (
-          <WebIngestPanel
-            controller={web}
-            canWrite={canIngest && activeLibrary.ingestionReady}
-            refreshing={documents.webRunsRefreshing}
-            failed={documents.webRunsFailed}
-          />
-        )}
+        <DocumentsTabContent
+          canDelete={canDelete}
+          canEdit={canEdit}
+          canIngest={canIngest}
+          columnPreferences={columnPreferences}
+          documents={documents}
+          fallbackFocus={fallbackFocus}
+          hasExpenses={hasExpenses}
+          ingestionReady={activeLibrary.ingestionReady}
+          isEmptyLibrary={isEmptyLibrary}
+          list={list}
+          locale={locale}
+          onColumnPreferencesChange={onColumnPreferencesChange}
+          onDocuments={onDocuments}
+          uploadReady={uploadReady}
+          url={url}
+          web={web}
+        />
       </Tabs>
       <DocumentInspector
         activateListPollGrace={documents.activateListPollGrace}

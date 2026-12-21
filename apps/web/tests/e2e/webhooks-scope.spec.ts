@@ -48,7 +48,6 @@ for (const width of [320, 1440]) {
         await openMockedApp(page, '/admin/webhooks', {
           authenticated: true,
           libraries: sharedLibraries,
-          telemetryConsent: 'denied',
           webhooks: [
             subscription('hook-a', 'Hook A', 'library-a'),
             subscription('hook-b', 'Hook B', 'library-b'),

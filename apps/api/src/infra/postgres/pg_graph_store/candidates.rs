@@ -64,25 +64,6 @@ impl PgGraphStore {
         Ok(rows)
     }
 
-    pub(super) async fn list_entity_candidates_by_revision_impl(
-        &self,
-        revision_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeEntityCandidateRow>> {
-        let sql = format!(
-            "select to_jsonb(row)
-             from ({ENTITY_CANDIDATE_ROW_SQL}
-                   from knowledge_entity_candidate
-                   where revision_id = $1
-                   order by created_at asc, candidate_id asc) row"
-        );
-        let rows = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(&*sql))
-            .bind(revision_id)
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to list knowledge entity candidates by revision")?;
-        decode_json_rows(rows, "failed to decode knowledge entity candidate rows")
-    }
-
     pub(super) async fn list_entity_candidates_by_library_impl(
         &self,
         library_id: Uuid,
@@ -214,25 +195,6 @@ impl PgGraphStore {
             rows.push(self.upsert_relation_candidate(input).await?);
         }
         Ok(rows)
-    }
-
-    pub(super) async fn list_relation_candidates_by_revision_impl(
-        &self,
-        revision_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeRelationCandidateRow>> {
-        let sql = format!(
-            "select to_jsonb(row)
-             from ({RELATION_CANDIDATE_ROW_SQL}
-                   from knowledge_relation_candidate
-                   where revision_id = $1
-                   order by created_at asc, candidate_id asc) row"
-        );
-        let rows = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(&*sql))
-            .bind(revision_id)
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to list knowledge relation candidates by revision")?;
-        decode_json_rows(rows, "failed to decode knowledge relation candidate rows")
     }
 
     pub(super) async fn list_relation_candidates_by_library_impl(

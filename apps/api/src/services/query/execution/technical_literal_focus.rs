@@ -362,48 +362,8 @@ pub(super) fn select_document_balanced_chunks<'chunks>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::technical_literal_test_support::{chunk, test_query_ir};
     use super::*;
-    use crate::domains::query_ir::QueryLanguage;
-
-    fn test_chunk(
-        document_id: Uuid,
-        label: &str,
-        index: i32,
-        source_text: &str,
-    ) -> RuntimeMatchedChunk {
-        RuntimeMatchedChunk {
-            chunk_id: Uuid::now_v7(),
-            document_id,
-            revision_id: Uuid::now_v7(),
-            chunk_index: index,
-            chunk_kind: Some("text".to_string()),
-            document_label: label.to_string(),
-            excerpt: source_text.to_string(),
-            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-            score: Some(1.0),
-            source_text: source_text.to_string(),
-        }
-    }
-
-    fn test_query_ir() -> QueryIR {
-        QueryIR {
-            act: QueryAct::ConfigureHow,
-            scope: QueryScope::SingleDocument,
-            language: QueryLanguage::Auto,
-            target_types: Vec::new(),
-            target_entities: Vec::new(),
-            literal_constraints: Vec::new(),
-            temporal_constraints: Vec::new(),
-            comparison: None,
-            document_focus: None,
-            conversation_refs: Vec::new(),
-            needs_clarification: None,
-            source_slice: None,
-            evidence_need: Default::default(),
-            retrieval_query: None,
-            confidence: 1.0,
-        }
-    }
 
     #[test]
     fn technical_keyword_weight_rejects_related_prefix_without_exact_token() {
@@ -438,13 +398,13 @@ mod tests {
     #[test]
     fn chunk_selection_uses_document_label_and_literal_inventory_for_config_chunks() {
         let document_id = Uuid::now_v7();
-        let overview = test_chunk(
+        let overview = chunk(
             document_id,
             "Alpha Connector setup guide",
             0,
             "General behavior without settings.",
         );
-        let mut config = test_chunk(
+        let mut config = chunk(
             document_id,
             "Alpha Connector setup guide",
             1,
@@ -475,13 +435,13 @@ mod tests {
     #[test]
     fn comparison_chunk_selection_boosts_structural_literal_inventory() {
         let document_id = Uuid::now_v7();
-        let overview = test_chunk(
+        let overview = chunk(
             document_id,
             "Alpha Beta comparison",
             0,
             "Alpha and Beta both describe threshold control behavior in prose.",
         );
-        let mut exact = test_chunk(
+        let mut exact = chunk(
             document_id,
             "Alpha Beta comparison",
             1,
@@ -518,14 +478,14 @@ mod tests {
     #[test]
     fn cut_display_token_cannot_displace_the_matching_source() {
         let document_id = Uuid::now_v7();
-        let mut partial = test_chunk(document_id, "Guide", 0, "inventoryworker");
+        let mut partial = chunk(document_id, "Guide", 0, "inventoryworker");
         partial.excerpt = crate::services::query::execution::focused_excerpt_for(
             &partial.source_text,
             &[],
             "inventory".len(),
         );
         assert_eq!(partial.excerpt, "inventory...");
-        let mut exact = test_chunk(document_id, "Guide", 1, "inventory");
+        let mut exact = chunk(document_id, "Guide", 1, "inventory");
         exact.revision_id = partial.revision_id;
         exact.score = Some(0.1);
         let chunks = [partial, exact];
@@ -544,11 +504,11 @@ mod tests {
     #[test]
     fn document_balanced_selection_keeps_revision_sources_within_total_limit() {
         let document_id = Uuid::now_v7();
-        let first = test_chunk(document_id, "Routes", 0, "GET /one");
-        let mut second = test_chunk(document_id, "Routes", 1, "GET /two");
+        let first = chunk(document_id, "Routes", 0, "GET /one");
+        let mut second = chunk(document_id, "Routes", 1, "GET /two");
         second.revision_id = first.revision_id;
-        let other_first = test_chunk(document_id, "Routes", 0, "GET /three");
-        let mut other_second = test_chunk(document_id, "Routes", 1, "GET /four");
+        let other_first = chunk(document_id, "Routes", 0, "GET /three");
+        let mut other_second = chunk(document_id, "Routes", 1, "GET /four");
         other_second.revision_id = other_first.revision_id;
         let chunks = [first, second, other_first, other_second];
 

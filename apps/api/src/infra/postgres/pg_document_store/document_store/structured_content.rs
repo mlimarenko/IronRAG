@@ -419,20 +419,6 @@ impl PgDocumentStore {
         .context("failed to list technical facts by revision")
     }
 
-    pub(super) async fn count_technical_facts_by_revision_impl(
-        &self,
-        revision_id: Uuid,
-    ) -> anyhow::Result<i64> {
-        sqlx::query_as::<_, (i64,)>(
-            "SELECT COUNT(*) FROM knowledge_technical_fact WHERE revision_id = $1",
-        )
-        .bind(revision_id)
-        .fetch_one(&self.pool)
-        .await
-        .map(|(count,)| count)
-        .context("failed to count technical facts by revision")
-    }
-
     pub(super) async fn list_technical_facts_by_ids_impl(
         &self,
         fact_ids: &[Uuid],
@@ -481,28 +467,6 @@ impl PgDocumentStore {
         .fetch_all(&self.pool)
         .await
         .context("failed to list technical facts by chunk ids")
-    }
-
-    pub(super) async fn list_technical_facts_by_document_impl(
-        &self,
-        document_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeTechnicalFactRow>> {
-        sqlx::query_as::<_, KnowledgeTechnicalFactRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT {TECHNICAL_FACT_COLUMNS}
-             FROM knowledge_technical_fact
-             WHERE document_id = $1
-               AND EXISTS (
-                   SELECT 1
-                   FROM knowledge_structured_revision
-                   WHERE knowledge_structured_revision.revision_id = knowledge_technical_fact.revision_id
-                     AND knowledge_structured_revision.preparation_state = 'prepared'
-               )
-             ORDER BY revision_id DESC, fact_kind ASC, fact_id ASC"
-        )))
-        .bind(document_id)
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to list technical facts by document")
     }
 
     pub(super) async fn delete_technical_facts_by_revision_impl(

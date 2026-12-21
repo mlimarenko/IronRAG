@@ -9,6 +9,10 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use super::coordination::acquire_runtime_library_graph_lock;
+use super::evidence_writes::{
+    RECALCULATE_RUNTIME_GRAPH_EDGE_SUPPORT_COUNTS_SQL,
+    RECALCULATE_RUNTIME_GRAPH_NODE_SUPPORT_COUNTS_SQL,
+};
 use super::query_fragments::{
     admitted_runtime_graph_counts_query, admitted_runtime_graph_exists_query,
     authorized_runtime_graph_counts_query,
@@ -66,7 +70,7 @@ pub async fn visit_runtime_graph_rebuild_edges(
 ) -> Result<(), sqlx::Error> {
     let query = super::query_fragments::admitted_runtime_graph_bulk_edges_query(
         "id, from_node_id, to_node_id, relation_type",
-        "edge.relation_type asc, edge.created_at asc, edge.id asc",
+        "",
     );
     let mut rows = sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(library_id)
@@ -158,72 +162,6 @@ pub async fn delete_runtime_graph_summaries_for_orphan_targets_with_connection(
     .await?;
     Ok(result.rows_affected())
 }
-
-/// Recalculates graph node/edge support counters from surviving active evidence.
-///
-/// # Errors
-/// Returns any `SQLx` error raised while updating the graph rows.
-pub const RECALCULATE_RUNTIME_GRAPH_NODE_SUPPORT_COUNTS_SQL: &str = "with target_nodes as (
-            select id, support_count
-            from runtime_graph_node
-            where library_id = $1
-              and projection_version = $2
-         ),
-         evidence_counts as (
-            select evidence.target_id, count(*)::int as support_count
-            from runtime_graph_evidence as evidence
-            join content_document as document
-              on document.id = evidence.document_id
-             and document.library_id = $1
-             and document.document_state = 'active'
-             and document.deleted_at is null
-            where evidence.library_id = $1
-              and evidence.target_kind = 'node'
-            group by evidence.target_id
-         ),
-         desired_counts as (
-            select target_nodes.id,
-                   coalesce(evidence_counts.support_count, 0) as support_count
-            from target_nodes
-            left join evidence_counts on evidence_counts.target_id = target_nodes.id
-         )
-         update runtime_graph_node as node
-         set support_count = desired_counts.support_count,
-             updated_at = now()
-         from desired_counts
-         where node.id = desired_counts.id
-           and node.support_count is distinct from desired_counts.support_count";
-
-pub const RECALCULATE_RUNTIME_GRAPH_EDGE_SUPPORT_COUNTS_SQL: &str = "with target_edges as (
-            select id, support_count
-            from runtime_graph_edge
-            where library_id = $1
-              and projection_version = $2
-         ),
-         evidence_counts as (
-            select evidence.target_id, count(*)::int as support_count
-            from runtime_graph_evidence as evidence
-            join content_document as document
-              on document.id = evidence.document_id
-             and document.library_id = $1
-             and document.document_state = 'active'
-             and document.deleted_at is null
-            where evidence.library_id = $1
-              and evidence.target_kind = 'edge'
-            group by evidence.target_id
-         ),
-         desired_counts as (
-            select target_edges.id,
-                   coalesce(evidence_counts.support_count, 0) as support_count
-            from target_edges
-            left join evidence_counts on evidence_counts.target_id = target_edges.id
-         )
-         update runtime_graph_edge as edge
-         set support_count = desired_counts.support_count,
-             updated_at = now()
-         from desired_counts
-         where edge.id = desired_counts.id
-           and edge.support_count is distinct from desired_counts.support_count";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeGraphProjectionPruneOutcome {

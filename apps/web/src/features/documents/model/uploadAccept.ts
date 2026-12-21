@@ -12,6 +12,7 @@ export const DOCUMENT_FILE_INPUT_ACCEPT = [
   '.tsv',
   '.pdf',
   '.docx',
+  '.odt',
   '.xls',
   '.xlsx',
   '.xlsb',

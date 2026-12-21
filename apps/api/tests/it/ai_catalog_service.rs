@@ -511,8 +511,11 @@ async fn seed_targets(fixture: &DecisionCatalogFixture) -> Result<CatalogTargets
     let providers = ai.list_provider_catalog(state).await.context("list provider catalog")?;
     let decision_provider = providers
         .iter()
-        .find(|provider| provider.capabilities.decision.is_supported())
-        .context("the seed must ship a TypeSafe decision provider")?
+        .find(|provider| {
+            provider.capabilities.decision.is_supported()
+                && provider.runtime.kind == "typesafe_system_one"
+        })
+        .context("the seed must ship a TypeSafe decision-only provider")?
         .clone();
     let decision_model = ai
         .list_model_catalog(state, Some(decision_provider.id))

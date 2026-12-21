@@ -11,6 +11,7 @@ use ironrag_backend::{
     domains::deployment::ServiceRole,
     interfaces::http::knowledge::{
         create_graph_preparation, get_graph_preparation, get_graph_preparation_result,
+        get_graph_preview,
     },
     services::knowledge::preparation::{self, PreparationStatus},
 };
@@ -22,9 +23,81 @@ use crate::{
     iam_token_support::scoped_workspace_auth,
 };
 
+// `preparation::cleanup_due` scans due debts across all libraries in the shared
+// test database, so tests that assert exact per-tick debt counts serialize on
+// this lock rather than stealing each other's due/failing debts.
+static CLEANUP_DUE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn assert_preview_obeys_snapshot_visibility_and_authorization(
+    fixture: &ContentLifecycleFixture,
+) -> Result<()> {
+    let auth = graph_auth(fixture).await?;
+    let read =
+        || get_graph_preview(auth.clone(), State(fixture.state.clone()), Path(fixture.library_id));
+    let empty = axum::body::to_bytes(read().await?.into_body(), 65536).await?;
+    ensure!(
+        serde_json::from_slice::<serde_json::Value>(&empty)?
+            == serde_json::json!({"nodes": [], "edges": []})
+    );
+    let (document, nodes, _) = seed_published_graph(fixture).await?;
+    // Higher-ranked edges without evidence must not hide a later visible edge.
+    sqlx::query(
+        "insert into runtime_graph_edge
+         (library_id,from_node_id,to_node_id,relation_type,canonical_key,support_count,projection_version)
+         select $1,$2,$3,'unpublished','unpublished-'||i,10,1 from generate_series(1,2001) i",
+    )
+    .bind(fixture.library_id)
+    .bind(nodes[0])
+    .bind(nodes[1])
+    .execute(&fixture.state.persistence.postgres)
+    .await?;
+    sqlx::query("update runtime_graph_snapshot set graph_status='stale' where library_id=$1")
+        .bind(fixture.library_id)
+        .execute(&fixture.state.persistence.postgres)
+        .await?;
+    let body = axum::body::to_bytes(read().await?.into_body(), 65536).await?;
+    let value: serde_json::Value = serde_json::from_slice(&body)?;
+    ensure!(value["nodes"].as_array().context("nodes")?.len() == 2);
+    ensure!(value["edges"].as_array().context("edges")?.len() == 1);
+    ensure!(value["edges"][0]["relationType"] == "depends_on");
+    ensure!(value["edges"][0]["supportCount"] == 1);
+    ensure!(value["nodes"].as_array().context("nodes")?.iter().all(|node| node["id"].is_string()
+        && node["label"].is_string()
+        && node["nodeType"] == "entity"));
+    let unauthorized = scoped_workspace_auth(auth.principal_id, fixture.workspace_id, &[]);
+    ensure!(
+        get_graph_preview(unauthorized, State(fixture.state.clone()), Path(fixture.library_id))
+            .await
+            .is_err()
+    );
+    let foreign = scoped_workspace_auth(
+        auth.principal_id,
+        Uuid::now_v7(),
+        &["knowledge_read", "library_read"],
+    );
+    ensure!(
+        get_graph_preview(foreign, State(fixture.state.clone()), Path(fixture.library_id))
+            .await
+            .is_err()
+    );
+    sqlx::query("insert into runtime_graph_evidence (id,library_id,evidence_identity_key,target_kind,target_id,document_id,revision_id,evidence_text) values ($1,$2,'preview-stale','node',$3,$4,null,'stale')")
+            .bind(Uuid::now_v7()).bind(fixture.library_id).bind(nodes[0]).bind(document)
+            .execute(&fixture.state.persistence.postgres).await?;
+    let body = axum::body::to_bytes(read().await?.into_body(), 65536).await?;
+    ensure!(
+        serde_json::from_slice::<serde_json::Value>(&body)?
+            == serde_json::json!({"nodes": [], "edges": []})
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires isolated postgres and redis services"]
 async fn api_only_startup_prepares_current_graph() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let preview_result = assert_preview_obeys_snapshot_visibility_and_authorization(&fixture).await;
+    fixture.cleanup().await?;
+    preview_result?;
     let mut fixture = ContentLifecycleFixture::create().await?;
     fixture.state.settings.worker_replicas = 0;
     let (shutdown, receiver) = tokio::sync::broadcast::channel(1);
@@ -225,6 +298,7 @@ async fn real_alias_write_supersedes_ready_receipt() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires isolated postgres and redis services"]
 async fn cleanup_retries_owned_debt_after_storage_failure() -> Result<()> {
+    let _cleanup_guard = CLEANUP_DUE_TEST_LOCK.lock().await;
     let fixture = ContentLifecycleFixture::create().await?;
     let result = async {
         seed_published_graph(&fixture).await?;
@@ -258,6 +332,7 @@ async fn cleanup_retries_owned_debt_after_storage_failure() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires isolated postgres and redis services"]
 async fn full_cleanup_debt_returns_retryable_503_until_reclaimed() -> Result<()> {
+    let _cleanup_guard = CLEANUP_DUE_TEST_LOCK.lock().await;
     let fixture = ContentLifecycleFixture::create().await?;
     let result = async {
         let auth = graph_auth(&fixture).await?;

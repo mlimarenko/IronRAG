@@ -283,11 +283,9 @@ fn apply_deterministic_rerank(
     bundle: &mut RetrievalBundle,
 ) -> RerankMetadata {
     match plan.planned_mode {
-        crate::domains::query::RuntimeQueryMode::Hybrid => {
-            apply_hybrid_rerank(state, question, plan, bundle)
-        }
-        crate::domains::query::RuntimeQueryMode::Mix => {
-            apply_mix_rerank(state, question, plan, bundle)
+        crate::domains::query::RuntimeQueryMode::Hybrid
+        | crate::domains::query::RuntimeQueryMode::Mix => {
+            apply_planned_rerank(state, question, plan, bundle)
         }
         _ => crate::services::query::support::derive_rerank_metadata(&RerankRequest {
             question: question.to_string(),
@@ -437,38 +435,7 @@ fn semantic_fallback_metadata(
     metadata
 }
 
-pub(crate) fn apply_hybrid_rerank(
-    state: &AppState,
-    question: &str,
-    plan: &RuntimeQueryPlan,
-    bundle: &mut RetrievalBundle,
-) -> crate::domains::query::RerankMetadata {
-    let outcome = rerank_query_candidates(&QueryRerankTaskInput {
-        request: RerankRequest {
-            question: question.to_string(),
-            requested_mode: plan.planned_mode,
-            candidate_count: bundle.entities.len()
-                + bundle.relationships.len()
-                + bundle.chunks.len(),
-            enabled: state.retrieval_intelligence.rerank_enabled,
-            result_limit: plan.top_k,
-        },
-        entity_candidates: build_entity_candidates(&bundle.entities),
-        relationship_candidates: build_relationship_candidates(&bundle.relationships),
-        chunk_candidates: build_chunk_candidates(&bundle.chunks),
-    })
-    .unwrap_or_else(|_| {
-        super::super::support::build_failed_rerank_outcome(
-            &build_entity_candidates(&bundle.entities),
-            &build_relationship_candidates(&bundle.relationships),
-            &build_chunk_candidates(&bundle.chunks),
-        )
-    });
-    apply_rerank_outcome(bundle, &outcome);
-    outcome.metadata
-}
-
-pub(crate) fn apply_mix_rerank(
+fn apply_planned_rerank(
     state: &AppState,
     question: &str,
     plan: &RuntimeQueryPlan,

@@ -315,13 +315,12 @@ def recompute_case_evaluation(
         final_id=case.get("caseId"),
     )
     history = case.get("turnExecutions")
-    if "turnExecutions" in case or turns:
-        if (
-            not isinstance(history, list)
-            or len(history) != len(turns) + 1
-            or not all(isinstance(turn, dict) for turn in history)
-        ):
-            raise ValueError("missing or incomplete turn history")
+    if ("turnExecutions" in case or turns) and (
+        not isinstance(history, list)
+        or len(history) != len(turns) + 1
+        or not all(isinstance(turn, dict) for turn in history)
+    ):
+        raise ValueError("missing or incomplete turn history")
     final = recompute_turn_evaluation(
         case,
         expected_library_id=expected_library_id,
@@ -432,6 +431,28 @@ def indexed_cases(matrix: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return indexed
 
 
+def _validate_version_endpoint(
+    label: str, runtime_identity: dict[str, Any], version_endpoint: dict[str, Any], invalid: list[str]
+) -> None:
+    for key in ("service", "version", "environment", "role"):
+        value = version_endpoint.get(key)
+        if not isinstance(value, str) or not value.strip():
+            invalid.append(f"{label}.runtimeIdentity.versionEndpoint.{key}")
+    binary_sha256 = version_endpoint.get("binarySha256")
+    config_sha256 = version_endpoint.get("resolvedConfigSha256")
+    if not valid_artifact_digest(binary_sha256):
+        invalid.append(f"{label}.runtimeIdentity.versionEndpoint.binarySha256")
+    elif normalized_artifact_digest(binary_sha256) != normalized_artifact_digest(
+        runtime_identity.get("artifactDigest")
+    ):
+        invalid.append(f"{label}.runtimeIdentity.artifactDigest:notEndpoint")
+    if not valid_artifact_digest(config_sha256):
+        invalid.append(f"{label}.runtimeIdentity.versionEndpoint.resolvedConfigSha256")
+    for key in PINNED_DEPENDENCY_FIELDS:
+        if not valid_artifact_digest(version_endpoint.get(key)):
+            invalid.append(f"{label}.runtimeIdentity.versionEndpoint.{key}")
+
+
 def validate_runtime_identity(
     label: str,
     matrix: dict[str, Any],
@@ -451,25 +472,9 @@ def validate_runtime_identity(
     if not isinstance(version_endpoint, dict):
         invalid.append(f"{label}.runtimeIdentity.versionEndpoint")
         return
-    for key in ("service", "version", "environment", "role"):
-        value = version_endpoint.get(key)
-        if not isinstance(value, str) or not value.strip():
-            invalid.append(f"{label}.runtimeIdentity.versionEndpoint.{key}")
-    binary_sha256 = version_endpoint.get("binarySha256")
-    config_sha256 = version_endpoint.get("resolvedConfigSha256")
-    if not valid_artifact_digest(binary_sha256):
-        invalid.append(f"{label}.runtimeIdentity.versionEndpoint.binarySha256")
-    elif normalized_artifact_digest(binary_sha256) != normalized_artifact_digest(
-        runtime_identity.get("artifactDigest")
-    ):
-        invalid.append(f"{label}.runtimeIdentity.artifactDigest:notEndpoint")
-    if not valid_artifact_digest(config_sha256):
-        invalid.append(f"{label}.runtimeIdentity.versionEndpoint.resolvedConfigSha256")
+    _validate_version_endpoint(label, runtime_identity, version_endpoint, invalid)
     if runtime_identity.get("attestationMode") != PINNED_ATTESTATION_MODE:
         invalid.append(f"{label}.runtimeIdentity.attestationMode")
-    for key in PINNED_DEPENDENCY_FIELDS:
-        if not valid_artifact_digest(version_endpoint.get(key)):
-            invalid.append(f"{label}.runtimeIdentity.versionEndpoint.{key}")
 
 
 def validated_host_measurements(

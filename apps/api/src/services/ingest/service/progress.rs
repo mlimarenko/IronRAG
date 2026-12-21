@@ -163,7 +163,7 @@ pub(super) fn progress_profile_from_stage_details(
     let file_kind = details.get("fileKind").and_then(Value::as_str);
     match file_kind {
         Some("text_like") => Some(IngestProgressProfile::InlineText),
-        Some("pdf" | "image" | "docx" | "spreadsheet" | "pptx") => {
+        Some("pdf" | "image" | "docx" | "odt" | "spreadsheet" | "pptx") => {
             Some(IngestProgressProfile::ExtractionHeavy)
         }
         Some(_) => Some(IngestProgressProfile::Balanced),

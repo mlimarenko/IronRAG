@@ -56,14 +56,6 @@ impl SearchStore for PgSearchStore {
         self.ensure_chunk_vector_shard_impl(dim).await
     }
 
-    async fn ensure_chunk_vector_lane_for_library(
-        &self,
-        dim: u64,
-        _library_id: Uuid,
-    ) -> anyhow::Result<()> {
-        self.ensure_chunk_vector_lane_for_library_impl(dim, _library_id).await
-    }
-
     async fn ensure_entity_vector_shard(&self, dim: u64) -> anyhow::Result<()> {
         self.ensure_entity_vector_shard_impl(dim).await
     }

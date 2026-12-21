@@ -256,7 +256,7 @@ function recordDefaultValueOnStaticKey(usage, node, keyArg, relativeFile, source
 function visitTranslationCalls(node, usage, relativeFile, sourceFile) {
   // Translation keys are also carried through typed config maps and helper
   // functions before reaching `t()`. Count an exact locale-key literal as
-  // usage; dead config objects are handled independently by Knip/ts-prune.
+  // usage; dead config objects are handled independently by Knip.
   if (ts.isStringLiteralLike(node) && usage.definedKeys.has(node.text)) {
     recordStaticKey(usage, node.text, relativeFile)
   }

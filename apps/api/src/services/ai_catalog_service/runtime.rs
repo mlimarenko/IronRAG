@@ -10,7 +10,11 @@ use crate::integrations::{
 
 use super::*;
 use crate::domains::provider_profiles::{
-    RESOLVED_REASONING_CAPABILITY_FIELD, model_reasoning_capability,
+    EMBEDDING_INPUT_TYPE_MODE_FIELD, EmbeddingInputTypeMode,
+    RESOLVED_EMBEDDING_INPUT_TYPE_MODE_FIELD, RESOLVED_MODEL_RUNTIME_KIND_FIELD,
+    RESOLVED_REASONING_CAPABILITY_FIELD, model_embedding_request_defaults,
+    model_reasoning_capability, model_runtime_kind, parse_embedding_input_type_mode,
+    resolved_embedding_input_type_mode,
 };
 
 #[derive(Clone)]
@@ -241,6 +245,36 @@ impl ResolvedRuntimeBinding {
             .filter(|value| !value.is_empty())
     }
 
+    /// Whether this binding dispatches through the TypeSafe `SystemOne`
+    /// decision client rather than generative chat completions. True both for
+    /// decision-only providers (`runtime.kind == typesafe_system_one`) and for
+    /// decision models hosted on multi-capability providers (such as `NVIDIA
+    /// NIM` or `LiteLLM`) whose model metadata declares `runtimeKind:
+    /// "typesafe_system_one"`.
+    #[must_use]
+    pub fn uses_system_one_decision_runtime(&self) -> bool {
+        self.provider_runtime_kind() == Some(TYPESAFE_SYSTEM_ONE_RUNTIME_KIND)
+            || self
+                .extra_parameters_json
+                .get(RESOLVED_MODEL_RUNTIME_KIND_FIELD)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                == Some(TYPESAFE_SYSTEM_ONE_RUNTIME_KIND)
+    }
+
+    /// Optional provider-relative SystemOne decision path declared by the
+    /// resolved provider profile.
+    #[must_use]
+    pub fn decision_endpoint_path(&self) -> Option<&str> {
+        self.extra_parameters_json
+            .get("_providerProfile")?
+            .get("runtime")?
+            .get("decisionPath")?
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
     /// Structured-output policy from the same resolved runtime profile the
     /// gateway consumes. Missing or malformed policy grants no capability.
     #[must_use]
@@ -310,6 +344,7 @@ impl ResolvedRuntimeBinding {
         );
         SystemOneClient::try_new(SystemOneClientConfig {
             base_url: endpoint,
+            decision_path: self.decision_endpoint_path().map(str::to_string),
             api_key: Zeroizing::new(api_key),
             request_timeout: transport.request_timeout,
             allow_private_network: self.provider_allows_private_network(),
@@ -413,6 +448,13 @@ pub(crate) fn effective_embedding_request_parameters_for(
         parameters.insert(
             "dimensions".to_string(),
             serde_json::Value::Number(serde_json::Number::from(dimensions.get())),
+        );
+    }
+    let input_type_mode = resolved_embedding_input_type_mode(extra_parameters_json);
+    if input_type_mode != EmbeddingInputTypeMode::None {
+        parameters.insert(
+            EMBEDDING_INPUT_TYPE_MODE_FIELD.to_string(),
+            serde_json::Value::String(input_type_mode.as_str().to_string()),
         );
     }
     serde_json::Value::Object(std::mem::take(parameters))
@@ -574,14 +616,40 @@ pub(super) fn merge_binding_request_context(
         provider,
     );
     let mut object = merged.as_object().cloned().unwrap_or_default();
+    let is_embedding_model = model.allowed_binding_purposes.contains(&AiBindingPurpose::EmbedChunk);
     let capability = model_reasoning_capability(&model.metadata_json).unwrap_or_default();
     object.insert(
         RESOLVED_REASONING_CAPABILITY_FIELD.to_string(),
         serde_json::json!({"modelName": model.model_name, "capability": capability}),
     );
+    object.remove(RESOLVED_MODEL_RUNTIME_KIND_FIELD);
+    if let Ok(Some(runtime_kind)) = model_runtime_kind(&model.metadata_json) {
+        object.insert(
+            RESOLVED_MODEL_RUNTIME_KIND_FIELD.to_string(),
+            serde_json::Value::String(runtime_kind.to_string()),
+        );
+    }
+    object.remove(RESOLVED_EMBEDDING_INPUT_TYPE_MODE_FIELD);
+    if is_embedding_model {
+        if let Ok(Some(defaults)) = model_embedding_request_defaults(&model.metadata_json) {
+            for (key, value) in defaults {
+                object.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        if let Ok(Some(mode)) =
+            parse_embedding_input_type_mode(&model.metadata_json, "metadataJson")
+            && mode != EmbeddingInputTypeMode::None
+        {
+            object.insert(
+                RESOLVED_EMBEDDING_INPUT_TYPE_MODE_FIELD.to_string(),
+                serde_json::Value::String(mode.as_str().to_string()),
+            );
+        }
+    }
     serde_json::Value::Object(object)
 }
-fn parse_embedding_dimensions(
+
+pub(super) fn parse_embedding_dimensions(
     source: &serde_json::Value,
     field_name: &str,
 ) -> Result<Option<EmbeddingDimensions>, ApiError> {

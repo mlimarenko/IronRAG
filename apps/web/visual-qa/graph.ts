@@ -21,7 +21,7 @@ export async function graphCounts(page: Page) {
     return value
   }
   return {
-    nodes: await count(/^[\d\s,.]+\s+(nodes|узлов)$/i),
-    edges: await count(/^[\d\s,.]+\s+(edges|рёбер)$/i),
+    nodes: await count(/^[\d\s,.]+\s(nodes|узлов)$/i),
+    edges: await count(/^[\d\s,.]+\s(edges|рёбер)$/i),
   }
 }

@@ -365,6 +365,143 @@ pub(crate) const MODEL_REASONING_CAPABILITY_FIELD: &str = "reasoningCapability";
 /// never grant, override or inject it through its own JSON.
 pub(crate) const RESOLVED_REASONING_CAPABILITY_FIELD: &str = "_providerModelReasoning";
 
+/// Optional model-level runtime override stored in `metadata_json`. When set
+/// to `typesafe_system_one` on a multi-capability provider (such as `NVIDIA
+/// NIM` or `LiteLLM`), decision purposes dispatch to `SystemOne` instead of
+/// chat.
+pub(crate) const MODEL_RUNTIME_KIND_FIELD: &str = "runtimeKind";
+
+/// Reserved internal key projecting a model's `runtimeKind` onto a resolved
+/// binding. Always overwritten from the model catalog row at resolution.
+pub(crate) const RESOLVED_MODEL_RUNTIME_KIND_FIELD: &str = "_providerModelRuntimeKind";
+
+/// Optional asymmetric embedding input-type contract stored in `metadata_json`
+/// or `extra_parameters_json`.
+pub(crate) const EMBEDDING_INPUT_TYPE_MODE_FIELD: &str = "embeddingInputTypeMode";
+
+/// Reserved internal key projecting a model's `embeddingInputTypeMode` onto a
+/// resolved binding.
+pub(crate) const RESOLVED_EMBEDDING_INPUT_TYPE_MODE_FIELD: &str = "_providerEmbeddingInputTypeMode";
+
+/// Optional default request parameters stored in `metadata_json` for embedding
+/// calls (for example `dimensions` or `truncate`), merged only when the
+/// binding does not supply those keys explicitly.
+pub(crate) const EMBEDDING_REQUEST_DEFAULTS_FIELD: &str = "embeddingRequestDefaults";
+
+/// Controls whether embedding requests emit an asymmetric `input_type` field.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EmbeddingInputTypeMode {
+    /// Standard symmetric embedding endpoint; omit `input_type`.
+    #[default]
+    None,
+    /// Asymmetric retrieval model requiring `"input_type": "passage"` for
+    /// indexed documents/entities and `"input_type": "query"` for search
+    /// queries (e.g. `NVIDIA NIM` `nemotron-3.5-embed-*`).
+    AsymmetricPassageQuery,
+}
+
+impl EmbeddingInputTypeMode {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::AsymmetricPassageQuery => "asymmetric_passage_query",
+        }
+    }
+}
+
+/// Read and validate an optional model-owned runtime kind from `metadataJson`.
+///
+/// # Errors
+/// Fails closed when `runtimeKind` is present with any value other than
+/// `typesafe_system_one`.
+pub(crate) fn model_runtime_kind(
+    metadata_json: &serde_json::Value,
+) -> Result<Option<&str>, String> {
+    let Some(value) = metadata_json.get(MODEL_RUNTIME_KIND_FIELD) else {
+        return Ok(None);
+    };
+    let Some(kind) = value.as_str().map(str::trim).filter(|kind| !kind.is_empty()) else {
+        return Err(format!("metadataJson.{MODEL_RUNTIME_KIND_FIELD} must be a non-empty string"));
+    };
+    if kind != TYPESAFE_SYSTEM_ONE_RUNTIME_KIND {
+        return Err(format!(
+            "metadataJson.{MODEL_RUNTIME_KIND_FIELD} has unsupported value {kind:?}; expected {TYPESAFE_SYSTEM_ONE_RUNTIME_KIND:?}"
+        ));
+    }
+    Ok(Some(kind))
+}
+
+/// Read and validate an optional `embeddingInputTypeMode` from either model
+/// metadata or binding extra parameters.
+///
+/// # Errors
+/// Fails closed when the key is present with an unrecognised value or wrong type.
+pub(crate) fn parse_embedding_input_type_mode(
+    source: &serde_json::Value,
+    field_name: &str,
+) -> Result<Option<EmbeddingInputTypeMode>, String> {
+    let Some(value) = source.get(EMBEDDING_INPUT_TYPE_MODE_FIELD) else {
+        return Ok(None);
+    };
+    serde_json::from_value::<EmbeddingInputTypeMode>(value.clone()).map(Some).map_err(|error| {
+        format!("{field_name}.{EMBEDDING_INPUT_TYPE_MODE_FIELD} is invalid: {error}")
+    })
+}
+
+/// Effective embedding input-type mode for a resolved binding's parameters.
+/// An explicit binding value overrides the model-catalog projection.
+#[must_use]
+pub(crate) fn resolved_embedding_input_type_mode(
+    extra_parameters_json: &serde_json::Value,
+) -> EmbeddingInputTypeMode {
+    if let Ok(Some(mode)) =
+        parse_embedding_input_type_mode(extra_parameters_json, "extraParametersJson")
+    {
+        return mode;
+    }
+    extra_parameters_json
+        .get(RESOLVED_EMBEDDING_INPUT_TYPE_MODE_FIELD)
+        .and_then(|value| serde_json::from_value::<EmbeddingInputTypeMode>(value.clone()).ok())
+        .unwrap_or(EmbeddingInputTypeMode::None)
+}
+
+/// Read and validate optional default embedding request parameters from
+/// `metadataJson`.
+///
+/// # Errors
+/// Fails closed when `embeddingRequestDefaults` is not a JSON object or
+/// attempts to set protocol-owned or reserved internal keys.
+pub(crate) fn model_embedding_request_defaults(
+    metadata_json: &serde_json::Value,
+) -> Result<Option<&serde_json::Map<String, serde_json::Value>>, String> {
+    let Some(value) = metadata_json.get(EMBEDDING_REQUEST_DEFAULTS_FIELD) else {
+        return Ok(None);
+    };
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "metadataJson.{EMBEDDING_REQUEST_DEFAULTS_FIELD} must be a JSON object"
+        ));
+    };
+    for key in object.keys() {
+        if matches!(
+            key.as_str(),
+            "model"
+                | "input"
+                | "input_type"
+                | REASONING_MODE_FIELD
+                | EMBEDDING_INPUT_TYPE_MODE_FIELD
+        ) || key.starts_with("_provider")
+        {
+            return Err(format!(
+                "metadataJson.{EMBEDDING_REQUEST_DEFAULTS_FIELD} must not contain reserved key {key:?}"
+            ));
+        }
+    }
+    Ok(Some(object))
+}
+
 /// The typed selected reasoning mode as stored in one binding's
 /// `extra_parameters_json`: an explicit version beside the mode. Parsed only
 /// through [`Self::from_binding_json`] so an unknown or versionless form is
@@ -504,6 +641,8 @@ pub struct ProviderRuntimeProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_protocol: Option<ProviderToolProtocol>,
     pub embeddings_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_path: Option<String>,
     pub models_path: Option<String>,
     /// Ordered relevance-level descriptions (lowest to highest) that one
     /// SystemOne `Score` question carries when a decision runtime scores a

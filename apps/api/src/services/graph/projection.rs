@@ -7,14 +7,11 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::domains::ops::{GRAPH_STATUS_EMPTY, GRAPH_STATUS_READY};
-use crate::services::graph::projection_guard::GraphWriteFailureDecision;
 use crate::{
     app::state::AppState,
     infra::{
-        knowledge_plane::LibraryProjectionTargets,
         knowledge_rows::{
-            GraphViewData, GraphViewEdgeWrite, GraphViewNodeWrite, GraphViewWriteError,
-            sanitize_graph_view_writes,
+            GraphViewData, GraphViewEdgeWrite, GraphViewNodeWrite, sanitize_graph_view_writes,
         },
         repositories::{
             self, RuntimeGraphSnapshotRow, content_document_list_repository,
@@ -54,8 +51,6 @@ pub struct GraphProjectionOutcome {
 struct ProjectionWrites {
     nodes: Vec<GraphViewNodeWrite>,
     edges: Vec<GraphViewEdgeWrite>,
-    remove_node_ids: Vec<Uuid>,
-    remove_edge_ids: Vec<Uuid>,
     projection_pruned_node_ids: Vec<Uuid>,
     projection_pruned_edge_ids: Vec<Uuid>,
 }
@@ -294,17 +289,7 @@ pub(crate) async fn project_normalized_graph(
         sanitize_task.await.context("graph projection sanitize task panicked")?;
     prune_disallowed_projection_rows(state, scope, &projection_writes).await?;
 
-    if let Err(error) =
-        execute_projection_write_with_guard(state, scope, "library_projection", || {
-            state.graph_store.replace_library_projection(
-                scope.library_id,
-                scope.projection_version,
-                &projection_writes.nodes,
-                &projection_writes.edges,
-            )
-        })
-        .await
-    {
+    if let Err(error) = verify_projection_ownership(state, scope).await {
         let failure_message = error.to_string();
         persist_runtime_graph_snapshot(
             state,
@@ -485,6 +470,17 @@ async fn prune_rebuilt_graph_projection(
     connection: &mut PgConnection,
     scope: &GraphProjectionScope,
 ) -> Result<(usize, usize), GraphServiceError> {
+    // Keep the rebuild's hash joins and endpoint unions in memory within this
+    // repeatable-read transaction, and avoid stale generic plans on a brand-new
+    // projection_version.
+    sqlx::query("select set_config('work_mem', '64MB', true)")
+        .execute(&mut *connection)
+        .await
+        .context("failed to set rebuild prune work_mem")?;
+    sqlx::query("select set_config('plan_cache_mode', 'force_custom_plan', true)")
+        .execute(&mut *connection)
+        .await
+        .context("failed to set rebuild prune plan_cache_mode")?;
     let guard = &state.bulk_ingest_hardening_services.graph_quality_guard;
     let mut classifier = RebuildProjectionClassifier::default();
     repositories::visit_runtime_graph_rebuild_nodes(
@@ -621,7 +617,6 @@ fn projection_writes_from_rows(
             metadata_json: node.metadata_json.clone(),
         })
         .collect::<Vec<_>>();
-    let input_node_ids = node_writes.iter().map(|node| node.node_id).collect::<BTreeSet<_>>();
     let projection_pruned_node_ids = node_writes
         .iter()
         .filter(|node| !quality_guard.allows_node(&node.node_type, &node.label))
@@ -641,7 +636,6 @@ fn projection_writes_from_rows(
             metadata_json: edge.metadata_json.clone(),
         })
         .collect::<Vec<_>>();
-    let input_edge_ids = edge_writes.iter().map(|edge| edge.edge_id).collect::<BTreeSet<_>>();
     let projection_pruned_edge_ids = edge_writes
         .iter()
         .filter(|edge| {
@@ -654,17 +648,9 @@ fn projection_writes_from_rows(
         quality_guard.filter_projection(&GraphViewData { nodes: node_writes, edges: edge_writes });
     let (nodes, edges, _skipped_edge_count) =
         sanitize_graph_view_writes(&filtered.nodes, &filtered.edges);
-    let retained_node_ids = nodes.iter().map(|node| node.node_id).collect::<BTreeSet<_>>();
-    let retained_edge_ids = edges.iter().map(|edge| edge.edge_id).collect::<BTreeSet<_>>();
-    let remove_node_ids =
-        input_node_ids.difference(&retained_node_ids).copied().collect::<Vec<_>>();
-    let remove_edge_ids =
-        input_edge_ids.difference(&retained_edge_ids).copied().collect::<Vec<_>>();
     ProjectionWrites {
         nodes,
         edges,
-        remove_node_ids,
-        remove_edge_ids,
         projection_pruned_node_ids: projection_pruned_node_ids.into_iter().collect(),
         projection_pruned_edge_ids,
     }
@@ -794,29 +780,10 @@ async fn project_targeted_normalized_graph(
         )
         .await
         .context("failed to load incident graph edges for targeted projection prune")?;
-    projection_writes
-        .projection_pruned_edge_ids
-        .extend(projection_pruned_incident_edge_ids.iter().copied());
+    projection_writes.projection_pruned_edge_ids.extend(projection_pruned_incident_edge_ids);
     projection_writes.projection_pruned_edge_ids.sort_unstable();
     projection_writes.projection_pruned_edge_ids.dedup();
     prune_disallowed_projection_rows(state, scope, &projection_writes).await?;
-
-    let remove_node_ids = scope
-        .targeted_node_ids
-        .iter()
-        .copied()
-        .chain(projection_writes.remove_node_ids.iter().copied())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let remove_edge_ids = targeted_edge_ids
-        .iter()
-        .copied()
-        .chain(projection_writes.remove_edge_ids.iter().copied())
-        .chain(projection_pruned_incident_edge_ids)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
 
     let counts = repositories::count_admitted_runtime_graph_projection(
         &state.persistence.postgres,
@@ -843,19 +810,7 @@ async fn project_targeted_normalized_graph(
     .await
     .context("failed to claim targeted graph snapshot build")?;
 
-    if let Err(error) =
-        execute_projection_write_with_guard(state, scope, "targeted_projection", || {
-            state.graph_store.refresh_library_projection_targets(LibraryProjectionTargets {
-                library_id: scope.library_id,
-                projection_version: scope.projection_version,
-                remove_node_ids: &remove_node_ids,
-                remove_edge_ids: &remove_edge_ids,
-                nodes: &projection_writes.nodes,
-                edges: &projection_writes.edges,
-            })
-        })
-        .await
-    {
+    if let Err(error) = verify_projection_ownership(state, scope).await {
         let failure_message = error.to_string();
         persist_runtime_graph_snapshot(
             state,
@@ -907,16 +862,10 @@ const PROJECTION_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Pause between non-blocking lock attempts.
 const PROJECTION_LOCK_RETRY: Duration = Duration::from_millis(100);
 
-async fn execute_projection_write_with_guard<F, Fut>(
+async fn verify_projection_ownership(
     state: &AppState,
     scope: &GraphProjectionScope,
-    _scope_kind: &str,
-    operation: F,
-) -> anyhow::Result<()>
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<(), GraphViewWriteError>>,
-{
+) -> anyhow::Result<()> {
     // Never block on the advisory lock while holding a pooled transaction:
     // reconcile callers keep row locks on the projection tables until their
     // transaction ends, so a blocking wait here can outlive the competing
@@ -952,7 +901,7 @@ where
     .await
     .context("failed to verify graph snapshot build ownership")?;
     let result = if build_is_current {
-        execute_projection_write_retries(state, operation).await
+        Ok(())
     } else {
         Err(anyhow!(
             "graph snapshot publish conflict: build {} no longer owns library {} projection {}",
@@ -970,32 +919,6 @@ where
         (Err(error), Ok(())) => Err(error),
         (Ok(()), Err(release_error)) => Err(release_error),
         (Err(error), Err(release_error)) => Err(release_error).context(error.to_string()),
-    }
-}
-
-async fn execute_projection_write_retries<F, Fut>(
-    state: &AppState,
-    operation: F,
-) -> anyhow::Result<()>
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<(), GraphViewWriteError>>,
-{
-    let guard = &state.resolve_settle_blockers_services.graph_projection_guard;
-    let mut contention_retries = 0usize;
-    loop {
-        match operation().await {
-            Ok(()) => return Ok(()),
-            Err(error) => match guard.classify_write_error(&error, contention_retries + 1) {
-                GraphWriteFailureDecision::RetryContention => {
-                    contention_retries += 1;
-                    sleep(Duration::from_millis(200)).await;
-                }
-                GraphWriteFailureDecision::FailTerminal => {
-                    return Err(anyhow!(error.to_string()));
-                }
-            },
-        }
     }
 }
 
@@ -1166,8 +1089,6 @@ mod tests {
         assert!(projection_writes.nodes.iter().all(|node| node.node_id != literal_id));
         assert_eq!(projection_writes.edges.len(), 1);
         assert_eq!(projection_writes.edges[0].to_node_id, entity_id);
-        assert_eq!(projection_writes.remove_node_ids, vec![literal_id]);
-        assert_eq!(projection_writes.remove_edge_ids.len(), 1);
         assert_eq!(projection_writes.projection_pruned_node_ids, vec![literal_id]);
         assert_eq!(projection_writes.projection_pruned_edge_ids.len(), 1);
     }
@@ -1182,7 +1103,6 @@ mod tests {
         let projection_writes = projection_writes_from_rows(&quality_guard, &nodes, &[]);
 
         assert!(projection_writes.nodes.is_empty());
-        assert_eq!(projection_writes.remove_node_ids, vec![orphan_id]);
         assert!(projection_writes.projection_pruned_node_ids.is_empty());
         assert!(projection_writes.projection_pruned_edge_ids.is_empty());
     }
@@ -1204,7 +1124,6 @@ mod tests {
             "document:alpha--invalid--entity:alpha",
         );
         rejected_edge.relation_type = "Invalid Predicate".to_string();
-        let rejected_edge_id = rejected_edge.id;
 
         let projection_writes =
             projection_writes_from_rows(&quality_guard, &nodes, &[rejected_edge]);
@@ -1212,8 +1131,6 @@ mod tests {
         assert_eq!(projection_writes.nodes.len(), 1);
         assert_eq!(projection_writes.nodes[0].node_id, document_id);
         assert!(projection_writes.edges.is_empty());
-        assert_eq!(projection_writes.remove_node_ids, vec![entity_id]);
-        assert_eq!(projection_writes.remove_edge_ids, vec![rejected_edge_id]);
         assert!(projection_writes.projection_pruned_node_ids.is_empty());
         assert!(projection_writes.projection_pruned_edge_ids.is_empty());
     }
@@ -1277,11 +1194,19 @@ mod tests {
             assert_eq!(edge_count, expected.edges.len());
             assert_eq!(
                 removed_nodes.into_iter().collect::<BTreeSet<_>>(),
-                expected.remove_node_ids.into_iter().collect()
+                nodes
+                    .iter()
+                    .map(|n| n.id)
+                    .filter(|id| !expected.nodes.iter().any(|n| n.node_id == *id))
+                    .collect()
             );
             assert_eq!(
                 removed_edges.into_iter().collect::<BTreeSet<_>>(),
-                expected.remove_edge_ids.into_iter().collect()
+                edges
+                    .iter()
+                    .map(|e| e.id)
+                    .filter(|id| !expected.edges.iter().any(|e| e.edge_id == *id))
+                    .collect()
             );
         }
     }

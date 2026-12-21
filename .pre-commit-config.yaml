@@ -51,7 +51,7 @@ repos:
         name: migration policy and frozen-file integrity
         entry: make migration-check
         language: system
-        files: ^(apps/api/migrations/.*\.sql|scripts/ops/lint_migrations\.sh|Makefile)$
+        files: ^(apps/api/migrations/.*\.sql|apps/api/ops/lint_migrations\.sh|Makefile)$
         pass_filenames: false
         stages: [pre-commit]
 

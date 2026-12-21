@@ -70,7 +70,6 @@ for (const width of [320, 1440]) {
         await holdTokenListAfterDelete(page)
         await openMockedApp(page, '/admin/access', {
           authenticated: true,
-          telemetryConsent: 'denied',
           tokens: [revoked, kept],
         })
         const search = page.getByRole('searchbox')

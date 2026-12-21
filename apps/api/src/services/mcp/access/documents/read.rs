@@ -60,6 +60,7 @@ pub(crate) async fn read_document(
     if state_view.readability_state != McpReadabilityState::Readable {
         tx.commit().await.map_err(|error| ApiError::internal_with_log(error, "internal"))?;
         return Ok(McpReadDocumentResponse {
+            document_hint: None,
             document_id: state_view.document_id,
             document_title: state_view.document_title,
             library_id: state_view.library.id,
@@ -134,6 +135,7 @@ pub(crate) async fn read_document(
     });
 
     Ok(McpReadDocumentResponse {
+        document_hint: state_view.document_hint,
         document_id: state_view.document_id,
         document_title: state_view.document_title,
         library_id: state_view.library.id,
@@ -316,7 +318,17 @@ pub(crate) async fn resolve_document_state(
     {
         return Err(ApiError::resource_not_found("document", document_id));
     }
+    let document_hint = readable_revision.as_ref().and_then(|revision| {
+        crate::services::content::document_hint::resolve_document_hint(
+            &revision.revision_kind,
+            revision.source_uri.as_deref(),
+            revision.document_hint.as_deref(),
+            None,
+            library.include_document_hint_in_mcp_answers,
+        )
+    });
     Ok(ResolvedDocumentState {
+        document_hint,
         snapshot,
         document_id,
         document_title,

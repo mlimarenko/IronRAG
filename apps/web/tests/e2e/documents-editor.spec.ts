@@ -23,7 +23,6 @@ for (const { width, theme, fileName, mimeType, body } of [
       () =>
         openMockedApp(page, `/documents?documentId=${id}`, {
           authenticated: true,
-          telemetryConsent: 'denied',
           documents: {
             document: { id, fileName, mimeType, body: 'Rendered preview' },
             revisions: [

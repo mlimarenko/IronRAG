@@ -412,3 +412,43 @@ fn a_price_with_no_declared_unit_is_not_recorded() {
         "RUB"
     );
 }
+
+#[test]
+fn listing_discovery_reads_nvidia_vlm_systemone_and_litellm_decision_fields() {
+    let nvidia_vlm = discovered_model_from_listing_entry(
+        &serde_json::json!({
+            "id": "moonshotai/kimi-k3.1-pro",
+            "context_window": 1_048_576,
+            "model_type": "vlm"
+        }),
+        None,
+    )
+    .expect("id");
+    assert_eq!(nvidia_vlm.context_window, Some(1_048_576));
+    assert_eq!(nvidia_vlm.input_modalities, vec!["text", "image"]);
+    assert_eq!(nvidia_vlm.runtime_kind, None);
+
+    let nvidia_decision = discovered_model_from_listing_entry(
+        &serde_json::json!({
+            "id": "nvidia/nemotron-3.5-decision-8b",
+            "supported_endpoints": ["/v1/decisions", "/v1/systemone"]
+        }),
+        None,
+    )
+    .expect("id");
+    assert_eq!(nvidia_decision.runtime_kind.as_deref(), Some("typesafe_system_one"));
+
+    let litellm_decision = discovered_model_from_listing_entry(
+        &serde_json::json!({
+            "id": "perplexity-ai/pplx-decider-v1.3",
+            "mode": "decisions",
+            "max_input_tokens": 32768,
+            "max_output_tokens": 1024
+        }),
+        None,
+    )
+    .expect("id");
+    assert_eq!(litellm_decision.runtime_kind.as_deref(), Some("typesafe_system_one"));
+    assert_eq!(litellm_decision.context_window, Some(32768));
+    assert_eq!(litellm_decision.max_output_tokens, Some(1024));
+}

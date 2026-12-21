@@ -92,7 +92,7 @@ pub async fn get_document_costs_read_snapshot<'e>(
                     select 1
                     from billing_execution_cost_rollup_state rollup_state
                     where rollup_state.library_id = $1
-                      and rollup_state.applied_generation < rollup_state.dirty_generation
+                      and rollup_state.is_dirty
                 ) as rollup_dirty,
                 (
                     select rollup_state.terminal_error_code
@@ -196,7 +196,7 @@ pub async fn get_library_cost_read_snapshot<'e>(
                     select 1
                     from billing_execution_cost_rollup_state rollup_state
                     where rollup_state.library_id = $1
-                      and rollup_state.applied_generation < rollup_state.dirty_generation
+                      and rollup_state.is_dirty
                 ) as rollup_dirty,
                 (
                     select rollup_state.terminal_error_code
@@ -282,7 +282,7 @@ pub async fn get_workspace_cost_read_snapshot<'e>(
                     select 1
                     from billing_execution_cost_rollup_state rollup_state
                     where rollup_state.workspace_id = $1
-                      and rollup_state.applied_generation < rollup_state.dirty_generation
+                      and rollup_state.is_dirty
                 ) as rollup_dirty,
                 (
                     select rollup_state.terminal_error_code

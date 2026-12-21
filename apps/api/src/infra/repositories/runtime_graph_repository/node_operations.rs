@@ -166,30 +166,6 @@ pub struct RuntimeGraphDocumentNodeInput<'a> {
     pub projection_version: i64,
 }
 
-/// Loads one active runtime graph node for a projection version.
-///
-/// # Errors
-/// Returns any `SQLx` error raised while querying the graph node.
-pub async fn get_runtime_graph_node_by_key(
-    pool: &PgPool,
-    library_id: Uuid,
-    identity_key: &str,
-    projection_version: i64,
-) -> Result<Option<RuntimeGraphNodeRow>, sqlx::Error> {
-    sqlx::query_as::<_, RuntimeGraphNodeRow>(concat!(
-        "select ",
-        runtime_graph_node_columns!(),
-        "
-         from runtime_graph_node
-         where library_id = $1 and \u{63}anonical_key = $2 and projection_version = $3"
-    ))
-    .bind(library_id)
-    .bind(identity_key)
-    .bind(projection_version)
-    .fetch_optional(pool)
-    .await
-}
-
 /// One row worth of input for `bulk_upsert_runtime_graph_nodes`. Kept
 /// separate from `RuntimeGraphNodeRow` because the bulk path carries
 /// only what the caller supplies — `id`, `created_at`, `updated_at`,
@@ -276,25 +252,6 @@ where
     .bind(&metadatas)
     .bind(&supports)
     .fetch_all(executor)
-    .await
-}
-
-/// Loads matching nodes in one projection. Match rows by identity key, not position.
-///
-/// # Errors
-/// Returns any `SQLx` error raised while querying the graph nodes.
-pub async fn list_runtime_graph_nodes_by_identity_keys(
-    pool: &PgPool,
-    library_id: Uuid,
-    identity_keys: &[String],
-    projection_version: i64,
-) -> Result<Vec<RuntimeGraphNodeRow>, sqlx::Error> {
-    list_runtime_graph_nodes_by_identity_keys_with_executor(
-        pool,
-        library_id,
-        identity_keys,
-        projection_version,
-    )
     .await
 }
 

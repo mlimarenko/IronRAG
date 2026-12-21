@@ -73,71 +73,7 @@ pub(super) async fn finalize_grounded_retrieve_failure(
     Ok(map_query_execution_failure(&failed.id, &failed.query_text, &failure))
 }
 
-pub(super) async fn finalize_grounded_runtime_execution(
-    finalization: QueryFinalization<'_>,
-    runtime_session: RuntimeExecutionSession,
-    outcome: RuntimeTerminalOutcome<QueryAnswerTaskSuccess, QueryAnswerTaskFailure>,
-) -> Result<query_repository::QueryExecutionRow, ApiError> {
-    let QueryFinalization {
-        state,
-        command,
-        conversation,
-        execution,
-        async_operation_id,
-        interruption_guard,
-    } = finalization;
-    let runtime_result = state
-        .agent_runtime
-        .executor()
-        .finalize_session::<QueryAnswerTask>(runtime_session, outcome)
-        .await;
-    runtime_persistence::persist_runtime_result(
-        &state.persistence.postgres,
-        &runtime_result.execution,
-        &runtime_result.trace,
-    )
-    .await
-    .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
-    let terminal_execution = load_terminal_query_execution(state, execution).await?;
-    match &runtime_result.outcome {
-        RuntimeTerminalOutcome::Completed { .. } | RuntimeTerminalOutcome::Recovered { .. } => {
-            update_query_async_operation_ready(
-                state,
-                async_operation_id,
-                runtime_result.execution.completed_at,
-            )
-            .await;
-            Ok(terminal_execution)
-        }
-        RuntimeTerminalOutcome::Failed { failure, summary }
-        | RuntimeTerminalOutcome::Canceled { failure, summary } => {
-            update_query_async_operation_failed(
-                state,
-                async_operation_id,
-                &runtime_result.outcome,
-                runtime_result.execution.completed_at,
-                &summary.code,
-            )
-            .await;
-            append_query_runtime_policy_audit(
-                state,
-                command.author_principal_id,
-                conversation,
-                terminal_execution.id,
-                &runtime_result,
-            )
-            .await;
-            interruption_guard.disarm();
-            Err(map_query_execution_failure(
-                &terminal_execution.id,
-                &terminal_execution.query_text,
-                failure,
-            ))
-        }
-    }
-}
-
-pub(super) async fn finalize_agent_runtime_execution(
+pub(super) async fn finalize_runtime_execution(
     finalization: QueryFinalization<'_>,
     runtime_session: RuntimeExecutionSession,
     outcome: RuntimeTerminalOutcome<QueryAnswerTaskSuccess, QueryAnswerTaskFailure>,
@@ -268,7 +204,7 @@ pub(super) async fn seed_query_runtime_session(
 ) -> Result<RuntimeExecutionSession, ApiError> {
     let task_spec = QueryAnswerTask::spec();
     let runtime_overrides = bounded_runtime_overrides(state, &task_spec);
-    let request = TextRequestBuilder::<QueryAnswerTask>::new(
+    let request = RuntimeTaskRequest::<QueryAnswerTask>::new(
         QueryAnswerTaskInput {
             query_execution_id,
             question: conversation_context.current_question_text.clone(),
@@ -278,8 +214,7 @@ pub(super) async fn seed_query_runtime_session(
         RuntimeExecutionOwner::query_execution(query_execution_id),
     )
     .with_surface_kind(surface_kind)
-    .with_budget_limits(runtime_overrides.max_turns, runtime_overrides.max_parallel_actions)
-    .build();
+    .with_overrides(runtime_overrides);
 
     state
         .agent_runtime

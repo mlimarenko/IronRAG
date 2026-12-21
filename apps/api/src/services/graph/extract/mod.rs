@@ -42,10 +42,10 @@ pub(crate) use prompt::build_graph_extraction_prompt;
 
 use crate::{
     agent_runtime::{
-        builder::StructuredRequestBuilder,
         executor::RuntimeExecutionSession,
         persistence as runtime_persistence,
         response::{RuntimeRecoveryOutcome, RuntimeTerminalOutcome},
+        task::RuntimeTaskRequest,
         tasks::graph_extract::{GraphExtractTask, GraphExtractTaskInput},
     },
     app::state::AppState,
@@ -831,7 +831,7 @@ async fn seed_graph_extract_runtime_session(
     RuntimeExecutionSession,
     crate::agent_runtime::executor::RuntimeExecutionError,
 > {
-    let runtime_request = StructuredRequestBuilder::<GraphExtractTask>::new(
+    let runtime_request = RuntimeTaskRequest::<GraphExtractTask>::new(
         GraphExtractTaskInput {
             library_id: request.library_id,
             document_id: request.document.id,
@@ -842,11 +842,7 @@ async fn seed_graph_extract_runtime_session(
         },
         RuntimeExecutionOwner::graph_extraction_attempt(graph_extraction_id),
     )
-    .with_budget_limits(
-        runtime_context.runtime_overrides.max_turns,
-        runtime_context.runtime_overrides.max_parallel_actions,
-    )
-    .build();
+    .with_overrides(runtime_context.runtime_overrides);
 
     state
         .agent_runtime

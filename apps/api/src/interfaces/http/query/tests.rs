@@ -1215,3 +1215,28 @@ async fn progress_reporter_guard_aborts_loop_on_drop() {
         "dropping the AbortOnDrop guard must abort the progress loop before it reports",
     );
 }
+
+#[test]
+fn project_ui_evidence_bundle_deduplicates_identical_uncited_segments() {
+    let rev_id = Uuid::from_u128(42);
+    let doc_id = Uuid::from_u128(43);
+    let segments = (100..107_u128)
+        .map(|segment_id| {
+            let mut seg = prepared_segment_reference(2, segment_id);
+            seg.revision_id = rev_id;
+            seg.document_id = Some(doc_id);
+            seg.document_title = Some("attachment.jpg".into());
+            seg
+        })
+        .collect();
+    let evidence = evidence_bundle_with_references(
+        vec![chunk_reference(1, 10)],
+        segments,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let projected = project_ui_evidence_bundle(evidence);
+    assert_eq!(projected.prepared_segment_references.len(), 1);
+    assert_eq!(projected.reference_summary.as_ref().map(|s| s.total_count), Some(2));
+}

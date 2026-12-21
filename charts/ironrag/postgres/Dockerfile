@@ -9,6 +9,7 @@ ARG ZSTD_VERSION=1.5.4+dfsg2-5+deb12u1
 ARG ZLIB_VERSION=1:1.2.13.dfsg-1+deb12u1
 ARG GLIBC_VERSION=2.36-9+deb12u15
 ARG UTIL_LINUX_VERSION=2.38.1-5+deb12u4
+ARG SHADOW_VERSION=1:4.13.1+dfsg1-0+deb12u1
 
 # The image runs as uid 999, so the entrypoint never needs gosu. Remove the
 # base image's Go 1.24.6 gosu binary: it is unused and carries a stdlib CVE.
@@ -32,6 +33,7 @@ RUN set -eu; \
         "zlib1g=${ZLIB_VERSION}" \
         "libc-bin=${GLIBC_VERSION}" "libc-l10n=${GLIBC_VERSION}" \
         "libc6=${GLIBC_VERSION}" "locales=${GLIBC_VERSION}" \
+        "login=${SHADOW_VERSION}" "passwd=${SHADOW_VERSION}" \
         "bsdutils=1:${UTIL_LINUX_VERSION}" \
         "libblkid1=${UTIL_LINUX_VERSION}" "libfdisk1=${UTIL_LINUX_VERSION}" \
         "libmount1=${UTIL_LINUX_VERSION}" "libsmartcols1=${UTIL_LINUX_VERSION}" \

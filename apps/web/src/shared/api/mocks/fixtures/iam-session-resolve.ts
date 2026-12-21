@@ -20,7 +20,7 @@ export const shellViewerFixture: ShellViewer = {
 }
 
 const DEFAULT_IAM_SESSION_RESOLVE = {
-  bootstrapStatus: { setupRequired: false, ssoAvailable: false },
+  bootstrapStatus: { setupRequired: false, ssoAvailable: false, telemetryEnabled: true },
   locale: 'en',
   me: {
     effectiveGrants: [],

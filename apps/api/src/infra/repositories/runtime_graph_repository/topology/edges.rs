@@ -84,6 +84,65 @@ pub struct RuntimeGraphEdgeCompactRow {
     pub support_count: i32,
 }
 
+#[derive(Debug, FromRow)]
+pub struct GraphPreviewRow {
+    pub from_node_id: Uuid,
+    pub from_label: String,
+    pub from_node_type: String,
+    pub to_node_id: Uuid,
+    pub to_label: String,
+    pub to_node_type: String,
+    pub relation_type: String,
+    pub support_count: i32,
+}
+
+pub async fn graph_preview(
+    pool: &PgPool,
+    library_id: Uuid,
+) -> Result<Vec<GraphPreviewRow>, sqlx::Error> {
+    sqlx::query_as::<_, GraphPreviewRow>(concat!(
+        "with candidates as (
+            select edge.id, edge.library_id, edge.projection_version, edge.from_node_id,
+                edge.to_node_id, edge.relation_type, edge.support_count, edge.created_at
+            from runtime_graph_snapshot snapshot
+            join runtime_graph_edge edge on edge.library_id = snapshot.library_id
+                and edge.projection_version = snapshot.projection_version
+            where snapshot.library_id = $1
+                and snapshot.graph_status in ('ready', 'stale')
+                and snapshot.projection_version > 0 and snapshot.topology_generation > 0
+                and snapshot.node_count >= 0 and snapshot.edge_count >= 0
+                and btrim(edge.relation_type) <> '' and edge.from_node_id <> edge.to_node_id
+            order by edge.support_count desc, edge.relation_type, edge.created_at, edge.id
+            offset 0
+        )
+        select edge.from_node_id, visible.from_label, visible.from_node_type,
+            edge.to_node_id, visible.to_label, visible.to_node_type,
+            edge.relation_type, edge.support_count
+        from candidates edge
+        cross join lateral (
+        select source.label as from_label, source.node_type as from_node_type,
+            target.label as to_label, target.node_type as to_node_type
+        from runtime_graph_node source
+        join runtime_graph_node target on target.library_id = edge.library_id
+            and target.projection_version = edge.projection_version and target.id = edge.to_node_id
+            and target.node_type <> 'document'
+        where source.library_id = edge.library_id
+            and source.projection_version = edge.projection_version and source.id = edge.from_node_id
+            and source.node_type <> 'document'
+        and ",
+        current_graph_target!("edge", "edge"),
+        " and ",
+        current_graph_target!("source", "node"),
+        " and ",
+        current_graph_target!("target", "node"),
+        " offset 0) visible
+        order by edge.support_count desc, edge.relation_type, edge.created_at, edge.id limit 200"
+    ))
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn list_admitted_runtime_graph_edges_compact_by_library(
     pool: &PgPool,
     library_id: Uuid,

@@ -26,7 +26,6 @@ for (const width of [1280, 390, 320] as const) {
     }, theme)
     await openMockedApp(page, '/assistant', {
       authenticated: true,
-      telemetryConsent: 'denied',
       querySessions: [session],
     })
 

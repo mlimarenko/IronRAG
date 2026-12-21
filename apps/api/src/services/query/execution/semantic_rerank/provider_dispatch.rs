@@ -153,7 +153,7 @@ pub(super) async fn call_rerank_provider(
         provider_call_id,
         provider_timeout,
     } = request;
-    if binding.provider_runtime_kind() == Some(TYPESAFE_SYSTEM_ONE_RUNTIME_KIND) {
+    if binding.uses_system_one_decision_runtime() {
         call_decision_provider(binding, prepared, provider_budget, transport, provider_timeout)
             .await
     } else {

@@ -88,6 +88,7 @@ from .source import (
 from .state import CursorRow, DocumentLocation, StateStore
 
 log = get_logger(__name__)
+_SYNC_ITEM_ERROR = "sync.item_error"
 
 
 _ERROR_TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,128}")
@@ -487,15 +488,15 @@ class SyncManager:
                     self._clear_item_timeout(ref)
                     report.errors += 1 + int(exc.dependent_error is not None)
                     log.error(
-                        "sync.item_error",
+                        _SYNC_ITEM_ERROR,
                         kind=ref.kind,
                         item_id=ref.item_id,
                         dependent_error=(
-                            _sync_error_fields("sync.item_error", exc.dependent_error)
+                            _sync_error_fields(_SYNC_ITEM_ERROR, exc.dependent_error)
                             if exc.dependent_error is not None
                             else None
                         ),
-                        **_sync_error_fields("sync.item_error", exc.primary_error),
+                        **_sync_error_fields(_SYNC_ITEM_ERROR, exc.primary_error),
                     )
                     for dep in exc.dependent_outcomes:
                         seen.setdefault(dep.ref.kind, set()).add(dep.ref.item_id)
@@ -506,10 +507,10 @@ class SyncManager:
                 except Exception as exc:
                     self._clear_item_timeout(ref)
                     log.error(
-                        "sync.item_error",
+                        _SYNC_ITEM_ERROR,
                         kind=ref.kind,
                         item_id=ref.item_id,
-                        **_sync_error_fields("sync.item_error", exc),
+                        **_sync_error_fields(_SYNC_ITEM_ERROR, exc),
                     )
                     report.errors += 1
                     return
@@ -1078,7 +1079,12 @@ class SyncManager:
 
 
 def _log_outcome(outcome: OrchestrationOutcome) -> None:
-    level = log.warning if outcome.action in ("unrouted", "fetch_deferred") else log.info
+    if outcome.action in ("unrouted", "fetch_deferred"):
+        level = log.warning
+    elif outcome.action == "noop_unchanged":
+        level = log.debug
+    else:
+        level = log.info
     level(
         f"sync.item.{outcome.action}",
         kind=outcome.ref.kind,

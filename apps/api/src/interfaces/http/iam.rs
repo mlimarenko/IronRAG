@@ -5,7 +5,6 @@ mod types;
 mod access;
 mod mappers;
 pub(crate) mod oidc;
-pub(crate) mod preferences;
 mod service_identities;
 mod tokens;
 mod users;
@@ -37,7 +36,6 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use self::{
-    preferences::{get_iam_preferences, seed_iam_preferences, update_iam_preferences},
     session::{
         get_bootstrap_status, get_session, login_session, logout_session, resolve_session,
         setup_bootstrap_admin,
@@ -76,8 +74,6 @@ pub fn router() -> Router<AppState> {
         .route("/iam/oidc/login", get(oidc::oidc_login))
         .route("/iam/oidc/callback", get(oidc::oidc_callback))
         .route("/iam/me", get(get_me))
-        .route("/iam/preferences", get(get_iam_preferences).put(update_iam_preferences))
-        .route("/iam/preferences/seed", post(seed_iam_preferences))
         .route("/iam/users", get(list_users).post(create_user))
         .route("/iam/users/{userId}", patch(set_user_role).delete(delete_user))
         .route("/iam/users/{userId}/access", get(get_user_access).put(set_user_access))

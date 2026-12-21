@@ -194,7 +194,10 @@ export function BindingsSection({
         allowedBindingPurposes: [editingPurpose],
         contextWindow: listed?.contextWindow ?? null,
         maxOutputTokens: listed?.maxOutputTokens ?? null,
-        metadataJson: { observedInputModalities: listed?.inputModalities ?? [] },
+        metadataJson: {
+          observedInputModalities: listed?.inputModalities ?? [],
+          ...(listed?.runtimeKind ? { runtimeKind: listed.runtimeKind } : {}),
+        },
         pricing: listed?.pricing ?? null,
       })
       return created.id

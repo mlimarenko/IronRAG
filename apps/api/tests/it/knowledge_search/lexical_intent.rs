@@ -44,7 +44,7 @@ async fn seed_lexical_document(
         ids.push(chunk_id);
     }
     let source = chunks.join("\n");
-    seed_prepared_structured_revision(
+    seed_structured_artifact(
         &fixture.document_store,
         PreparedStructuredRevisionSeed {
             workspace_id,
@@ -56,6 +56,7 @@ async fn seed_lexical_document(
         },
     )
     .await?;
+    publish_search_source(&fixture.postgres, revision_id, file_name).await?;
     Ok(ids)
 }
 

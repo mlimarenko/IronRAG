@@ -25,7 +25,6 @@ for (const [width, locale, theme] of [
     })
     await openMockedApp(page, '/assistant', {
       authenticated: true,
-      telemetryConsent: 'denied',
       libraries: [library],
       ai: {},
     })
@@ -54,7 +53,6 @@ test('a reader gets help instead of a link to restricted settings', async ({ pag
   const issues = watchBrowserIssues(page, { readOnly: true })
   await openMockedApp(page, '/assistant', {
     authenticated: true,
-    telemetryConsent: 'denied',
     viewer: { ...shellViewerFixture, role: 'viewer', isAdmin: false, accessLabel: 'Viewer' },
     libraries: [catalogLibrary({ runtimeReadiness: { missingBindingPurposes: ['agent'] } })],
   })
@@ -94,7 +92,6 @@ for (const [width, theme] of [
     }, theme)
     await openMockedApp(page, '/assistant', {
       authenticated: true,
-      telemetryConsent: 'denied',
       querySessions: [session],
       queryConversations: {
         [session.id]: {

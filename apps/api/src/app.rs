@@ -213,7 +213,6 @@ async fn run_http_api(
         graph_progress_checkpoint_interval_seconds = state
             .pipeline_hardening
             .graph_progress_checkpoint_interval_seconds,
-        graph_retry_limit = state.resolve_settle_blockers.projection_retry_limit,
         provider_request_size_soft_limit_bytes = state
             .resolve_settle_blockers
             .provider_request_size_soft_limit_bytes,

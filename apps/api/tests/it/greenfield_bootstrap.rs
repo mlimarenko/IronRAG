@@ -435,7 +435,7 @@ fn baseline_and_live_recovery_cover_structured_block_fk_children() {
     let baseline = include_str!("../../migrations/0001_init.sql");
     let live_recovery = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../scripts/ops/apply-knowledge-structured-block-fk-indexes.sql"
+        "/ops/apply-knowledge-structured-block-fk-indexes.sql"
     ));
 
     for (table_name, column_name, index_name, constraint_name) in [
@@ -1894,7 +1894,7 @@ const IRG112_INDEX_DDL: [&str; 3] = [
 /// of the current fresh baseline's dump formatting. This fixture is not a runtime
 /// migration or a second fresh-install authority.
 fn visibility_policy_predecessor() -> &'static str {
-    let predecessor = include_str!("../fixtures/schema/admission_visibility_policy.sql");
+    let predecessor = crate::schema_fixture::admission_visibility_policy_sql();
     assert_eq!(hex::encode(Sha384::digest(predecessor.as_bytes())),
         ironrag_backend::services::maintenance::baseline_delta::BASELINE_REVISION_ADMISSION_VISIBILITY_POLICY_SHA384);
     predecessor
@@ -1907,7 +1907,7 @@ mod vision_recognition {
     };
 
     fn frozen_predecessor() -> &'static str {
-        let sql = include_str!("../fixtures/schema/xberg_recognition.sql");
+        let sql = crate::schema_fixture::xberg_recognition_sql();
         assert_eq!(
             hex::encode(Sha384::digest(sql.as_bytes())),
             baseline_delta::BASELINE_REVISION_XBERG_RECOGNITION_SHA384
@@ -2396,6 +2396,7 @@ async fn visibility_contract_exact_predecessor_upgrade_and_refusals() -> Result<
         // hop, so the registered path advances to the shipped revision before
         // it is compared with a fresh install at the same tip.
         advance_visibility_intent_to_shipped(&pool).await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
         let fresh = TempDatabase::create(&settings.database_url).await?;
         let fresh_pool = PgPoolOptions::new().max_connections(2).connect(&fresh.database_url).await?;
         let comparison = async {

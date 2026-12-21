@@ -12,6 +12,26 @@ use super::super::{
 };
 use super::ToolCallContext;
 
+fn url_filter_schema(description: &str) -> Value {
+    let patterns = json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "required": ["kind", "value"],
+            "properties": {
+                "kind": {"type": "string", "enum": ["url_prefix", "path_prefix", "glob"]},
+                "value": {"type": "string"}
+            }
+        }
+    });
+    json!({
+        "type": "object",
+        "description": description,
+        "required": ["allowPatterns", "blockPatterns"],
+        "properties": {"allowPatterns": patterns, "blockPatterns": patterns}
+    })
+}
+
 pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
     match name {
         "submit_web_run" => Some(McpToolDescriptor {
@@ -52,84 +72,8 @@ pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
                         "maximum": 10000,
                         "description": "Optional crawl budget."
                     },
-                    "crawlFilter": {
-                        "type": "object",
-                        "description": "URL rules used before fetching discovered pages. blockPatterns always exclude matches; allowPatterns, when non-empty, restrict the crawl frontier to matches.",
-                        "required": ["allowPatterns", "blockPatterns"],
-                        "properties": {
-                            "allowPatterns": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "required": ["kind", "value"],
-                                    "properties": {
-                                        "kind": {
-                                            "type": "string",
-                                            "enum": ["url_prefix", "path_prefix", "glob"]
-                                        },
-                                        "value": {
-                                            "type": "string"
-                                        }
-                                    }
-                                }
-                            },
-                            "blockPatterns": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "required": ["kind", "value"],
-                                    "properties": {
-                                        "kind": {
-                                            "type": "string",
-                                            "enum": ["url_prefix", "path_prefix", "glob"]
-                                        },
-                                        "value": {
-                                            "type": "string"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    "materializationFilter": {
-                        "type": "object",
-                        "description": "URL rules used after a page is fetched. Excluded pages can still be traversed in recursive crawl, but they are not materialized as documents.",
-                        "required": ["allowPatterns", "blockPatterns"],
-                        "properties": {
-                            "allowPatterns": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "required": ["kind", "value"],
-                                    "properties": {
-                                        "kind": {
-                                            "type": "string",
-                                            "enum": ["url_prefix", "path_prefix", "glob"]
-                                        },
-                                        "value": {
-                                            "type": "string"
-                                        }
-                                    }
-                                }
-                            },
-                            "blockPatterns": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "required": ["kind", "value"],
-                                    "properties": {
-                                        "kind": {
-                                            "type": "string",
-                                            "enum": ["url_prefix", "path_prefix", "glob"]
-                                        },
-                                        "value": {
-                                            "type": "string"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    },
+                    "crawlFilter": url_filter_schema("URL rules used before fetching discovered pages. blockPatterns always exclude matches; allowPatterns, when non-empty, restrict the crawl frontier to matches."),
+                    "materializationFilter": url_filter_schema("URL rules used after a page is fetched. Excluded pages can still be traversed in recursive crawl, but they are not materialized as documents."),
                     "idempotencyKey": {
                         "type": "string",
                         "description": "Caller-chosen dedupe key."

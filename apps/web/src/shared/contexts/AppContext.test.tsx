@@ -10,15 +10,6 @@ import { currentSessionEpoch, reportUnauthorizedResponse } from '@/shared/api/se
 import { AppProvider } from '@/shared/contexts/AppContext'
 import { useApp } from '@/shared/contexts/app-context'
 import i18n from '@/shared/i18n'
-import {
-  requestTelemetryConsent,
-  type TelemetryPreferencesApi,
-} from '@/shared/lib/telemetry/accountConsent'
-import {
-  applyAccountTelemetryConsent,
-  beginAccountTelemetryConsent,
-  isTelemetryAllowed,
-} from '@/shared/lib/telemetry/consent'
 
 const { authApiMock, catalogMock } = vi.hoisted(() => ({
   authApiMock: {
@@ -1185,69 +1176,6 @@ describe('AppContext workspace-library scoping', () => {
     expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('no')
     expect(container.querySelector('[data-testid="active-workspace"]')?.textContent).toBe('none')
     expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe('none')
-  })
-
-  it('signs out and stops telemetry immediately without waiting for a queued denial', async () => {
-    authApiMock.resolveSession.mockResolvedValue(makeSession())
-    let resolveGrant!: () => void
-    const pendingGrant = new Promise<void>((resolve) => {
-      resolveGrant = resolve
-    })
-    let resolveLogout!: () => void
-    const pendingLogout = new Promise<void>((resolve) => {
-      resolveLogout = resolve
-    })
-    authApiMock.logout.mockReturnValue(pendingLogout)
-    const api: TelemetryPreferencesApi = {
-      load: vi.fn(),
-      seed: vi.fn(),
-      update: vi.fn(async (_principal, choice) => {
-        if (choice === 'granted') await pendingGrant
-        return { telemetryConsent: choice }
-      }),
-    }
-    await renderProbe()
-    beginAccountTelemetryConsent(PRINCIPAL)
-    applyAccountTelemetryConsent(PRINCIPAL, 'granted')
-    const grant = requestTelemetryConsent('granted', api)
-    await Promise.resolve()
-    const denial = requestTelemetryConsent('denied', api)
-    const button = Array.from(container.querySelectorAll('button')).find(
-      (item) => item.textContent === 'Log out',
-    )
-    await act(async () => {
-      button?.click()
-    })
-    expect(authApiMock.logout).toHaveBeenCalledTimes(1)
-    expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('no')
-    expect(container.querySelector('[data-testid="session-error"]')?.textContent).toBe('none')
-    expect(isTelemetryAllowed()).toBe(false)
-    resolveGrant()
-    resolveLogout()
-    await Promise.all([grant, denial, pendingLogout])
-  })
-
-  it('stops granted telemetry before the logout request finishes', async () => {
-    authApiMock.resolveSession.mockResolvedValue(makeSession())
-    let resolveLogout!: () => void
-    const pendingLogout = new Promise<void>((resolve) => {
-      resolveLogout = resolve
-    })
-    authApiMock.logout.mockReturnValue(pendingLogout)
-    await renderProbe()
-    beginAccountTelemetryConsent(PRINCIPAL)
-    applyAccountTelemetryConsent(PRINCIPAL, 'granted')
-    expect(isTelemetryAllowed()).toBe(true)
-    const button = Array.from(container.querySelectorAll('button')).find(
-      (item) => item.textContent === 'Log out',
-    )
-    await act(async () => {
-      button?.click()
-    })
-    expect(isTelemetryAllowed()).toBe(false)
-    expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('no')
-    resolveLogout()
-    await pendingLogout
   })
 
   it.each(['success', 'failure'] as const)(

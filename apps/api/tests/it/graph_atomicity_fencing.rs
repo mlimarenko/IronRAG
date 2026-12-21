@@ -1275,7 +1275,8 @@ async fn stale_projection_wakes_after_source_publications_settle() -> Result<()>
         sqlx::query(
             "update maintenance_job_run
              set last_started_at = now() - interval '10 minutes',
-                 last_completed_at = now() - interval '9 minutes'
+                 last_completed_at = now() - interval '9 minutes',
+                 last_success_at = now() - interval '9 minutes'
              where class = $1 and scope_id = $2",
         )
         .bind(class.as_str())
@@ -1327,7 +1328,21 @@ async fn stale_projection_wakes_after_source_publications_settle() -> Result<()>
         assert!(acquire().await?.is_none(), "a failed rebuild keeps its retry deadline");
         sqlx::query(
             "update maintenance_job_run
-             set attempts = 0, last_completed_at = now() - interval '9 minutes'
+             set attempts = 0,
+                 last_completed_at = now() - interval '9 minutes',
+                 last_success_at = now() - interval '11 minutes'
+             where class = $1 and scope_id = $2",
+        )
+        .bind(class.as_str())
+        .bind(fixture.library_id)
+        .execute(pool)
+        .await?;
+        assert!(acquire().await?.is_none(), "a deferred rebuild keeps its retry deadline");
+        sqlx::query(
+            "update maintenance_job_run
+             set attempts = 0,
+                 last_completed_at = now() - interval '9 minutes',
+                 last_success_at = now() - interval '9 minutes'
              where class = $1 and scope_id = $2",
         )
         .bind(class.as_str())

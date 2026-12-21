@@ -165,11 +165,6 @@ pub trait DocumentStore: Send + Sync {
         text_state: &str,
         artifact: IngestRevisionExtractArtifact<'_>,
     ) -> anyhow::Result<IngestAttemptMutationOutcome<KnowledgeRevisionRow>>;
-    async fn update_revision_image_checksum(
-        &self,
-        revision_id: Uuid,
-        image_checksum: Option<&str>,
-    ) -> anyhow::Result<Option<KnowledgeRevisionRow>>;
     async fn update_revision_storage_ref(
         &self,
         revision_id: Uuid,
@@ -381,7 +376,6 @@ pub trait DocumentStore: Send + Sync {
         &self,
         revision_id: Uuid,
     ) -> anyhow::Result<Vec<KnowledgeTechnicalFactRow>>;
-    async fn count_technical_facts_by_revision(&self, revision_id: Uuid) -> anyhow::Result<i64>;
     async fn list_technical_facts_by_ids(
         &self,
         fact_ids: &[Uuid],
@@ -389,10 +383,6 @@ pub trait DocumentStore: Send + Sync {
     async fn list_technical_facts_by_chunk_ids(
         &self,
         chunk_ids: &[Uuid],
-    ) -> anyhow::Result<Vec<KnowledgeTechnicalFactRow>>;
-    async fn list_technical_facts_by_document(
-        &self,
-        document_id: Uuid,
     ) -> anyhow::Result<Vec<KnowledgeTechnicalFactRow>>;
     async fn delete_technical_facts_by_revision(
         &self,

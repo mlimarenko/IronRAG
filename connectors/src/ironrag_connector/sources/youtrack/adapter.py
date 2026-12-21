@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -437,7 +437,7 @@ class YouTrackAdapter(SourceAdapter):
                 cacheable=False,
             )
         related = (
-            await self._stable_related_snapshot(KIND_ARTICLE, article_id)
+            await self._verified_related_snapshot(KIND_ARTICLE, article_id, ref)
             if _access_chain_is_unlimited(chain)
             else _empty_related_snapshot()
         )
@@ -505,9 +505,10 @@ class YouTrackAdapter(SourceAdapter):
             return SourceFetchDeferred("issue scope changed during materialization")
         access = ({"item_id": issue_id, **_visibility_descriptor(issue.get("visibility"))},)
         related = (
-            await self._stable_related_snapshot(
+            await self._verified_related_snapshot(
                 KIND_ISSUE,
                 issue_id,
+                ref,
                 expected_comment_count=self._issue_expected_comment_count(issue),
             )
             if _access_chain_is_unlimited(access)
@@ -589,6 +590,48 @@ class YouTrackAdapter(SourceAdapter):
                 chain.append({"item_id": parent_id, "kind": "unknown"})
                 return tuple(chain)
             current = candidate
+
+    async def _verified_related_snapshot(
+        self,
+        kind: str,
+        item_id: str,
+        ref: SourceItemRef,
+        *,
+        expected_comment_count: int | None = None,
+    ) -> dict[str, Any]:
+        """Confirm the enumerated stable related snapshot with one fresh read.
+
+        ``iter_items`` already proved the enumerated related snapshot stable
+        across ``youtrack_snapshot_validation_passes`` passes. When a fresh read
+        during fetch matches it identically, a second redundant fetch pass adds
+        no safety; if anything drifted, stabilize the new snapshot normally.
+        """
+        enumerated = _enumerated_related_snapshot(ref.raw)
+        if enumerated is None:
+            return await self._stable_related_snapshot(
+                kind,
+                item_id,
+                expected_comment_count=expected_comment_count,
+            )
+        previous = await self._read_related_snapshot(
+            kind,
+            item_id,
+            expected_comment_count=expected_comment_count,
+        )
+        if previous == enumerated:
+            return previous
+        for _ in range(self._settings.youtrack_snapshot_validation_passes - 1):
+            current = await self._read_related_snapshot(
+                kind,
+                item_id,
+                expected_comment_count=expected_comment_count,
+            )
+            if current == previous:
+                return current
+            previous = current
+        raise YouTrackRelatedSnapshotError(
+            f"YouTrack {kind} {item_id} related collections did not stabilize; retry next sweep"
+        )
 
     async def _stable_related_snapshot(
         self,
@@ -875,6 +918,14 @@ def _projection(item: dict[str, Any]) -> dict[str, Any]:
     ):
         raise YouTrackError("YouTrack item contained malformed normalized projection")
     return projection
+
+
+def _enumerated_related_snapshot(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    projection = raw.get(_PROJECTION_KEY)
+    if not isinstance(projection, Mapping):
+        return None
+    related = projection.get("related")
+    return dict(related) if isinstance(related, Mapping) else None
 
 
 def _projection_only_raw(item: dict[str, Any]) -> dict[str, Any]:

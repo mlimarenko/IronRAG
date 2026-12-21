@@ -54,7 +54,7 @@ set -euo pipefail
 # pre-seeded .env instead — e.g. IRONRAG_ADMIN_PASSWORD or
 # IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64.
 #
-# Test seams (used by tests/install_wizard.test.sh; harmless in production):
+# Test seams (used by docker/install_wizard.test.sh; harmless in production):
 #   IRONRAG_INSTALL_SOURCE_ONLY=1  Define functions but do not run main (for sourcing).
 #   IRONRAG_DETECT_CPUS / IRONRAG_DETECT_MEM_MIB  Override host detection.
 #   IRONRAG_INSTALL_SKIP_DOWNLOAD=1  Reuse the docker-compose.yml + .env.example

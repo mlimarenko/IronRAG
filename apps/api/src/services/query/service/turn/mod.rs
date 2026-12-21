@@ -11,11 +11,10 @@ use uuid::Uuid;
 
 use crate::{
     agent_runtime::{
-        builder::TextRequestBuilder,
         executor::{RuntimeExecutionError, RuntimeExecutionSession},
         persistence as runtime_persistence,
         response::{RuntimeFailureSummary, RuntimeTerminalOutcome},
-        task::RuntimeTask,
+        task::{RuntimeTask, RuntimeTaskRequest},
         tasks::query_answer::{
             QueryAnswerTask, QueryAnswerTaskFailure, QueryAnswerTaskInput, QueryAnswerTaskSuccess,
         },
@@ -157,8 +156,7 @@ use readable_snapshot::{
 };
 use runtime::{
     QueryFinalization, anyhow_failure_code, begin_query_runtime_stage,
-    finalize_agent_runtime_execution, finalize_grounded_retrieve_failure,
-    finalize_grounded_runtime_execution, make_query_answer_failure,
+    finalize_grounded_retrieve_failure, finalize_runtime_execution, make_query_answer_failure,
     make_query_terminal_failure_outcome, map_runtime_answer_query_failure, persist_agent_answer,
     persist_failed_agent_debug_snapshot, query_service_failure_code, record_query_runtime_stage,
     seed_query_runtime_session,

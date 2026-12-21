@@ -132,19 +132,31 @@ pub async fn graph_target_is_current(
     .await
 }
 
+async fn configure_projection_membership_tx(
+    connection: &mut sqlx::PgConnection,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("set local work_mem = '64MB'").execute(&mut *connection).await?;
+    sqlx::query("set local plan_cache_mode = 'force_custom_plan'").execute(&mut *connection).await?;
+    Ok(())
+}
+
 /// Atomically revalidates the selected projection identity and all its owning
 /// sources. A clean successor cannot authorize bytes retained from an old graph.
 pub async fn graph_projection_is_current(
     postgres: &PgPool,
     selected: super::RuntimeGraphProjectionIdentity,
 ) -> Result<bool, sqlx::Error> {
-    graph_projection_is_current_with_executor(postgres, selected).await
+    let mut tx = postgres.begin().await?;
+    configure_projection_membership_tx(&mut tx).await?;
+    let current = graph_projection_is_current_with_executor(&mut *tx, selected).await?;
+    tx.commit().await?;
+    Ok(current)
 }
 
 // Readers select a published identity. Rebuilds check the same evidence against
 // their staged counts before locking the catalog and replacing that identity.
-// Reject every stale binding first. Coverage then needs only the target IDs:
-// every remaining witness for a selected target is necessarily current.
+// Aggregate evidence once per target kind in (library_id, target_kind, target_id)
+// index order instead of scanning the evidence index three times with EXCEPT.
 macro_rules! projection_membership_sql {
     (published $(, $head:literal)?) => {
         projection_membership_sql!(
@@ -162,7 +174,25 @@ macro_rules! projection_membership_sql {
              select document_id, revision_id, library_id from content_current_revision
              where library_id = $1 and exists (select 1 from selected_snapshot) ",
             $($head,)?
-            ")
+            "), ev_node_agg as materialized (
+             select e.target_id,
+                    bool_and(coalesce((e.document_id, e.revision_id, e.library_id) in (
+                        select document_id, revision_id, library_id from current_revisions
+                    ), false)) as all_current
+             from runtime_graph_evidence e
+             where e.library_id = $1 and e.target_kind = 'node'
+               and exists (select 1 from selected_snapshot)
+             group by e.target_id
+         ), ev_edge_agg as materialized (
+             select e.target_id,
+                    bool_and(coalesce((e.document_id, e.revision_id, e.library_id) in (
+                        select document_id, revision_id, library_id from current_revisions
+                    ), false)) as all_current
+             from runtime_graph_evidence e
+             where e.library_id = $1 and e.target_kind = 'edge'
+               and exists (select 1 from selected_snapshot)
+             group by e.target_id
+         )
          select exists (select 1 from selected_snapshot) and not exists (
             select 1 from selected_snapshot snapshot
             where (snapshot.node_count > 0) <> exists (
@@ -174,6 +204,30 @@ macro_rules! projection_membership_sql {
                 where edge.library_id = snapshot.library_id
                   and edge.projection_version = snapshot.projection_version
             )
+         ) and not exists (
+            select 1 from runtime_graph_node node
+            where node.library_id = $1 and node.projection_version = $2
+              and exists (select 1 from selected_snapshot)
+              and not coalesce(node.id in (
+                  select target_id from ev_node_agg where all_current
+              ), false)
+         ) and not exists (
+            select 1 from runtime_graph_edge edge
+            where edge.library_id = $1 and edge.projection_version = $2
+              and exists (select 1 from selected_snapshot)
+              and not coalesce(edge.id in (
+                  select target_id from ev_edge_agg where all_current
+              ), false)
+         ) and not exists (
+            select 1 from ev_node_agg ev
+            join runtime_graph_node node
+              on node.id = ev.target_id and node.projection_version = $2
+            where not ev.all_current
+         ) and not exists (
+            select 1 from ev_edge_agg ev
+            join runtime_graph_edge edge
+              on edge.id = ev.target_id and edge.projection_version = $2
+            where not ev.all_current
          ) and not exists (
             select 1 from selected_snapshot snapshot
             join runtime_graph_node node on node.library_id = snapshot.library_id
@@ -189,25 +243,6 @@ macro_rules! projection_membership_sql {
                     and evidence.document_id = current_revision.document_id
                     and evidence.revision_id = current_revision.revision_id
               ))
-         ) and not exists (
-            select 1 from runtime_graph_evidence evidence
-            where evidence.library_id = $1 and exists (select 1 from selected_snapshot)
-              and not coalesce((evidence.document_id, evidence.revision_id, evidence.library_id)
-                  in (select document_id, revision_id, library_id from current_revisions), false)
-              and ((evidence.target_kind = 'node' and exists (
-                    select 1 from runtime_graph_node node
-                    where node.id = evidence.target_id and node.projection_version = $2 offset 0))
-                or (evidence.target_kind = 'edge' and exists (
-                    select 1 from runtime_graph_edge edge
-                    where edge.id = evidence.target_id and edge.projection_version = $2 offset 0)))
-         ) and not exists (
-            (select id from runtime_graph_node where library_id = $1 and projection_version = $2)
-            except
-            (select target_id from runtime_graph_evidence where library_id = $1 and target_kind = 'node')
-         ) and not exists (
-            (select id from runtime_graph_edge where library_id = $1 and projection_version = $2)
-            except
-            (select target_id from runtime_graph_evidence where library_id = $1 and target_kind = 'edge')
          )"
         )
     };
@@ -232,6 +267,7 @@ pub(crate) async fn rebuild_sources_match_projection(
     connection: &mut sqlx::PgConnection,
     candidate: &super::RuntimeGraphSnapshotInput<'_>,
 ) -> Result<bool, sqlx::Error> {
+    configure_projection_membership_tx(connection).await?;
     sqlx::query_scalar(projection_membership_sql!(
         "select $1::uuid as library_id, $2::bigint as projection_version,
                 $3::integer as node_count, $4::integer as edge_count"
@@ -252,6 +288,7 @@ pub(crate) async fn projection_matches_proposed_head(
     document_id: Uuid,
     revision_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
+    configure_projection_membership_tx(connection).await?;
     sqlx::query_scalar(projection_membership_sql!(
         published,
         "and document_id <> $4 union all select $4::uuid, $5::uuid, $1"

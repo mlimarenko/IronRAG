@@ -60,10 +60,7 @@ pub async fn get_execution_cost_read_snapshot<'e>(
     let row = sqlx::query_as::<_, BillingExecutionCostReadSnapshotRow>(
         "select
             rollup_state.owning_execution_id is not null as rollup_state_present,
-            coalesce(
-                rollup_state.applied_generation < rollup_state.dirty_generation,
-                false
-            ) as rollup_dirty,
+            coalesce(rollup_state.is_dirty, false) as rollup_dirty,
             rollup_state.terminal_error_code,
             provider_calls.settled_provider_call_count,
             execution_cost.id,
@@ -380,7 +377,7 @@ pub async fn claim_due_execution_cost_rollup_repairs(
         "with candidates as (
             select owning_execution_kind, owning_execution_id
             from billing_execution_cost_rollup_state
-            where applied_generation < dirty_generation
+            where is_dirty
               and next_attempt_at <= now()
             order by next_attempt_at asc, dirty_at asc, owning_execution_id asc
             for update skip locked
@@ -392,7 +389,7 @@ pub async fn claim_due_execution_cost_rollup_repairs(
             from candidates
             where rollup_state.owning_execution_kind = candidates.owning_execution_kind
               and rollup_state.owning_execution_id = candidates.owning_execution_id
-              and rollup_state.applied_generation < rollup_state.dirty_generation
+              and rollup_state.is_dirty
             returning rollup_state.*
          )
          select
@@ -434,7 +431,7 @@ pub async fn record_execution_cost_rollup_failure(
          where owning_execution_kind = $1::billing_owning_execution_kind
            and owning_execution_id = $2
            and dirty_generation = $3
-           and applied_generation < dirty_generation
+           and is_dirty
          returning dirty_generation",
     )
     .bind(owning_execution_kind)

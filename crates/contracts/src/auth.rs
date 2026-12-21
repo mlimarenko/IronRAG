@@ -102,6 +102,8 @@ pub struct BootstrapStatus {
     /// Whether OpenID Connect sign-in is configured. Identity provider groups
     /// can allow sign-in but do not grant application roles.
     pub sso_available: bool,
+    /// Whether browser telemetry collection is enabled for this deployment.
+    pub telemetry_enabled: bool,
     /// AI setup options when configuration is available.
     pub ai_setup: Option<BootstrapAiSetup>,
 }

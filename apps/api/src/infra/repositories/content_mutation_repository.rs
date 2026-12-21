@@ -568,7 +568,7 @@ pub struct ContentMutationReconcileCounts {
 }
 
 /// Bounded, idempotent automatic counterpart of passes 3 and 4 of
-/// `scripts/ops/reconcile-nonterminal-owners.sql`: classifies non-terminal
+/// `apps/api/ops/reconcile-nonterminal-owners.sql`: classifies non-terminal
 /// `content_mutation` rows with no live ingest job and terminalizes the
 /// mutation, its pending items and its async operation.
 ///

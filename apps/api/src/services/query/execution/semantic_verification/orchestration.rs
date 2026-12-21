@@ -145,18 +145,20 @@ async fn verify_selected_candidate_inner(
         // The post-provider scan must prove the same complete corpus and exact total,
         // not only the positive rows still visible in the model's breakdown.
         let current_auth = reload_request_authority(state, auth).await?;
-        for observation in observations {
-            anyhow::ensure!(
+        let witness_checks =
+            futures::future::try_join_all(observations.iter().map(|observation| {
                 word_count_witness_is_current(
                     &current_auth,
                     state,
                     &observation.library,
-                    observation
+                    observation,
                 )
-                .await?,
-                "computed evidence changed during answer verification"
-            );
-        }
+            }))
+            .await?;
+        anyhow::ensure!(
+            witness_checks.into_iter().all(|is_current| is_current),
+            "computed evidence changed during answer verification"
+        );
     }
     let refreshed =
         prepare_candidate(state, execution, question, stage, word_counts, clarifications).await;

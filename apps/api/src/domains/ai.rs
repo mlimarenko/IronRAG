@@ -83,6 +83,11 @@ pub struct DiscoveredProviderModel {
     /// Present only when the provider published rates. Absent means unknown,
     /// and a caller that needs a price must say so rather than record zero.
     pub pricing: Option<ModelPricing>,
+    /// Optional model-level runtime kind declared by the provider listing
+    /// (for example `typesafe_system_one` when the listing reports
+    /// `mode: "decisions"` or `supported_endpoints` including `/v1/systemone`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]

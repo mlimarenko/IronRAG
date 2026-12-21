@@ -40,7 +40,17 @@
     "postgresDependency": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["shmSize", "maxConnections", "sharedBuffers", "workMem"],
+      "required": [
+        "shmSize",
+        "maxConnections",
+        "sharedBuffers",
+        "workMem",
+        "maxWalSize",
+        "effectiveCacheSize",
+        "walBuffers",
+        "walCompression",
+        "checkpointTimeout"
+      ],
       "properties": {
         "shmSize": {
           "description": "Memory-backed /dev/shm size for PostgreSQL",
@@ -62,6 +72,31 @@
           "description": "PostgreSQL work_mem value with an explicit binary unit",
           "type": "string",
           "pattern": "^[1-9][0-9]*(kB|MB|GB|TB)$"
+        },
+        "maxWalSize": {
+          "description": "PostgreSQL max_wal_size value with an explicit binary unit",
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(kB|MB|GB|TB)$"
+        },
+        "effectiveCacheSize": {
+          "description": "PostgreSQL effective_cache_size planner hint with an explicit binary unit",
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(kB|MB|GB|TB)$"
+        },
+        "walBuffers": {
+          "description": "PostgreSQL wal_buffers value with an explicit binary unit",
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(kB|MB|GB|TB)$"
+        },
+        "walCompression": {
+          "description": "PostgreSQL full-page-write WAL compression method",
+          "type": "string",
+          "enum": ["off", "on", "pglz", "lz4", "zstd"]
+        },
+        "checkpointTimeout": {
+          "description": "PostgreSQL checkpoint_timeout with an explicit time unit",
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(s|min|h|d)$"
         }
       }
     },

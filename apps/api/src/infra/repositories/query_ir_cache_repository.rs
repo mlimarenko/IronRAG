@@ -110,28 +110,6 @@ pub async fn get_query_ir_cache(
     .await
 }
 
-/// Purges expired `query_ir_cache` rows (older than
-/// `QUERY_IR_CACHE_MAX_AGE_DAYS`). Returns the number of rows deleted.
-///
-/// Shared helper — callers that want a periodic cleanup job wire it
-/// in explicitly (ops endpoint, scheduled task, or a database-side
-/// `pg_cron` hook). Reads are self-healing via the age gate in
-/// [`get_query_ir_cache`], so this helper is a storage-hygiene knob
-/// rather than a correctness requirement.
-///
-/// # Errors
-/// Returns any `SQLx` error raised while deleting expired rows.
-pub async fn delete_expired_query_ir_cache(pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(
-        "delete from query_ir_cache
-         where compiled_at < now() - ($1::bigint * interval '1 day')",
-    )
-    .bind(QUERY_IR_CACHE_MAX_AGE_DAYS)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -592,7 +592,10 @@ fn release_attempt(
     }
     let desired = cursor.desired;
     let record = cursor.record_mut(active.preparation_id)?;
-    if record.id != desired || record.status == PreparationStatus::Superseded {
+    if error == "superseded"
+        || record.id != desired
+        || record.status == PreparationStatus::Superseded
+    {
         record.status = PreparationStatus::Superseded;
     } else if now >= record.expires_at {
         record.status = PreparationStatus::Expired;
@@ -923,9 +926,6 @@ pub async fn cleanup_due(state: &AppState) -> Result<(), PreparationError> {
             save(&mut tx, row_id, &cursor).await?;
         }
         tx.commit().await?;
-        if !deleted {
-            break;
-        }
     }
     Ok(())
 }
@@ -1028,6 +1028,15 @@ mod tests {
         record.status = PreparationStatus::Building;
         assert_eq!(response(&record, false, now).retry_after_ms, 0);
         assert_eq!(response(&record, true, record.expires_at).retry_after_ms, 0);
+    }
+
+    #[test]
+    fn superseded_attempt_never_retries_an_obsolete_identity() {
+        let (mut cursor, now) = fixture();
+        release_attempt(&mut cursor, now, "superseded").unwrap();
+        assert_eq!(cursor.record(cursor.desired).unwrap().status, PreparationStatus::Superseded);
+        assert!(cursor.active.is_none());
+        assert_eq!(cursor.debts.len(), 1);
     }
 
     #[test]

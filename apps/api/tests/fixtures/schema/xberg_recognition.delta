@@ -1,0 +1,3 @@
+@@ 2320 1 1
+-    CONSTRAINT catalog_library_recognition_policy_raster_engine_check CHECK ((recognition_policy = '{"rasterImageEngine": "vision"}'::jsonb)),
++    CONSTRAINT catalog_library_recognition_policy_raster_engine_check CHECK (((recognition_policy ? 'rasterImageEngine'::text) AND ((recognition_policy ->> 'rasterImageEngine'::text) = ANY (ARRAY['xberg'::text, 'vision'::text])) AND ((recognition_policy - 'rasterImageEngine'::text) = '{}'::jsonb))),

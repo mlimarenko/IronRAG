@@ -71,6 +71,7 @@ fn runtime_profile(kind: &str) -> ProviderRuntimeProfile {
         structured_output: ProviderStructuredOutputMode::Unsupported,
         chat_path: "/chat/completions".to_string(),
         embeddings_path: Some("/embeddings".to_string()),
+        decision_path: None,
         models_path: Some("/models".to_string()),
         score_criteria: Vec::new(),
         tool_protocol: None,

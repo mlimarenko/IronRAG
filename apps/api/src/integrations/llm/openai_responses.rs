@@ -300,6 +300,7 @@ mod tests {
                 structured_output: ProviderStructuredOutputMode::Unsupported,
                 chat_path: "/chat/completions".into(),
                 embeddings_path: None,
+                decision_path: None,
                 models_path: None,
                 score_criteria: vec![],
             },

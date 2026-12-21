@@ -33,6 +33,10 @@ export function ValidationHistory({ bindingId }: Readonly<{ bindingId: string }>
   const rows = latest
     ? [latest, ...attempts.filter((attempt) => attempt.id !== latest.id)]
     : attempts
+  const retryValidationRead = () => {
+    const target = history.isError ? history : active
+    Promise.resolve(target.refetch()).catch(() => undefined)
+  }
   return (
     <div className="validation-history">
       <div className="validation-history__heading">
@@ -55,7 +59,7 @@ export function ValidationHistory({ bindingId }: Readonly<{ bindingId: string }>
       {history.isError || active.isError ? (
         <ErrorState
           title={t('admin.aiPanel.validation.readFailed')}
-          onRetry={() => void (history.isError ? history.refetch() : active.refetch())}
+          onRetry={retryValidationRead}
           retrying={history.isFetching || active.isFetching}
         />
       ) : history.isPending || (activeId && active.isPending) ? (

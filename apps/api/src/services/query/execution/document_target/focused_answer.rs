@@ -154,6 +154,7 @@ fn document_label_extension_marker(lowered_label: &str) -> Option<&'static str> 
     match extension {
         "pdf" => Some("pdf"),
         "docx" => Some("docx"),
+        "odt" => Some("odt"),
         "csv" => Some("csv"),
         "tsv" => Some("tsv"),
         "xls" => Some("xls"),

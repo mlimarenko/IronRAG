@@ -103,6 +103,7 @@ fn session_resolve_response_uses_expected_casing() -> TestResult {
         bootstrap_status: BootstrapStatus {
             setup_required: false,
             sso_available: true,
+            telemetry_enabled: true,
             ai_setup: None,
         },
         message: Some("ready".to_string()),

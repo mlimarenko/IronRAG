@@ -181,3 +181,47 @@ fn disabled_provider_or_model_cannot_be_resolved_or_bound() {
         ));
     }
 }
+
+#[test]
+fn merge_binding_request_context_applies_embedding_defaults_and_projects_model_contracts() {
+    let provider = sample_provider("nvidia");
+    let mut embed_model = catalog_model(
+        Uuid::now_v7(),
+        provider.id,
+        "nvidia/nemotron-3.5-embed-8b",
+        vec![AiBindingPurpose::EmbedChunk],
+    );
+    embed_model.metadata_json = serde_json::json!({
+        "dimensions": 3072,
+        "embeddingInputTypeMode": "asymmetric_passage_query",
+        "embeddingRequestDefaults": {
+            "dimensions": 3072,
+            "truncate": "END"
+        }
+    });
+
+    let merged_default =
+        merge_binding_request_context(serde_json::json!({}), &embed_model, &provider.profile);
+    assert_eq!(merged_default["dimensions"], 3072);
+    assert_eq!(merged_default["truncate"], "END");
+    assert_eq!(merged_default["_providerEmbeddingInputTypeMode"], "asymmetric_passage_query");
+
+    let merged_override = merge_binding_request_context(
+        serde_json::json!({"dimensions": 1024}),
+        &embed_model,
+        &provider.profile,
+    );
+    assert_eq!(merged_override["dimensions"], 1024);
+    assert_eq!(merged_override["truncate"], "END");
+
+    let mut decision_model = catalog_model(
+        Uuid::now_v7(),
+        provider.id,
+        "nvidia/nemotron-3.5-decision-8b",
+        vec![AiBindingPurpose::QueryRerank, AiBindingPurpose::GraphEntityType],
+    );
+    decision_model.metadata_json = serde_json::json!({"runtimeKind": "typesafe_system_one"});
+    let merged_decision =
+        merge_binding_request_context(serde_json::json!({}), &decision_model, &provider.profile);
+    assert_eq!(merged_decision["_providerModelRuntimeKind"], "typesafe_system_one");
+}

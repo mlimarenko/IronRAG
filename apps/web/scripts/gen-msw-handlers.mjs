@@ -22,7 +22,7 @@ function responseFor(operation) {
   // The OIDC endpoints return redirects instead of a 2xx response.
   const [status] = Object.keys(operation.responses)
     .filter((code) => /^[23]\d{2}$/.test(code))
-    .sort()
+    .sort((a, b) => a.localeCompare(b))
   if (!status) throw new Error(`Missing success or redirect status for ${operation.operationId}`)
 
   const { content } = operation.responses[status]

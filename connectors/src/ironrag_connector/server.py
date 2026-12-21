@@ -35,7 +35,7 @@ from fastapi.responses import JSONResponse
 
 from .config import BaseConnectorSettings, PolicyDefaults, RunMode
 from .ironrag import IronRagClient
-from .observability import configure_logging, get_logger
+from .observability import configure_logging, get_logger, install_uvicorn_access_filter
 from .orchestrator import Orchestrator
 from .routing import (
     PolicyOverrides,
@@ -149,6 +149,125 @@ def build_app(
         raise
 
 
+def _create_sync_manager(
+    settings: BaseConnectorSettings,
+    components: ConnectorComponents,
+) -> SyncManager:
+    return SyncManager(
+        adapter=components.adapter,
+        ironrag=components.ironrag,
+        orchestrator=components.orchestrator,
+        router=components.router,
+        state=components.state,
+        policies=components.policies,
+        concurrency=settings.sync_concurrency,
+        interval_seconds=settings.sync_interval_seconds,
+        item_timeout_seconds=settings.sync_item_timeout_seconds,
+        item_retry_timeout_seconds=settings.sync_item_retry_timeout_seconds,
+        reaper_list_timeout_seconds=settings.reaper_list_timeout_seconds,
+        target_duration_seconds=settings.sync_target_duration_seconds,
+        progress_interval_seconds=settings.sync_progress_interval_seconds,
+        routing_reloader=components.routing_reloader,
+    )
+
+
+async def _run_startup_sync(sync_manager: SyncManager) -> None:
+    try:
+        await sync_manager.run_once(reason="startup")
+    except SyncAlreadyRunningError as exc:
+        log.info("sync.startup_skipped", reason=str(exc))
+    except Exception:
+        # run_once already logged the failed startup sweep.
+        return
+
+
+async def _cancel_background_tasks(tasks: tuple[asyncio.Task[None] | None, ...]) -> None:
+    for task in tasks:
+        if task is None:
+            continue
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+def _start_background_tasks(
+    settings: BaseConnectorSettings,
+    sync_manager: SyncManager,
+    cancel_event: asyncio.Event,
+    cleanup_requested: asyncio.Event | None,
+) -> tuple[asyncio.Task[None] | None, asyncio.Task[None] | None, asyncio.Task[None] | None]:
+    cleanup_task = (
+        asyncio.create_task(sync_manager.run_on_request(cleanup_requested))
+        if cleanup_requested is not None
+        else None
+    )
+    if settings.run_mode is RunMode.WEBHOOK:
+        return None, None, cleanup_task
+    startup_task = (
+        asyncio.create_task(_run_startup_sync(sync_manager))
+        if settings.sync_run_on_startup
+        else None
+    )
+    sync_task = asyncio.create_task(sync_manager.run_forever(cancel_event))
+    return sync_task, startup_task, cleanup_task
+
+
+def _register_admin_routes(
+    app: FastAPI,
+    settings: BaseConnectorSettings,
+    adapter_name: str,
+    sync_manager: SyncManager,
+) -> None:
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "connector": adapter_name,
+            "version": connector_version(),
+        }
+
+    @app.get("/sync/status")
+    async def sync_status(request: Request) -> JSONResponse:
+        _require_admin_bearer(settings, request)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=sync_manager.status_snapshot())
+
+    @app.post("/sync/run")
+    async def trigger_sync(request: Request) -> JSONResponse:
+        _require_admin_bearer(settings, request)
+        try:
+            report = await sync_manager.run_once(reason="manual")
+        except SyncAlreadyRunningError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+        return JSONResponse(status_code=status.HTTP_200_OK, content=report.as_dict())
+
+
+def _register_webhooks(
+    app: FastAPI,
+    settings: BaseConnectorSettings,
+    components: ConnectorComponents,
+    webhook_factory: WebhookFactory | None,
+    cleanup_requested: asyncio.Event | None,
+    mounted_webhooks: list[str],
+) -> None:
+    if webhook_factory is None:
+        return
+    resolved_handlers = list(webhook_factory(components.adapter, components.orchestrator))
+    if settings.run_mode is RunMode.POLL:
+        if resolved_handlers:
+            log.info(
+                "connector.webhook_handlers_ignored",
+                reason="run_mode=poll",
+                handler_names=[h.name for h in resolved_handlers],
+            )
+        return
+    for handler in resolved_handlers:
+        _mount_webhook(app, settings, handler, components.routing_reloader, cleanup_requested)
+        mounted_webhooks.append(handler.name)
+
+
 def _build_app(
     settings: BaseConnectorSettings,
     components: ConnectorComponents,
@@ -157,26 +276,8 @@ def _build_app(
     adapter = components.adapter
     ironrag = components.ironrag
     router = components.router
-    policies = components.policies
-    routing_reloader = components.routing_reloader
     state = components.state
-    orchestrator = components.orchestrator
-    sync_manager = SyncManager(
-        adapter=adapter,
-        ironrag=ironrag,
-        orchestrator=orchestrator,
-        router=router,
-        state=state,
-        policies=policies,
-        concurrency=settings.sync_concurrency,
-        interval_seconds=settings.sync_interval_seconds,
-        item_timeout_seconds=settings.sync_item_timeout_seconds,
-        item_retry_timeout_seconds=settings.sync_item_retry_timeout_seconds,
-        reaper_list_timeout_seconds=settings.reaper_list_timeout_seconds,
-        target_duration_seconds=settings.sync_target_duration_seconds,
-        progress_interval_seconds=settings.sync_progress_interval_seconds,
-        routing_reloader=routing_reloader,
-    )
+    sync_manager = _create_sync_manager(settings, components)
 
     mounted_webhooks: list[str] = []
     cleanup_requested = (
@@ -200,29 +301,14 @@ def _build_app(
             )
 
             cancel_event = asyncio.Event()
-            sync_task: asyncio.Task[None] | None = None
-            startup_task: asyncio.Task[None] | None = None
-            cleanup_task: asyncio.Task[None] | None = None
+            sync_task, startup_task, cleanup_task = _start_background_tasks(
+                settings,
+                sync_manager,
+                cancel_event,
+                cleanup_requested,
+            )
 
-            if cleanup_requested is not None:
-                cleanup_task = asyncio.create_task(sync_manager.run_on_request(cleanup_requested))
-
-            if settings.run_mode is not RunMode.WEBHOOK:
-                if settings.sync_run_on_startup:
-
-                    async def _startup_sync() -> None:
-                        try:
-                            await sync_manager.run_once(reason="startup")
-                        except SyncAlreadyRunningError as exc:
-                            log.info("sync.startup_skipped", reason=str(exc))
-                        except Exception:
-                            # run_once already logged the failed startup sweep.
-                            return
-
-                    startup_task = asyncio.create_task(_startup_sync())
-
-                sync_task = asyncio.create_task(sync_manager.run_forever(cancel_event))
-
+            install_uvicorn_access_filter()
             log.info(
                 "connector.lifespan.up",
                 run_mode=settings.run_mode.value,
@@ -235,58 +321,22 @@ def _build_app(
                 yield
             finally:
                 cancel_event.set()
-                for task in (sync_task, startup_task, cleanup_task):
-                    if task is not None:
-                        task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await task
+                await _cancel_background_tasks((sync_task, startup_task, cleanup_task))
 
     app = FastAPI(
         title=f"IronRAG connector — {adapter.name}",
         version="0.1.0",
         lifespan=lifespan,
     )
-
-    @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {
-            "status": "ok",
-            "connector": adapter.name,
-            "version": connector_version(),
-        }
-
-    @app.get("/sync/status")
-    async def sync_status(request: Request) -> JSONResponse:
-        _require_admin_bearer(settings, request)
-        return JSONResponse(status_code=status.HTTP_200_OK, content=sync_manager.status_snapshot())
-
-    @app.post("/sync/run")
-    async def trigger_sync(request: Request) -> JSONResponse:
-        _require_admin_bearer(settings, request)
-        try:
-            report = await sync_manager.run_once(reason="manual")
-        except SyncAlreadyRunningError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
-            ) from exc
-        return JSONResponse(status_code=status.HTTP_200_OK, content=report.as_dict())
-
-    resolved_handlers: list[WebhookHandler] = []
-    if webhook_factory is not None:
-        resolved_handlers.extend(webhook_factory(adapter, orchestrator))
-
-    if settings.run_mode is not RunMode.POLL:
-        for handler in resolved_handlers:
-            _mount_webhook(app, settings, handler, routing_reloader, cleanup_requested)
-            mounted_webhooks.append(handler.name)
-    elif resolved_handlers:
-        log.info(
-            "connector.webhook_handlers_ignored",
-            reason="run_mode=poll",
-            handler_names=[h.name for h in resolved_handlers],
-        )
-
+    _register_admin_routes(app, settings, adapter.name, sync_manager)
+    _register_webhooks(
+        app,
+        settings,
+        components,
+        webhook_factory,
+        cleanup_requested,
+        mounted_webhooks,
+    )
     return app
 
 

@@ -383,7 +383,7 @@ impl fmt::Display for FileExtractError {
         match self {
             Self::UnsupportedBinary => write!(
                 f,
-                "unsupported file type; only text, pdf, docx, tabular (csv, tsv, xls, xlsx, xlsb, ods), pptx, and image uploads are accepted"
+                "unsupported file type; only text, pdf, docx, odt, tabular (csv, tsv, xls, xlsx, xlsb, ods), pptx, and image uploads are accepted"
             ),
             Self::InvalidUtf8 => {
                 write!(f, "selected file is treated as text-like but could not be decoded as utf-8")

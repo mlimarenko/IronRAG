@@ -1,4 +1,11 @@
+use chrono::{DateTime, NaiveDateTime, Utc};
+
 use super::*;
+
+const SANE_EPOCH_SECONDS_START: i64 = 788_918_400; // 1995-01-01T00:00:00Z
+const SANE_EPOCH_SECONDS_END: i64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+const SANE_EPOCH_MILLIS_START: i64 = SANE_EPOCH_SECONDS_START * 1_000;
+const SANE_EPOCH_MILLIS_END: i64 = SANE_EPOCH_SECONDS_END * 1_000;
 
 /// Shared renderer over the common record stream. Every wire format funnels
 /// here so JSON/YAML/JSONL all get identical field-aware rendering, the
@@ -16,7 +23,7 @@ pub(super) fn render_record_stream(
     let mut timestamps = Vec::with_capacity(records.len());
     for object in records {
         let (fields, shape) = render_generic_fields(object, &mut remaining)?;
-        timestamps.push(shape.occurred_at);
+        timestamps.push(shape.occurred_at());
         profile.observe(object, shape);
         fields_by_record.push(fields);
     }
@@ -120,7 +127,7 @@ impl RecordSourceProfile {
         for key in record.keys() {
             *self.key_coverage.entry(sanitize_field_path_segment(key)).or_default() += 1;
         }
-        if let Some(occurred_at) = shape.occurred_at {
+        if let Some(occurred_at) = shape.occurred_at() {
             self.time_start = Some(self.time_start.map_or(occurred_at, |c| c.min(occurred_at)));
             self.time_end = Some(self.time_end.map_or(occurred_at, |c| c.max(occurred_at)));
         }
@@ -200,7 +207,7 @@ pub(super) fn render_record_unit(
 ) -> Result<String> {
     let mut remaining = MAX_PROJECTED_FIELD_BYTES;
     let (fields, shape) = render_generic_fields(record, &mut remaining)?;
-    render_record_unit_from_fields(shape.occurred_at, record_index, &fields)
+    render_record_unit_from_fields(shape.occurred_at(), record_index, &fields)
 }
 
 fn render_record_unit_from_fields(
@@ -240,54 +247,194 @@ pub(super) fn split_record_fields(fields_body: &str) -> Vec<&str> {
     fields_body.split(separator).filter(|field| !field.trim().is_empty()).collect()
 }
 
+/// Confidence tier of a value-shaped timestamp so explicit calendar instants
+/// (ISO-8601 / SQL) are never overridden by 10-digit numeric identifiers.
+#[derive(Clone, Copy)]
+enum TimestampPrecision {
+    Calendar(DateTime<Utc>),
+    PreciseEpoch(DateTime<Utc>),
+    IntegerSeconds(DateTime<Utc>),
+}
+
 /// The profile and unit header use the same earliest timestamp, independent of field names.
 #[derive(Default)]
 struct RecordShape {
-    occurred_at: Option<DateTime<Utc>>,
+    calendar_occurred_at: Option<DateTime<Utc>>,
+    precise_epoch_occurred_at: Option<DateTime<Utc>>,
+    integer_seconds_occurred_at: Option<DateTime<Utc>>,
     has_free_text: bool,
 }
 
 impl RecordShape {
-    fn render_scalar(&mut self, value: &Value) -> Option<String> {
-        let timestamp = match value {
-            Value::String(text) => {
-                self.has_free_text |= value_is_free_text(text);
-                parse_value_timestamp_string(text)
-            }
-            Value::Number(number) => parse_value_timestamp_epoch(number),
-            Value::Bool(_) => None,
-            _ => return None,
+    fn occurred_at(&self) -> Option<DateTime<Utc>> {
+        self.calendar_occurred_at
+            .or(self.precise_epoch_occurred_at)
+            .or(self.integer_seconds_occurred_at)
+    }
+
+    fn record_timestamp(&mut self, parsed: TimestampPrecision) {
+        let update_min = |slot: &mut Option<DateTime<Utc>>, ts: DateTime<Utc>| {
+            *slot = Some(slot.map_or(ts, |current| current.min(ts)));
         };
-        if let Some(ts) = timestamp {
-            self.occurred_at = Some(self.occurred_at.map_or(ts, |current| current.min(ts)));
+        match parsed {
+            TimestampPrecision::Calendar(ts) => update_min(&mut self.calendar_occurred_at, ts),
+            TimestampPrecision::PreciseEpoch(ts) => {
+                update_min(&mut self.precise_epoch_occurred_at, ts);
+            }
+            TimestampPrecision::IntegerSeconds(ts) => {
+                update_min(&mut self.integer_seconds_occurred_at, ts);
+            }
+        }
+    }
+
+    fn render_scalar(&mut self, value: &Value) -> Option<String> {
+        if let Value::String(text) = value {
+            self.has_free_text |= value_is_free_text(text);
+        }
+        if let Some(parsed) = parse_scalar_timestamp_with_tier(value) {
+            self.record_timestamp(parsed);
         }
         match value {
             Value::String(text) => render_leaf_value(text),
-            _ => Some(value.to_string()),
+            Value::Number(_) | Value::Bool(_) => Some(value.to_string()),
+            _ => None,
         }
     }
 }
 
-/// Parses an RFC3339 / ISO-8601 instant from a string value. Key-agnostic: the
-/// string itself must look like a timestamp; the key it lives under is
-/// irrelevant.
+pub(super) fn value_contains_timestamp(value: &Value, depth: usize) -> bool {
+    if depth > RECORD_JSONL_OBJECT_DEPTH_LIMIT {
+        return false;
+    }
+    match value {
+        Value::String(_) | Value::Number(_) => parse_scalar_timestamp_with_tier(value).is_some(),
+        Value::Array(items) => {
+            items.iter().any(|item| value_contains_timestamp(item, depth.saturating_add(1)))
+        }
+        Value::Object(object) => {
+            object.values().any(|nested| value_contains_timestamp(nested, depth.saturating_add(1)))
+        }
+        Value::Bool(_) | Value::Null => false,
+    }
+}
+
+fn parse_scalar_timestamp_with_tier(value: &Value) -> Option<TimestampPrecision> {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.len() < 10 {
+                return None;
+            }
+            if let Some(ts) = parse_calendar_timestamp_string(trimmed) {
+                return Some(TimestampPrecision::Calendar(ts));
+            }
+            parse_epoch_timestamp_string(trimmed)
+        }
+        Value::Number(number) => parse_value_timestamp_epoch_with_tier(number),
+        _ => None,
+    }
+}
+
+/// Parses an RFC3339, naive ISO-8601, SQL datetime, or subsecond/millisecond
+/// epoch string. Key-agnostic: only value shape decides.
 pub(super) fn parse_value_timestamp_string(value: &str) -> Option<DateTime<Utc>> {
     let trimmed = value.trim();
     if trimmed.len() < 10 {
         return None;
     }
-    DateTime::parse_from_rfc3339(trimmed).ok().map(|parsed| parsed.with_timezone(&Utc))
+    if let Some(ts) = parse_calendar_timestamp_string(trimmed) {
+        return Some(ts);
+    }
+    match parse_epoch_timestamp_string(trimmed) {
+        Some(TimestampPrecision::Calendar(ts) | TimestampPrecision::PreciseEpoch(ts)) => Some(ts),
+        // Leave bare 10-digit strings out of graph stripping so numeric IDs remain searchable.
+        Some(TimestampPrecision::IntegerSeconds(_)) | None => None,
+    }
 }
 
-/// Parses a plausible epoch timestamp from a numeric value, bounded hard to
-/// avoid mis-stamping ids/counts/amounts. Only 10-digit (seconds) and 13-digit
-/// (milliseconds) integers within a sane calendar range are accepted.
-fn parse_value_timestamp_epoch(number: &serde_json::Number) -> Option<DateTime<Utc>> {
-    match number.as_i64()? {
-        seconds @ 1_000_000_000..=9_999_999_999 => DateTime::from_timestamp(seconds, 0),
-        millis @ 1_000_000_000_000..=9_999_999_999_999 => DateTime::from_timestamp_millis(millis),
+fn parse_calendar_timestamp_string(trimmed: &str) -> Option<DateTime<Utc>> {
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(parsed.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+        "%Y-%m-%dT%H:%M:%S%.f%#z",
+        "%Y-%m-%d %H:%M:%S%.fZ",
+    ] {
+        if let Ok(parsed) = DateTime::parse_from_str(trimmed, fmt) {
+            return Some(parsed.with_timezone(&Utc));
+        }
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(parsed) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(parsed.and_utc());
+        }
+    }
+    None
+}
+
+fn parse_epoch_timestamp_string(trimmed: &str) -> Option<TimestampPrecision> {
+    if let Some((whole, frac)) = trimmed.split_once('.') {
+        if whole.len() == 10
+            && !frac.is_empty()
+            && whole.bytes().all(|b| b.is_ascii_digit())
+            && frac.bytes().all(|b| b.is_ascii_digit())
+        {
+            let seconds = whole.parse::<i64>().ok()?;
+            if (SANE_EPOCH_SECONDS_START..=SANE_EPOCH_SECONDS_END).contains(&seconds) {
+                let mut padded = frac.chars().take(9).collect::<String>();
+                while padded.len() < 9 {
+                    padded.push('0');
+                }
+                let nanos = padded.parse::<u32>().ok()?;
+                return DateTime::from_timestamp(seconds, nanos)
+                    .map(TimestampPrecision::PreciseEpoch);
+            }
+        }
+        return None;
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match trimmed.len() {
+        10 => {
+            let seconds = trimmed.parse::<i64>().ok()?;
+            (SANE_EPOCH_SECONDS_START..=SANE_EPOCH_SECONDS_END)
+                .contains(&seconds)
+                .then(|| DateTime::from_timestamp(seconds, 0))
+                .flatten()
+                .map(TimestampPrecision::IntegerSeconds)
+        }
+        13 => {
+            let millis = trimmed.parse::<i64>().ok()?;
+            (SANE_EPOCH_MILLIS_START..=SANE_EPOCH_MILLIS_END)
+                .contains(&millis)
+                .then(|| DateTime::from_timestamp_millis(millis))
+                .flatten()
+                .map(TimestampPrecision::PreciseEpoch)
+        }
         _ => None,
     }
+}
+
+/// Parses a plausible epoch timestamp from a numeric value, bounded to 1995..2100
+/// so numeric identifiers and counters do not corrupt event bounds.
+fn parse_value_timestamp_epoch_with_tier(
+    number: &serde_json::Number,
+) -> Option<TimestampPrecision> {
+    if let Some(int_val) = number.as_i64() {
+        return match int_val {
+            seconds @ SANE_EPOCH_SECONDS_START..=SANE_EPOCH_SECONDS_END => {
+                DateTime::from_timestamp(seconds, 0).map(TimestampPrecision::IntegerSeconds)
+            }
+            millis @ SANE_EPOCH_MILLIS_START..=SANE_EPOCH_MILLIS_END => {
+                DateTime::from_timestamp_millis(millis).map(TimestampPrecision::PreciseEpoch)
+            }
+            _ => None,
+        };
+    }
+    parse_epoch_timestamp_string(&number.to_string())
 }
 
 fn render_generic_fields(

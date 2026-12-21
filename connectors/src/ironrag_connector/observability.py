@@ -85,6 +85,11 @@ def _redact_value(value: Any) -> Any:
 def configure_logging(level: str = "info") -> None:
     log_level = getattr(logging, level.upper(), logging.INFO)
     logging.basicConfig(format="%(message)s", stream=sys.stderr, level=log_level)
+    # httpx/httpcore emit one INFO line per HTTP request, flooding logs during
+    # large sweeps; keep their warnings/errors while connector logs stay structured.
+    client_log_level = max(log_level, logging.WARNING)
+    logging.getLogger("httpx").setLevel(client_log_level)
+    logging.getLogger("httpcore").setLevel(client_log_level)
     # Context variables are merged into every event by the first processor;
     # binding the identity here keeps it on records emitted from any task.
     structlog.contextvars.bind_contextvars(
@@ -107,6 +112,24 @@ def configure_logging(level: str = "info") -> None:
         logger_factory=structlog.PrintLoggerFactory(),
         cache_logger_on_first_use=True,
     )
+
+
+class _HealthProbeAccessFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        return not (
+            isinstance(args, tuple)
+            and len(args) >= 5
+            and args[1] == "GET"
+            and args[2] == "/health"
+            and args[4] == 200
+        )
+
+
+def install_uvicorn_access_filter() -> None:
+    logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _HealthProbeAccessFilter) for f in logger.filters):
+        logger.addFilter(_HealthProbeAccessFilter())
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

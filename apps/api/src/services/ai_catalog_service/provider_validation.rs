@@ -525,29 +525,64 @@ pub(super) fn discovered_model_from_listing_entry(
         .map(str::trim)
         .filter(|value| !value.is_empty())?
         .to_owned();
+    let input_modalities = entry
+        .get("architecture")
+        .and_then(|architecture| architecture.get("input_modalities"))
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|| {
+            if entry
+                .get("model_type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("vlm"))
+            {
+                vec!["text".to_string(), "image".to_string()]
+            } else {
+                Vec::new()
+            }
+        });
+    let runtime_kind = listing_runtime_kind(entry);
     Some(DiscoveredProviderModel {
         model_name,
         context_window: listing_token_count(entry, "context_length")
-            .or_else(|| listing_token_count(entry, "context_window")),
+            .or_else(|| listing_token_count(entry, "context_window"))
+            .or_else(|| listing_token_count(entry, "max_input_tokens")),
         max_output_tokens: entry
             .get("top_provider")
-            .and_then(|provider| listing_token_count(provider, "max_completion_tokens")),
-        input_modalities: entry
-            .get("architecture")
-            .and_then(|architecture| architecture.get("input_modalities"))
-            .and_then(Value::as_array)
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
+            .and_then(|provider| listing_token_count(provider, "max_completion_tokens"))
+            .or_else(|| listing_token_count(entry, "max_output_tokens")),
+        input_modalities,
         pricing: listing_pricing(entry.get("pricing"), listed_currency),
+        runtime_kind,
     })
+}
+
+fn listing_runtime_kind(entry: &Value) -> Option<String> {
+    let declared_decision_mode = entry
+        .get("mode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("decisions"));
+    let declared_systemone_endpoint =
+        entry.get("supported_endpoints").and_then(Value::as_array).is_some_and(|endpoints| {
+            endpoints.iter().filter_map(Value::as_str).any(|endpoint| {
+                let normalized = endpoint.trim().trim_end_matches('/');
+                normalized.eq_ignore_ascii_case("/v1/systemone")
+                    || normalized.eq_ignore_ascii_case("/systemone")
+            })
+        });
+    if declared_decision_mode || declared_systemone_endpoint {
+        Some(crate::domains::provider_profiles::TYPESAFE_SYSTEM_ONE_RUNTIME_KIND.to_owned())
+    } else {
+        None
+    }
 }
 
 fn listing_token_count(entry: &Value, field: &str) -> Option<i32> {

@@ -286,6 +286,7 @@ fn resolved_mime<'a>(source: XbergSource<'a>) -> &'a str {
     match source.source_format {
         "pdf" => "application/pdf",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",

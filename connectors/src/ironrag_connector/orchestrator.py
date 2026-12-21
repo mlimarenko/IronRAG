@@ -85,6 +85,7 @@ from .source import (
     SourceFetchDeferred,
     SourceFetchDelete,
     SourceFetchMaterialized,
+    SourceFetchResult,
     SourceItem,
     SourceItemRef,
     SourceMaterializationEnforcement,
@@ -1074,6 +1075,43 @@ class Orchestrator:
         )
         return restored
 
+    async def _admit_single_copy(
+        self,
+        item: SourceItem,
+        route: ResolvedRoute,
+        observation: MaterializationObservation,
+        snapshot: _ExactTargetSnapshot,
+        library_id: UUID,
+        document_id: str,
+        recovery_scope: str | None,
+    ) -> tuple[MaterializationAttempt | None, str | None, Exception | None]:
+        attempt = self._state.prepare_materialization_attempt(
+            observation,
+            document_id=document_id,
+            library_id=str(library_id),
+        )
+        if attempt.needs_pending_intent:
+            if attempt.payload_receipt is not None:
+                return None, REPLACEMENT_SUPERSEDED, None
+            restored = await self._confirm_restored_denial(
+                item, route, attempt, snapshot, recovery_scope
+            )
+            if restored is None:
+                return (
+                    None,
+                    "visibility intent superseded; new source observation required",
+                    None,
+                )
+            return restored, None, None
+        accepted = await self._accept_required_intent(attempt)
+        if isinstance(accepted, Exception):
+            return None, None, accepted
+        try:
+            reason = await self._reconcile_required_copy(item.ref, route, library_id, accepted)
+        except (IronRagError, httpx.HTTPError) as exc:
+            return accepted, None, exc
+        return accepted, reason, None
+
     async def _admit_required_copies(
         self,
         item: SourceItem,
@@ -1096,38 +1134,15 @@ class Orchestrator:
         for library_id, document_id in snapshot.documents.items():
             if historical_only and library_id == route.library_id:
                 continue
-            attempt = self._state.prepare_materialization_attempt(
-                observation,
-                document_id=document_id,
-                library_id=str(library_id),
+            attempt, reason, failure = await self._admit_single_copy(
+                item, route, observation, snapshot, library_id, document_id, recovery_scope
             )
-            if attempt.needs_pending_intent:
-                if attempt.payload_receipt is not None:
-                    unresolved.append(REPLACEMENT_SUPERSEDED)
-                    continue
-                restored = await self._confirm_restored_denial(
-                    item, route, attempt, snapshot, recovery_scope
-                )
-                if restored is None:
-                    unresolved.append(
-                        "visibility intent superseded; new source observation required"
-                    )
-                else:
-                    attempts[library_id] = restored
-                continue
-            accepted = await self._accept_required_intent(attempt)
-            if isinstance(accepted, Exception):
-                failures.append(accepted)
-                continue
-            attempt = accepted
-            attempts[library_id] = attempt
-            try:
-                reason = await self._reconcile_required_copy(item.ref, route, library_id, attempt)
-            except (IronRagError, httpx.HTTPError) as exc:
-                failures.append(exc)
-                continue
+            if attempt is not None:
+                attempts[library_id] = attempt
             if reason is not None:
                 unresolved.append(reason)
+            if failure is not None:
+                failures.append(failure)
         return attempts, unresolved, failures
 
     async def _required_copy_closure(
@@ -1307,41 +1322,12 @@ class Orchestrator:
             deferred=True,
         )
 
-    async def _push_ref_locked(
-        self, ref: SourceItemRef, *, enrichment_scope: str | None = None
-    ) -> OrchestrationOutcome:
-        """Apply one validated ref while holding its identity mutation lock."""
-        policy = self._policies.for_kind(ref.kind)
-        route_result = await self._resolve_ref_route(ref, policy)
-        if isinstance(route_result, OrchestrationOutcome):
-            return route_result
-        route = route_result
-
-        cursor = self._state.get(ref.kind, ref.item_id)
-        current_location = self._state.get_location(
-            ref.kind,
-            ref.item_id,
-            str(route.library_id),
-        )
-        (
-            unchanged_outcome,
-            confirm_unchanged_after_materialization,
-        ) = await self._unchanged_ref_outcome(
-            ref,
-            route,
-            cursor,
-            current_location,
-        )
-        if unchanged_outcome is not None:
-            return unchanged_outcome
-
-        # Only source-authoritative, successfully applied delete decisions enter
-        # this cache. Deferred/failed reads never do: retrying them is the only
-        # way to avoid freezing stale content behind an ambiguous negative read.
-        cached_absence = await self._cached_absence_outcome(ref, route, cursor)
-        if cached_absence is not None:
-            return cached_absence
-
+    async def _fetch_with_recheck(
+        self,
+        ref: SourceItemRef,
+        route: ResolvedRoute,
+        policy: PushPolicy,
+    ) -> tuple[SourceItemRef, SourceFetchResult]:
         fetch_result = await self._adapter.fetch(ref)
         if (
             isinstance(fetch_result, SourceFetchDeferred)
@@ -1351,15 +1337,20 @@ class Orchestrator:
             log.info("orchestrator.fetch_recheck", kind=ref.kind, item_id=ref.item_id)
             ref = fresh
             fetch_result = await self._adapter.fetch(ref)
-        if isinstance(fetch_result, SourceFetchDeferred):
-            return self._fetch_deferred_outcome(ref, route, current_location, fetch_result)
-        if isinstance(fetch_result, SourceFetchDelete):
-            return await self._apply_fetch_delete(ref, route, policy, fetch_result)
-        if isinstance(fetch_result, SourceFetchMaterialized):
-            item = fetch_result.item
-        else:
-            assert_never(fetch_result)
+        return ref, fetch_result
 
+    async def _materialize_and_push_ref(
+        self,
+        ref: SourceItemRef,
+        fetch_result: SourceFetchMaterialized,
+        route: ResolvedRoute,
+        policy: PushPolicy,
+        current_location: DocumentLocation | None,
+        *,
+        confirm_unchanged_after_materialization: bool,
+        enrichment_scope: str | None,
+    ) -> OrchestrationOutcome:
+        item = fetch_result.item
         self._validate_materialized_tree(ref, item)
         if fetch_result.enforcement is not ref.materialization_enforcement:
             raise ValueError(
@@ -1416,6 +1407,58 @@ class Orchestrator:
         if not self._dependent_kinds:
             return primary
         return await self._apply_dependents(item, ref, route, primary, parent_cursor_before_push)
+
+    async def _push_ref_locked(
+        self, ref: SourceItemRef, *, enrichment_scope: str | None = None
+    ) -> OrchestrationOutcome:
+        """Apply one validated ref while holding its identity mutation lock."""
+        policy = self._policies.for_kind(ref.kind)
+        route_result = await self._resolve_ref_route(ref, policy)
+        if isinstance(route_result, OrchestrationOutcome):
+            return route_result
+        route = route_result
+
+        cursor = self._state.get(ref.kind, ref.item_id)
+        current_location = self._state.get_location(
+            ref.kind,
+            ref.item_id,
+            str(route.library_id),
+        )
+        (
+            unchanged_outcome,
+            confirm_unchanged_after_materialization,
+        ) = await self._unchanged_ref_outcome(
+            ref,
+            route,
+            cursor,
+            current_location,
+        )
+        if unchanged_outcome is not None:
+            return unchanged_outcome
+
+        # Only source-authoritative, successfully applied delete decisions enter
+        # this cache. Deferred/failed reads never do: retrying them is the only
+        # way to avoid freezing stale content behind an ambiguous negative read.
+        cached_absence = await self._cached_absence_outcome(ref, route, cursor)
+        if cached_absence is not None:
+            return cached_absence
+
+        ref, fetch_result = await self._fetch_with_recheck(ref, route, policy)
+        if isinstance(fetch_result, SourceFetchDeferred):
+            return self._fetch_deferred_outcome(ref, route, current_location, fetch_result)
+        if isinstance(fetch_result, SourceFetchDelete):
+            return await self._apply_fetch_delete(ref, route, policy, fetch_result)
+        if isinstance(fetch_result, SourceFetchMaterialized):
+            return await self._materialize_and_push_ref(
+                ref,
+                fetch_result,
+                route,
+                policy,
+                current_location,
+                confirm_unchanged_after_materialization=confirm_unchanged_after_materialization,
+                enrichment_scope=enrichment_scope,
+            )
+        assert_never(fetch_result)
 
     async def _push_primary_settling_dependents(
         self,
@@ -2058,6 +2101,92 @@ class Orchestrator:
         )
         return attempt, replacement
 
+    @staticmethod
+    def _revision_intent_id(attempt: MaterializationAttempt) -> UUID | None:
+        # A required replacement binds its accepted intent receipt. An ordinary
+        # replacement of an existing head that has no readable revision binds
+        # that head's pending intent instead, so it does not bypass admission.
+        assert attempt.payload_identity is not None
+        if attempt.receipt is not None:
+            return attempt.receipt.visibility_intent_id
+        return attempt.payload_identity.visibility_intent_id
+
+    async def _handle_revision_not_found(
+        self,
+        item: SourceItem,
+        route: ResolvedRoute,
+        cache_key: tuple[UUID, str],
+        parent_external_key: str | None,
+        document_id: str,
+        bound: bool,
+    ) -> OrchestrationOutcome:
+        # The location registry pointed at a doc IronRAG no longer has
+        # (manual delete, library reset). Invalidate exactly that location and fall back
+        # to create so the next sweep is consistent.
+        log.warning(
+            "orchestrator.revise_404_invalidates_location",
+            external_key=item.ref.external_key,
+            stale_document_id=document_id,
+        )
+        self._state.remove_location(
+            kind=item.ref.kind,
+            item_id=item.ref.item_id,
+            ironrag_library_id=str(route.library_id),
+            ironrag_document_id=document_id,
+        )
+        if bound:
+            # The intent belongs to the missing document, not its successor.
+            return _outcome(
+                item.ref,
+                route,
+                "skipped_changed",
+                document_id,
+                "required target disappeared; rediscover copies next sweep",
+                deferred=True,
+            )
+        policy = self._policies.for_kind(item.ref.kind)
+        return await self._create(item, route, policy, cache_key, parent_external_key)
+
+    def _handle_revision_contention(
+        self,
+        exc: IronRagAdmissionContentionError | IronRagConflictError,
+        item: SourceItem,
+        route: ResolvedRoute,
+        cache_key: tuple[UUID, str],
+        attempt: MaterializationAttempt,
+        *,
+        bound: bool,
+        first_send: bool,
+    ) -> OrchestrationOutcome:
+        busy = exc.problem.status == 409 and exc.problem.code == "conflicting_mutation"
+        if not busy and not isinstance(exc, IronRagAdmissionContentionError):
+            raise exc
+        # A rejected replay cannot disprove acceptance of an earlier send.
+        if bound and first_send:
+            self._state.transition_materialization_attempt(attempt, phase="intent_accepted")
+        if not busy:
+            raise exc
+        # A mutation is already in flight for this document (typed 409,
+        # not a regex match on the error message).
+        log.info(
+            "orchestrator.revise_deferred",
+            external_key=item.ref.external_key,
+            document_id=attempt.document_id,
+            reason="conflicting_mutation",
+        )
+        self._sweep_pushed[cache_key] = _SweepPushMemo(
+            item.ref.change_token,
+            attempt.document_id,
+        )
+        return _outcome(
+            item.ref,
+            route,
+            "skipped_changed",
+            attempt.document_id,
+            "document has a pending mutation; retry next sweep",
+            deferred=True,
+        )
+
     async def _submit_revision(
         self,
         item: SourceItem,
@@ -2076,14 +2205,7 @@ class Orchestrator:
             )
         document_id = attempt.document_id
         assert attempt.payload_identity is not None
-        # A required replacement binds its accepted intent receipt. An ordinary
-        # replacement of an existing head that has no readable revision binds
-        # that head's pending intent instead, so it does not bypass admission.
-        visibility_intent_id: UUID | None = None
-        if attempt.receipt is not None:
-            visibility_intent_id = attempt.receipt.visibility_intent_id
-        else:
-            visibility_intent_id = attempt.payload_identity.visibility_intent_id
+        visibility_intent_id = self._revision_intent_id(attempt)
         # ``replace`` is canonical: the server reuses checksum-identical chunks,
         # so re-materializing a source rewrites only the bytes that moved. A
         # source that renders a stable prefix (YouTrack) gets append-like cost
@@ -2114,37 +2236,8 @@ class Orchestrator:
                 self._validate_bound_payload_receipt(attempt, handle)
             attempt = self._state.record_payload_receipt(attempt, handle)
         except IronRagNotFoundError:
-            # The location registry pointed at a doc IronRAG no longer has
-            # (manual delete, library reset). Invalidate exactly that location and fall back
-            # to create so the next sweep is consistent.
-            log.warning(
-                "orchestrator.revise_404_invalidates_location",
-                external_key=item.ref.external_key,
-                stale_document_id=document_id,
-            )
-            self._state.remove_location(
-                kind=item.ref.kind,
-                item_id=item.ref.item_id,
-                ironrag_library_id=str(route.library_id),
-                ironrag_document_id=document_id,
-            )
-            if bound:
-                # The intent belongs to the missing document, not its successor.
-                return _outcome(
-                    item.ref,
-                    route,
-                    "skipped_changed",
-                    document_id,
-                    "required target disappeared; rediscover copies next sweep",
-                    deferred=True,
-                )
-            policy = self._policies.for_kind(item.ref.kind)
-            return await self._create(
-                item,
-                route,
-                policy,
-                cache_key,
-                parent_external_key,
+            return await self._handle_revision_not_found(
+                item, route, cache_key, parent_external_key, document_id, bound
             )
         except IronRagVisibilityConflictError as exc:
             if not bound or exc.problem.code != "visibility_intent_superseded":
@@ -2159,33 +2252,8 @@ class Orchestrator:
                 deferred=True,
             )
         except (IronRagAdmissionContentionError, IronRagConflictError) as exc:
-            busy = exc.problem.status == 409 and exc.problem.code == "conflicting_mutation"
-            if not busy and not isinstance(exc, IronRagAdmissionContentionError):
-                raise
-            # A rejected replay cannot disprove acceptance of an earlier send.
-            if bound and first_send:
-                self._state.transition_materialization_attempt(attempt, phase="intent_accepted")
-            if not busy:
-                raise
-            # A mutation is already in flight for this document (typed 409,
-            # not a regex match on the error message).
-            log.info(
-                "orchestrator.revise_deferred",
-                external_key=item.ref.external_key,
-                document_id=document_id,
-                reason="conflicting_mutation",
-            )
-            self._sweep_pushed[cache_key] = _SweepPushMemo(
-                item.ref.change_token,
-                document_id,
-            )
-            return _outcome(
-                item.ref,
-                route,
-                "skipped_changed",
-                document_id,
-                "document has a pending mutation; retry next sweep",
-                deferred=True,
+            return self._handle_revision_contention(
+                exc, item, route, cache_key, attempt, bound=bound, first_send=first_send
             )
         return attempt
 
@@ -2233,6 +2301,107 @@ class Orchestrator:
             and await self._required_copy_closure(item, route, head, historical_attempts)
         )
 
+    def _raise_failed_revision(
+        self,
+        exc: IronRagOperationFailedError,
+        item: SourceItem,
+        route: ResolvedRoute,
+        attempt: MaterializationAttempt,
+        *,
+        was_ready: bool,
+    ) -> None:
+        if exc.status.status is not OperationStatusValue.FAILED:
+            raise IronRagError("revision failure did not carry a terminal failed status") from exc
+        attempt = self._verify_revision_result(attempt, exc.status, route)
+        if was_ready:
+            raise IronRagError("previously READY revision now reports failure") from exc
+        self._state.transition_materialization_attempt(attempt, phase="payload_terminal")
+        if (
+            self._dependent_kinds
+            and item.ref.kind in self._adapter.primary_kinds
+            and item.ref.materialization_enforcement is SourceMaterializationEnforcement.POLICY
+            and not isinstance(exc, IronRagContentUnsupportedError)
+        ):
+            raise OrchestrationFailedError(exc) from exc
+        raise exc
+
+    def _defer_inactive_revision(
+        self,
+        item: SourceItem,
+        route: ResolvedRoute,
+        cache_key: tuple[UUID, str],
+        attempt: MaterializationAttempt,
+        status: OperationStatus,
+        *,
+        was_ready: bool,
+    ) -> OrchestrationOutcome:
+        if status.status is OperationStatusValue.CANCELED and not was_ready:
+            # Our own submission was withdrawn: roll the payload key so a
+            # later sweep can submit the current desired source afresh.
+            self._state.transition_materialization_attempt(attempt, phase="payload_terminal")
+        # A superseded operation cannot authorize overwriting its successor.
+        log.info(
+            "orchestrator.revise_deferred",
+            external_key=item.ref.external_key,
+            document_id=attempt.document_id,
+            reason=status.status.value,
+        )
+        self._sweep_pushed[cache_key] = _SweepPushMemo(
+            item.ref.change_token,
+            attempt.document_id,
+        )
+        return _outcome(
+            item.ref,
+            route,
+            "skipped_changed",
+            attempt.document_id,
+            f"revision operation {status.status.value}; retry next sweep",
+            deferred=True,
+        )
+
+    async def _verify_settled_revision_head(
+        self,
+        item: SourceItem,
+        route: ResolvedRoute,
+        attempt: MaterializationAttempt,
+        handle: OperationHandle,
+        historical_attempts: tuple[MaterializationAttempt, ...],
+        *,
+        was_ready: bool,
+    ) -> OrchestrationOutcome | None:
+        head = await self._ironrag.get_document(attempt.document_id)
+        if head is not None:
+            _validated_document_id(
+                head, library_id=route.library_id, external_key=item.ref.external_key
+            )
+        if head is None or not self._owns_head(handle, head):
+            detail = "READY receipt does not own the current public head"
+            if (
+                not was_ready
+                and head is not None
+                and await self._published_successor(item, route, handle, head, historical_attempts)
+            ):
+                self._state.transition_materialization_attempt(attempt, phase="intent_superseded")
+                detail = REPLACEMENT_SUPERSEDED
+            return _outcome(
+                item.ref,
+                route,
+                "skipped_changed",
+                attempt.document_id,
+                detail,
+                deferred=True,
+            )
+        if not await self._required_copy_closure(item, route, head, historical_attempts):
+            return _outcome(
+                item.ref,
+                route,
+                "skipped_changed",
+                attempt.document_id,
+                "target membership changed during publication; reconcile next sweep",
+                deferred=True,
+            )
+        return None
+
     async def _settle_revision(
         self,
         item: SourceItem,
@@ -2271,88 +2440,108 @@ class Orchestrator:
                 admission=handle,
             )
         except IronRagOperationFailedError as exc:
-            if exc.status.status is not OperationStatusValue.FAILED:
-                raise IronRagError(
-                    "revision failure did not carry a terminal failed status"
-                ) from exc
-            attempt = self._verify_revision_result(attempt, exc.status, route)
-            if was_ready:
-                raise IronRagError("previously READY revision now reports failure") from exc
-            self._state.transition_materialization_attempt(attempt, phase="payload_terminal")
-            if (
-                self._dependent_kinds
-                and item.ref.kind in self._adapter.primary_kinds
-                and item.ref.materialization_enforcement is SourceMaterializationEnforcement.POLICY
-                and not isinstance(exc, IronRagContentUnsupportedError)
-            ):
-                raise OrchestrationFailedError(exc) from exc
-            raise
+            self._raise_failed_revision(exc, item, route, attempt, was_ready=was_ready)
 
         attempt = self._verify_revision_result(attempt, status, route)
         if status.status in (
             OperationStatusValue.SUPERSEDED,
             OperationStatusValue.CANCELED,
         ):
-            if status.status is OperationStatusValue.CANCELED and not was_ready:
-                # Our own submission was withdrawn: roll the payload key so a
-                # later sweep can submit the current desired source afresh.
-                self._state.transition_materialization_attempt(attempt, phase="payload_terminal")
-            # A superseded operation cannot authorize overwriting its successor.
-            log.info(
-                "orchestrator.revise_deferred",
-                external_key=item.ref.external_key,
-                document_id=document_id,
-                reason=status.status.value,
+            return self._defer_inactive_revision(
+                item, route, cache_key, attempt, status, was_ready=was_ready
             )
-            self._sweep_pushed[cache_key] = _SweepPushMemo(
-                item.ref.change_token,
-                document_id,
-            )
-            return _outcome(
-                item.ref,
-                route,
-                "skipped_changed",
-                document_id,
-                f"revision operation {status.status.value}; retry next sweep",
-                deferred=True,
-            )
-
         if status.status is not OperationStatusValue.READY:
             raise IronRagError("revision poll returned mismatched or non-READY operation")
         if not attempt.intent_required:
             return attempt
-        head = await self._ironrag.get_document(document_id)
-        if head is not None:
-            _validated_document_id(
-                head, library_id=route.library_id, external_key=item.ref.external_key
-            )
-        if head is None or not self._owns_head(handle, head):
-            detail = "READY receipt does not own the current public head"
-            if (
-                not was_ready
-                and head is not None
-                and await self._published_successor(item, route, handle, head, historical_attempts)
-            ):
-                self._state.transition_materialization_attempt(attempt, phase="intent_superseded")
-                detail = REPLACEMENT_SUPERSEDED
-            return _outcome(
-                item.ref,
+        head_outcome = await self._verify_settled_revision_head(
+            item, route, attempt, handle, historical_attempts, was_ready=was_ready
+        )
+        return head_outcome if head_outcome is not None else attempt
+
+    async def _reconcile_bound_revision_attempt(
+        self,
+        item: SourceItem,
+        route: ResolvedRoute,
+        cache_key: tuple[UUID, str],
+        visibility_attempt: MaterializationAttempt,
+        historical_attempts: tuple[MaterializationAttempt, ...],
+        enrichment_scope: str | None,
+    ) -> tuple[MaterializationAttempt, str] | OrchestrationOutcome:
+        # Poll the accepted operation even if the caller now wants a different plan.
+        # Reposting an unchanged file would wait for the library's writer lock.
+        prior = visibility_attempt.prior_to_check()
+        check = prior or visibility_attempt
+        previous = check.payload_receipt
+        if previous is not None:
+            self._validate_bound_payload_receipt(check, previous)
+            settled = await self._settle_revision(
+                item,
                 route,
-                "skipped_changed",
-                document_id,
-                detail,
-                deferred=True,
+                cache_key,
+                check,
+                historical_attempts,
+                was_ready=check.payload_applied or prior is not None,
             )
-        if not await self._required_copy_closure(item, route, head, historical_attempts):
-            return _outcome(
-                item.ref,
-                route,
-                "skipped_changed",
-                document_id,
-                "target membership changed during publication; reconcile next sweep",
-                deferred=True,
+            if isinstance(settled, OrchestrationOutcome):
+                return settled
+            if prior is None:
+                visibility_attempt = settled
+            check = settled
+        identity = visibility_attempt.payload_identity
+        if visibility_attempt.phase == "payload_submitting" and (
+            identity is None or identity.enrichment_scope is None
+        ):
+            raise IronRagError(
+                "cannot replay an unconfirmed revision without its original enrichment plan"
             )
-        return attempt
+        resolved_scope = self._resolve_revision_enrichment_scope(check, enrichment_scope)
+        if identity is not None and identity.enrichment_scope != resolved_scope:
+            if visibility_attempt.phase == "payload_submitting" and previous is None:
+                raise IronRagError(
+                    "revision acceptance is unknown; retry with the original enrichment plan"
+                )
+            visibility_attempt = self._state.change_revision_plan(
+                visibility_attempt, resolved_scope
+            )
+        return visibility_attempt, resolved_scope
+
+    @staticmethod
+    def _resolve_revision_enrichment_scope(
+        check: MaterializationAttempt,
+        enrichment_scope: str | None,
+    ) -> str:
+        if enrichment_scope is not None:
+            return enrichment_scope
+        # Preserve the exact wire form for keys admitted with explicit full.
+        if check.payload_identity is not None and check.payload_identity.enrichment_scope == "full":
+            return "full"
+        return OMITTED_SCOPE
+
+    async def _submit_and_settle_revision(
+        self,
+        item: SourceItem,
+        route: ResolvedRoute,
+        cache_key: tuple[UUID, str],
+        parent_external_key: str | None,
+        attempt: MaterializationAttempt,
+        replacement: ReplacementIdentity,
+        historical_attempts: tuple[MaterializationAttempt, ...],
+        *,
+        bound: bool,
+    ) -> MaterializationAttempt | OrchestrationOutcome:
+        submission = await self._submit_revision(
+            item,
+            route,
+            cache_key,
+            parent_external_key,
+            attempt,
+            replacement,
+            bound,
+        )
+        if isinstance(submission, OrchestrationOutcome):
+            return submission
+        return await self._settle_revision(item, route, cache_key, submission, historical_attempts)
 
     async def _revise(
         self,
@@ -2370,49 +2559,17 @@ class Orchestrator:
     ) -> OrchestrationOutcome:
         bound = visibility_attempt is not None
         if visibility_attempt is not None:
-            # Poll the accepted operation even if the caller now wants a different plan.
-            # Reposting an unchanged file would wait for the library's writer lock.
-            prior = visibility_attempt.prior_to_check()
-            check = prior or visibility_attempt
-            previous = check.payload_receipt
-            if previous is not None:
-                self._validate_bound_payload_receipt(check, previous)
-                settled = await self._settle_revision(
-                    item,
-                    route,
-                    cache_key,
-                    check,
-                    historical_attempts,
-                    was_ready=check.payload_applied or prior is not None,
-                )
-                if isinstance(settled, OrchestrationOutcome):
-                    return settled
-                if prior is None:
-                    visibility_attempt = settled
-                check = settled
-            identity = visibility_attempt.payload_identity
-            if visibility_attempt.phase == "payload_submitting" and (
-                identity is None or identity.enrichment_scope is None
-            ):
-                raise IronRagError(
-                    "cannot replay an unconfirmed revision without its original enrichment plan"
-                )
-            if enrichment_scope is None:
-                # Preserve the exact wire form for keys admitted with explicit full.
-                enrichment_scope = (
-                    "full"
-                    if check.payload_identity is not None
-                    and check.payload_identity.enrichment_scope == "full"
-                    else OMITTED_SCOPE
-                )
-            if identity is not None and identity.enrichment_scope != enrichment_scope:
-                if visibility_attempt.phase == "payload_submitting" and previous is None:
-                    raise IronRagError(
-                        "revision acceptance is unknown; retry with the original enrichment plan"
-                    )
-                visibility_attempt = self._state.change_revision_plan(
-                    visibility_attempt, enrichment_scope
-                )
+            reconciled = await self._reconcile_bound_revision_attempt(
+                item,
+                route,
+                cache_key,
+                visibility_attempt,
+                historical_attempts,
+                enrichment_scope,
+            )
+            if isinstance(reconciled, OrchestrationOutcome):
+                return reconciled
+            visibility_attempt, enrichment_scope = reconciled
         visibility_attempt, replacement = self._prepare_revision_attempt(
             item,
             route,
@@ -2422,19 +2579,15 @@ class Orchestrator:
             bound_visibility_intent_id=bound_visibility_intent_id,
         )
         if not bound or visibility_attempt.payload_receipt is None:
-            submission = await self._submit_revision(
+            settled = await self._submit_and_settle_revision(
                 item,
                 route,
                 cache_key,
                 parent_external_key,
                 visibility_attempt,
                 replacement,
-                bound,
-            )
-            if isinstance(submission, OrchestrationOutcome):
-                return submission
-            settled = await self._settle_revision(
-                item, route, cache_key, submission, historical_attempts
+                historical_attempts,
+                bound=bound,
             )
             if isinstance(settled, OrchestrationOutcome):
                 return settled

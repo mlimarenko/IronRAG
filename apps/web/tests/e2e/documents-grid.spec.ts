@@ -32,7 +32,6 @@ for (const role of ['admin', 'operator', 'viewer'] as const) {
         await loadDocumentGrid(page, '/documents', (path) =>
           openMockedApp(page, path, {
             authenticated: true,
-            telemetryConsent: 'denied',
             viewer: { ...shellViewerFixture, role, isAdmin: role === 'admin', accessLabel: role },
             documents,
           }),
@@ -85,7 +84,6 @@ for (const theme of ['light', 'dark'] as const) {
     await loadDocumentGrid(page, '/documents', (path) =>
       openMockedApp(page, path, {
         authenticated: true,
-        telemetryConsent: 'denied',
         documents,
       }),
     )
@@ -122,7 +120,6 @@ for (const theme of ['light', 'dark'] as const) {
     await loadDocumentGrid(page, '/documents', (path) =>
       openMockedApp(page, path, {
         authenticated: true,
-        telemetryConsent: 'denied',
         documents,
       }),
     )
@@ -158,7 +155,7 @@ test('resizing keeps the file picker above the inspector until Escape', async ({
   const issues = watchBrowserIssues(page, { readOnly: true })
   await page.setViewportSize({ width: 1440, height: 844 })
   await loadDocumentGrid(page, '/documents', (path) =>
-    openMockedApp(page, path, { authenticated: true, telemetryConsent: 'denied', documents }),
+    openMockedApp(page, path, { authenticated: true, documents }),
   )
   const opener = page.getByRole('button', { name: /^Row document 00/ })
   const inspector = page.getByRole('dialog', { name: 'Document inspector' })
@@ -185,7 +182,7 @@ for (const width of [1440, 390]) {
     const issues = watchBrowserIssues(page, { readOnly: true })
     await page.setViewportSize({ width, height: 844 })
     await loadDocumentGrid(page, '/documents', (path) =>
-      openMockedApp(page, path, { authenticated: true, telemetryConsent: 'denied', documents }),
+      openMockedApp(page, path, { authenticated: true, documents }),
     )
     await page.getByRole('button', { name: /^Row document 00/ }).click()
     const inspector = page.getByRole('dialog', { name: 'Document inspector' })
@@ -212,7 +209,6 @@ for (const width of [1440, 390]) {
     await loadDocumentGrid(page, '/documents', (path) =>
       openMockedApp(page, path, {
         authenticated: true,
-        telemetryConsent: 'denied',
         documents: {
           ...documents,
           items: [items[0]!],
@@ -263,7 +259,6 @@ test('a partial cancellation keeps only the refused document selected until the 
   await loadDocumentGrid(page, '/documents', (path) =>
     openMockedApp(page, path, {
       authenticated: true,
-      telemetryConsent: 'denied',
       documents: {
         ...documents,
         items: items.slice(0, 2),
@@ -327,7 +322,6 @@ test('a failed batch deletion is not reported as a completed deletion', async ({
   await loadDocumentGrid(page, '/documents', (path) =>
     openMockedApp(page, path, {
       authenticated: true,
-      telemetryConsent: 'denied',
       documents: {
         ...documents,
         items: items.slice(0, 1),
@@ -362,7 +356,6 @@ test('the document inspector shows a safe reason when a retry is refused', async
   await loadDocumentGrid(page, '/documents', (path) =>
     openMockedApp(page, path, {
       authenticated: true,
-      telemetryConsent: 'denied',
       documents: {
         ...documents,
         items: [items[0]!],
@@ -410,7 +403,6 @@ for (const [locale, theme, statusLabel, pausedLabel, pendingLabel] of [
       await loadDocumentGrid(page, '/documents', (path) =>
         openMockedApp(page, path, {
           authenticated: true,
-          telemetryConsent: 'denied',
           documents: {
             ...documents,
             items: [
@@ -497,7 +489,6 @@ async function openDocumentGrid(page: Page, width: number, path: string, height 
   await loadDocumentGrid(page, path, (path) =>
     openMockedApp(page, path, {
       authenticated: true,
-      telemetryConsent: 'denied',
       documents,
       libraries: ['Default Library', 'Other Library'].map((displayName, index) =>
         catalogLibrary({
@@ -864,7 +855,6 @@ for (const locale of ['ru', 'en'] as const) {
     await loadDocumentGrid(page, '/documents?sort=pipeline_time%3Adesc', (path) =>
       openMockedApp(page, path, {
         authenticated: true,
-        telemetryConsent: 'denied',
         documents: { ...documents, items: items.map((item) => ({ ...item, cost })) },
       }),
     )
@@ -1018,7 +1008,6 @@ for (const width of [1728, 320]) {
     await loadDocumentGrid(page, '/documents?pageSize=200', (path) =>
       openMockedApp(page, path, {
         authenticated: true,
-        telemetryConsent: 'denied',
         documents: { ...documents, items: largeList },
       }),
     )
@@ -1521,7 +1510,6 @@ for (const theme of ['light', 'dark'] as const) {
       await loadDocumentGrid(page, '/documents?pageSize=25', (path) =>
         openMockedApp(page, path, {
           authenticated: true,
-          telemetryConsent: 'denied',
           documents: { ...documents, items: largeList },
         }),
       )

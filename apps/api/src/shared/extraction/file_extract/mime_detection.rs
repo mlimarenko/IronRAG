@@ -36,6 +36,11 @@ pub fn detect_declared_upload_file_kind(
     {
         return Some(UploadFileKind::Docx);
     }
+    if normalized_mime.as_deref() == Some("application/vnd.oasis.opendocument.text")
+        || extension.as_deref() == Some("odt")
+    {
+        return Some(UploadFileKind::Odt);
+    }
     if extraction::tabular::is_tabular_mime_type(normalized_mime.as_deref())
         || extraction::tabular::is_tabular_extension(file_name)
     {
@@ -168,6 +173,7 @@ pub fn validate_upload_file_admission(
         UploadFileKind::Pdf
         | UploadFileKind::Image
         | UploadFileKind::Docx
+        | UploadFileKind::Odt
         | UploadFileKind::Spreadsheet
         | UploadFileKind::Pptx => Ok(file_kind),
     }

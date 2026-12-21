@@ -4,15 +4,15 @@ use ironrag_backend::services::maintenance::{
     vision_recognition_schema::migrate_vision_recognition_schema,
 };
 
-const PREDECESSOR_SQL: &str = include_str!("../../fixtures/schema/vision_recognition.sql");
 const DELTA_SQL: &str = include_str!("../../../ops/apply-billing-document-read-schema.sql");
 
 pub(super) async fn predecessor(pool: &PgPool) -> Result<()> {
+    let predecessor = crate::schema_fixture::vision_recognition_sql();
     assert_eq!(
-        hex::encode(Sha384::digest(PREDECESSOR_SQL.as_bytes())),
+        hex::encode(Sha384::digest(predecessor.as_bytes())),
         baseline_delta::BASELINE_REVISION_VISION_RECOGNITION_SHA384
     );
-    sqlx::raw_sql(PREDECESSOR_SQL).execute(pool).await?;
+    sqlx::raw_sql(predecessor).execute(pool).await?;
     record_baseline_checksum(pool, baseline_delta::BASELINE_REVISION_VISION_RECOGNITION_SHA384)
         .await
 }

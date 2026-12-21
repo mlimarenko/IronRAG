@@ -319,13 +319,6 @@ impl ContextStore for PgContextStore {
         self.upsert_trace_impl(row).await
     }
 
-    async fn get_trace(
-        &self,
-        trace_id: Uuid,
-    ) -> anyhow::Result<Option<KnowledgeRetrievalTraceRow>> {
-        self.get_trace_impl(trace_id).await
-    }
-
     async fn list_traces_by_bundle(
         &self,
         bundle_id: Uuid,
@@ -338,15 +331,6 @@ impl ContextStore for PgContextStore {
         query_execution_id: Uuid,
     ) -> anyhow::Result<Vec<KnowledgeRetrievalTraceRow>> {
         self.list_traces_by_query_execution_impl(query_execution_id).await
-    }
-
-    async fn update_trace_state(
-        &self,
-        trace_id: Uuid,
-        trace_state: &str,
-        diagnostics_json: serde_json::Value,
-    ) -> anyhow::Result<Option<KnowledgeRetrievalTraceRow>> {
-        self.update_trace_state_impl(trace_id, trace_state, diagnostics_json).await
     }
 
     async fn replace_bundle_chunk_edges(
@@ -385,34 +369,6 @@ impl ContextStore for PgContextStore {
         self.replace_bundle_evidence_edges_impl(bundle_id, library_id, edges).await
     }
 
-    async fn list_bundle_chunk_edges(
-        &self,
-        bundle_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeBundleChunkEdgeRow>> {
-        self.list_bundle_chunk_edges_impl(bundle_id).await
-    }
-
-    async fn list_bundle_entity_edges(
-        &self,
-        bundle_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeBundleEntityEdgeRow>> {
-        self.list_bundle_entity_edges_impl(bundle_id).await
-    }
-
-    async fn list_bundle_relation_edges(
-        &self,
-        bundle_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeBundleRelationEdgeRow>> {
-        self.list_bundle_relation_edges_impl(bundle_id).await
-    }
-
-    async fn list_bundle_evidence_edges(
-        &self,
-        bundle_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeBundleEvidenceEdgeRow>> {
-        self.list_bundle_evidence_edges_impl(bundle_id).await
-    }
-
     async fn get_bundle_reference_set(
         &self,
         bundle_id: Uuid,
@@ -425,28 +381,5 @@ impl ContextStore for PgContextStore {
         query_execution_id: Uuid,
     ) -> anyhow::Result<Option<KnowledgeContextBundleReferenceSetRow>> {
         self.get_bundle_reference_set_by_query_execution_impl(query_execution_id).await
-    }
-
-    async fn list_bundle_reference_sets_by_library(
-        &self,
-        library_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeContextBundleReferenceSetRow>> {
-        self.list_bundle_reference_sets_by_library_impl(library_id).await
-    }
-
-    async fn delete_bundle_chunk_edges(&self, bundle_id: Uuid) -> anyhow::Result<u64> {
-        self.delete_bundle_chunk_edges_impl(bundle_id).await
-    }
-
-    async fn delete_bundle_entity_edges(&self, bundle_id: Uuid) -> anyhow::Result<u64> {
-        self.delete_bundle_entity_edges_impl(bundle_id).await
-    }
-
-    async fn delete_bundle_relation_edges(&self, bundle_id: Uuid) -> anyhow::Result<u64> {
-        self.delete_bundle_relation_edges_impl(bundle_id).await
-    }
-
-    async fn delete_bundle_evidence_edges(&self, bundle_id: Uuid) -> anyhow::Result<u64> {
-        self.delete_bundle_evidence_edges_impl(bundle_id).await
     }
 }

@@ -54,9 +54,12 @@ from .public import (
 
 log = get_logger(__name__)
 
+HTML_MIME_TYPE = "text/html"
+OCTET_STREAM_MIME_TYPE = "application/octet-stream"
+
 FORMAT_MIME = {
     "markdown": "text/markdown",
-    "html": "text/html",
+    "html": HTML_MIME_TYPE,
     "plaintext": "text/plain",
     "pdf": "application/pdf",
 }
@@ -75,7 +78,7 @@ _FILENAME_RE = re.compile(r"filename\*?=(?:UTF-8''|\"?)([^;\"]+)", re.IGNORECASE
 
 def _looks_like_html(response: httpx.Response) -> bool:
     content_type = response.headers.get("content-type", "").lower()
-    if "text/html" in content_type:
+    if HTML_MIME_TYPE in content_type:
         return True
     prefix = response.content.lstrip()[:32].lower()
     return prefix.startswith((b"<!doctype html", b"<html"))
@@ -147,7 +150,7 @@ class BookStackClient:
         self._guest = settings.bookstack_guest_polling
         self._owns_client = client is None
         self._base_url = self._normalise_base_url(settings.bookstack_base_url)
-        headers: dict[str, str] = {"Accept": "text/html"}
+        headers: dict[str, str] = {"Accept": HTML_MIME_TYPE}
         if not self._guest:
             token_id = settings.bookstack_token_id
             token_secret = settings.bookstack_token_secret
@@ -324,7 +327,7 @@ class BookStackClient:
 
         mime_type, _ = mimetypes.guess_type(file_name)
         if not mime_type:
-            mime_type = "application/octet-stream"
+            mime_type = OCTET_STREAM_MIME_TYPE
 
         is_external: bool = bool(detail.get("external", False))
         content_field = detail.get("content") or ""
@@ -419,7 +422,7 @@ class BookStackClient:
                 f"{response.text[:200]}"
             )
         content_type = response.headers.get("content-type", "")
-        mime_type = content_type.split(";")[0].strip() or "application/octet-stream"
+        mime_type = content_type.split(";")[0].strip() or OCTET_STREAM_MIME_TYPE
         return response.content, mime_type
 
     # --- Public HTML mode -------------------------------------------------
@@ -438,7 +441,7 @@ class BookStackClient:
             response = await self._guest_get(reference)
             if response.status_code == 404:
                 raise BookStackError(f"BookStack public catalogue {reference} not found")
-            self._require_public_success(response, reference, content_type="text/html")
+            self._require_public_success(response, reference, content_type=HTML_MIME_TYPE)
             catalog = parse_public_book_catalog(
                 response.text, base_url=self._base_url, current_page=page
             )
@@ -467,7 +470,7 @@ class BookStackClient:
                 f"BookStack public book {book_slug!r} → {response.status_code}: "
                 f"{response.text[:400]}"
             )
-        self._require_public_success(response, path, content_type="text/html")
+        self._require_public_success(response, path, content_type=HTML_MIME_TYPE)
         return parse_public_book_toc(response.text, base_url=self._base_url, book_slug=book_slug)
 
     async def get_public_page(self, path: str, *, expected_page_id: int) -> PublicPageDocument:
@@ -479,7 +482,7 @@ class BookStackClient:
             raise BookStackError(
                 f"BookStack public page {path} → {response.status_code}: {response.text[:400]}"
             )
-        self._require_public_success(response, path, content_type="text/html")
+        self._require_public_success(response, path, content_type=HTML_MIME_TYPE)
         return parse_public_page(
             response.text, page_url=str(response.request.url), expected_page_id=expected_page_id
         )
@@ -505,8 +508,8 @@ class BookStackClient:
                 f"BookStack public attachment {path} answered with HTML instead of a file"
             )
         mime_type = response.headers.get("content-type", "").split(";")[0].strip()
-        if not mime_type or mime_type == "application/octet-stream":
-            mime_type = mimetypes.guess_type(file_name)[0] or "application/octet-stream"
+        if not mime_type or mime_type == OCTET_STREAM_MIME_TYPE:
+            mime_type = mimetypes.guess_type(file_name)[0] or OCTET_STREAM_MIME_TYPE
         return response.content, mime_type, file_name
 
     def _require_public_success(
@@ -534,7 +537,7 @@ class BookStackClient:
                     f"{response_type or '<missing>'}"
                 )
 
-    async def _guest_get(self, reference: str, *, accept: str = "text/html") -> httpx.Response:
+    async def _guest_get(self, reference: str, *, accept: str = HTML_MIME_TYPE) -> httpx.Response:
         async def send(target: str) -> httpx.Response:
             return await self._request("GET", target, accept=accept, follow_redirects=False)
 

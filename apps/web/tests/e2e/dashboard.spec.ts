@@ -55,7 +55,6 @@ for (const { status, locale, theme, width, title, refresh, afterFirstRead } of [
     )
     await openMockedApp(page, '/dashboard', {
       authenticated: true,
-      telemetryConsent: 'denied',
       viewer: { ...shellViewerFixture, role: 'viewer', isAdmin: false, accessLabel: 'Viewer' },
       dashboardDenial: { libraryId, status, afterFirstRead },
       libraries: ['Default Library', 'Other Library'].map((displayName, index) =>
@@ -116,7 +115,6 @@ test('dashboard polls only when visible and does not overlap a slow response', a
   const issues = watchBrowserIssues(page, { readOnly: true })
   await openMockedApp(page, '/dashboard', {
     authenticated: true,
-    telemetryConsent: 'denied',
     dashboardPollDelayMs: 4_000,
   })
   await expect(page.getByRole('button', { name: /^Answer-ready/ })).toBeVisible()
@@ -148,7 +146,6 @@ test('idle dashboard does not refetch the summary on every paint', async ({ page
   })
   await openMockedApp(page, '/dashboard', {
     authenticated: true,
-    telemetryConsent: 'denied',
   })
   await expect(page.getByRole('button', { name: /^Answer-ready/ })).toBeVisible()
   const initial = requests.length
@@ -186,7 +183,6 @@ for (const locale of ['en', 'ru']) {
               (path) =>
                 openMockedApp(page, path, {
                   authenticated: true,
-                  telemetryConsent: 'denied',
                   documents: {
                     ...(empty ? { items: [] } : {}),
                     document: {
@@ -471,7 +467,6 @@ test.describe('graph coverage on touch screens', () => {
     const issues = watchBrowserIssues(page, { readOnly: true })
     await openMockedApp(page, '/dashboard', {
       authenticated: true,
-      telemetryConsent: 'denied',
       documents: {
         document: {
           id: 'graph-gap',

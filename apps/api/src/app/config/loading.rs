@@ -574,6 +574,7 @@ pub(super) fn settings_config_builder()
         .set_default("bind_addr", "0.0.0.0:8080")?
         .set_default("service_role", "api")?
         .set_default("service_name", "ironrag-backend")?
+        .set_default("telemetry_enabled", true)?
         .set_default("environment", "local")?
         .set_default("database_url", "postgres://postgres:postgres@127.0.0.1:5432/ironrag")?
         .set_default("database_tls_leaf_certificate", None::<String>)?

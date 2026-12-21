@@ -1,6 +1,16 @@
 import type { TFunction } from 'i18next'
 import type { EvidenceBundle, VerificationState } from '@/shared/types'
 
+export function verificationAdvice(evidence: EvidenceBundle, t: TFunction): string {
+  const codes = evidence.verificationWarnings
+  if (evidence.verificationState === 'conflicting' || codes.includes('semantic_contradiction'))
+    return t('assistant.checkConflict')
+  if (evidence.verificationState === 'failed' || codes.includes('semantic_operational_failure'))
+    return t('assistant.checkFailed')
+  if (codes.includes('semantic_completeness_undetermined')) return t('assistant.checkCompleteness')
+  return t('assistant.checkEvidence')
+}
+
 export function displayedVerificationState(
   evidence: EvidenceBundle | undefined,
 ): VerificationState | undefined {

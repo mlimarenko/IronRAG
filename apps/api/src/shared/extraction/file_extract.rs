@@ -268,7 +268,7 @@ pub fn build_local_file_extraction_plan(
                 deterministic_recognition_profile(file_kind),
             ))
         }
-        UploadFileKind::Pdf | UploadFileKind::Docx | UploadFileKind::Pptx => {
+        UploadFileKind::Pdf | UploadFileKind::Docx | UploadFileKind::Odt | UploadFileKind::Pptx => {
             Err(runtime_xberg_required_error(file_kind))
         }
         UploadFileKind::Image if xberg_source_format(file_kind, file_name, mime_type).is_some() => {
@@ -727,7 +727,7 @@ pub(crate) fn xberg_owned_recognition_profile(
     source_format: &str,
 ) -> Result<RecognitionProfile, FileExtractError> {
     match file_kind {
-        UploadFileKind::Pdf | UploadFileKind::Docx | UploadFileKind::Pptx => {
+        UploadFileKind::Pdf | UploadFileKind::Docx | UploadFileKind::Odt | UploadFileKind::Pptx => {
             Ok(RecognitionProfile {
                 capability: RecognitionCapability::DocumentLayout,
                 engine: RecognitionEngine::Xberg,
@@ -803,6 +803,7 @@ pub(crate) fn xberg_source_format(
     match file_kind {
         UploadFileKind::Pdf => Some("pdf"),
         UploadFileKind::Docx => Some("docx"),
+        UploadFileKind::Odt => Some("odt"),
         UploadFileKind::Pptx => Some("pptx"),
         UploadFileKind::Image => xberg_image_source_format(file_name, mime_type),
         UploadFileKind::Spreadsheet => None,

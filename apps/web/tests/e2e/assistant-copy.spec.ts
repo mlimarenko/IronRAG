@@ -38,7 +38,6 @@ for (const [width, theme] of [
     )
     await openMockedApp(page, '/assistant', {
       authenticated: true,
-      telemetryConsent: 'denied',
       querySessions: [session],
       queryConversations: {
         [session.id]: {

@@ -335,23 +335,25 @@ pub async fn recover_stale_ingest_leases(
     // guard is rechecked in the same transaction.
     let mut tx = postgres.begin().await?;
     let locked_job_ids = sqlx::query_scalar::<_, Uuid>(
-        "select j.id
-         from catalog_library library
-         join ingest_job j on j.library_id = library.id and j.workspace_id = library.workspace_id
-         where exists (
-             select 1
+        "with candidate_jobs as (
+             select a.job_id
              from ingest_attempt a
-             where a.job_id = j.id
-                and a.attempt_state = 'leased'
-                and a.finished_at is null
-                and a.heartbeat_at < now() - make_interval(secs => $1::double precision)
-                and j.queue_state in ('leased', 'queued', 'paused', 'completed', 'failed', 'canceled')
+             where a.attempt_state = 'leased'
+               and a.finished_at is null
+               and a.heartbeat_at < now() - make_interval(secs => $1::double precision)
+             union
+             select j_stale.id
+             from ingest_job j_stale
+             where j_stale.queue_state = 'leased'
+               and coalesce(j_stale.queue_leased_at, j_stale.queued_at)
+                   < now() - make_interval(secs => $1::double precision)
          )
-         or (
-             j.queue_state = 'leased'
-             and coalesce(j.queue_leased_at, j.queued_at)
-                 < now() - make_interval(secs => $1::double precision)
-         )
+         select j.id
+         from candidate_jobs c
+         join ingest_job j on j.id = c.job_id
+         join catalog_library library
+           on library.id = j.library_id and library.workspace_id = j.workspace_id
+         where j.queue_state in ('leased', 'queued', 'paused', 'completed', 'failed', 'canceled')
          order by library.id, j.id
          for no key update of library
          for update of j",

@@ -65,7 +65,7 @@ test.describe('shared command hints', () => {
     await page.setViewportSize({ width: 320, height: 420 })
     await page.emulateMedia({ reducedMotion: 'reduce' })
     await page.addInitScript(() => localStorage.setItem('ironrag.v1.locale', 'ru'))
-    await openMockedApp(page, '/dashboard', { authenticated: true, telemetryConsent: 'denied' })
+    await openMockedApp(page, '/dashboard', { authenticated: true })
     await page.addStyleTag({ content: 'html { font-size: 200% }' })
     const graph = page.getByRole('button', { name: /^К графу/ })
     await page.getByRole('button', { name: /^К ответам/ }).focus()

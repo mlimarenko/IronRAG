@@ -303,8 +303,8 @@ impl AcquirePreference {
 /// The second arm re-arms a row with an idle cursor when the library's
 /// `source_truth_version` advanced after the run started. It normally waits
 /// for the `class_interval` cooldown. A stale graph can also wake sooner
-/// once source writes settle. This early wake excludes failed runs; a soft
-/// contention deferral may wake early if a newer publication has settled.
+/// once source writes settle. This early wake excludes failed runs and soft
+/// contention deferrals, which keep their retry deadline in `next_due_at`.
 ///
 /// `cooldown_param` is a SQL expression yielding seconds (`$3` in the acquire
 /// statement, `$1` in the sampler). The changed-library fence is
@@ -323,7 +323,7 @@ pub(crate) fn gate_eligible_predicate(cooldown_param: &str) -> String {
                   > (extract(epoch from last_started_at) * 1000000)::bigint \
               and ( last_completed_at <= now() - make_interval(secs => {cooldown_param}::double precision) \
                     or (class = '{graph_projection}' \
-                      and attempts = 0 and last_completed_at >= last_started_at \
+                      and attempts = 0 and last_success_at >= last_started_at \
                       and exists ( \
                         select 1 from catalog_library library \
                         join runtime_graph_snapshot snapshot on snapshot.library_id = library.id \
@@ -333,6 +333,11 @@ pub(crate) fn gate_eligible_predicate(cooldown_param: &str) -> String {
                               now() - make_interval(secs => \
                                   {GRAPH_PROJECTION_QUIET_SECONDS}::double precision)) \
                               * 1000000)::bigint \
+                          and not exists ( \
+                              select 1 from ingest_job job \
+                              where job.library_id = library.id \
+                                and job.queue_state in ('queued', 'leased') \
+                          ) \
                       ) \
                     ) \
               ) ) )"

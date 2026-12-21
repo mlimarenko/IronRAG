@@ -80,6 +80,7 @@ redis = { version = "1.8.4", features = ["tokio-rustls-comp"] }
 anyhow = "1.0"
 futures = "0.3"
 http-body-util = "0.1"
+roxmltree = "0.21.2"
 sha2 = "0.11.3"
 hmac = "0.13.0"
 subtle = "2"
@@ -169,10 +170,6 @@ path = "src/bin/emit_openapi.rs"
 [[bin]]
 name = "ironrag-maintenance"
 path = "src/bin/ironrag_maintenance/main.rs"
-
-[[example]]
-name = "lexical_replay"
-path = "benchmarks/grounded_query/lexical_replay/main.rs"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["test-util"] }

@@ -38,6 +38,11 @@ pub(super) fn validate_binding_request_policy(
     SelectedReasoningMode::from_binding_json(extra_parameters_json)
         .map_err(ApiError::BadRequest)
         .map(|_| ())?;
+    crate::domains::provider_profiles::parse_embedding_input_type_mode(
+        extra_parameters_json,
+        "extraParametersJson",
+    )
+    .map_err(ApiError::BadRequest)?;
     Ok(())
 }
 

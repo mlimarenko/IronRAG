@@ -52,6 +52,7 @@ fn capability_snapshot_omits_absent_workspace_scope_and_keeps_tool_list() -> any
 #[test]
 fn read_response_preserves_nullability_for_unreadable_payloads() -> anyhow::Result<()> {
     let value = serde_json::to_value(McpReadDocumentResponse {
+        document_hint: None,
         document_id: Uuid::nil(),
         document_title: "Unreadable memory".to_string(),
         library_id: Uuid::nil(),

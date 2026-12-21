@@ -898,6 +898,11 @@
     "sessionActionsDisabled": "Wait for the current answer or session action to finish.",
     "sessions": "History",
     "showAssessment": "Show answer assessment",
+    "checkConflict": "The answer conflicts with the sources. Check the disputed details against the original.",
+    "checkFailed": "The answer could not be checked. Try again or check the original document.",
+    "checkCompleteness": "The answer may be incomplete. Ask about the missing details or check the original document.",
+    "checkEvidence": "Some details could not be confirmed. Clarify your question or specify which document to check.",
+    "citation": "Source",
     "showMore": "Show more",
     "showSources_few": "Show {{count}} sources",
     "showSources_many": "Show {{count}} sources",
@@ -986,6 +991,7 @@
     "verificationFailed": "Verification Failed",
     "verificationNotRun": "Verification Not Run",
     "verified": "Verified",
+    "documentBound": "Checked against the document text",
     "working": "Preparing an answer",
     "you": "You",
     "yesterday": "Yesterday"
@@ -1709,8 +1715,11 @@
     "preparation": {
       "failed": "Graph preparation failed. Try again.",
       "expired": "Graph preparation expired. Try again.",
-      "superseded": "The graph changed during preparation. Try again."
+      "superseded": "Documents are updating. The graph will open automatically."
     },
+    "preview": "Showing part of the graph. The full graph will open automatically.",
+    "previewOnly": "Showing part of the graph. The full graph could not be loaded.",
+    "previewCounts": "Nodes: {{nodes}} · Edges: {{edges}}",
     "filters": "Filters",
     "fit": "Fit graph",
     "hidden": "hidden",

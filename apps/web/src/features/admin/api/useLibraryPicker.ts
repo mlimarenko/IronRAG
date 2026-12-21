@@ -14,62 +14,71 @@ const LIBRARY_PAGE_LIMIT = 100
  * offset chain, changes the total, repeats an id or overruns the total aborts
  * the read; only a repeated id gets one local restart from offset 0.
  */
+function validateCatalogPage(
+  page: CatalogLibraryPageResponse,
+  offset: number,
+  currentTotal: number | null,
+  workspaceId: string,
+): number {
+  if (!page || !Array.isArray(page.items) || typeof page.totalCount !== 'number') {
+    throw new Error('catalog page is malformed')
+  }
+  if (page.offset !== offset) throw new Error('catalog page offset is inconsistent')
+  const total = currentTotal ?? page.totalCount
+  if (page.totalCount !== total) throw new Error('catalog total count changed between pages')
+  if (page.items.length > LIBRARY_PAGE_LIMIT) {
+    throw new Error('catalog page exceeds the server page size')
+  }
+  if (offset + page.items.length > total) {
+    throw new Error('catalog page exceeds its total count')
+  }
+  if (page.items.length === 0 && offset < total) {
+    throw new Error('catalog ended before its total count')
+  }
+  if (page.items.some((library) => library.workspaceId !== workspaceId)) {
+    throw new Error('catalog returned another workspace')
+  }
+  return total
+}
+
+async function readCatalogAttempt(
+  workspaceId: string,
+  signal: AbortSignal,
+): Promise<{ status: 'ok'; items: CatalogLibraryResponse[] } | { status: 'overlap' }> {
+  const items: CatalogLibraryResponse[] = []
+  const ids = new Set<string>()
+  let offset = 0
+  let total: number | null = null
+  for (;;) {
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+    const result = await Catalog.listCatalogLibraries({
+      path: { workspaceId },
+      query: { limit: LIBRARY_PAGE_LIMIT, offset },
+      signal,
+    })
+    const page = unwrap<CatalogLibraryPageResponse>(result)
+    total = validateCatalogPage(page, offset, total, workspaceId)
+    if (page.items.length === 0) return { status: 'ok', items }
+    const pageIds = new Set(page.items.map((library) => library.id))
+    const overlap =
+      pageIds.size !== page.items.length || page.items.some((library) => ids.has(library.id))
+    if (overlap) return { status: 'overlap' }
+    for (const id of pageIds) ids.add(id)
+    items.push(...page.items)
+    offset += page.items.length
+    if (offset >= total) return { status: 'ok', items }
+  }
+}
+
 async function readCatalog(
   workspaceId: string,
   signal: AbortSignal,
 ): Promise<CatalogLibraryResponse[]> {
-  let restarted = false
-  outer: for (;;) {
-    const items: CatalogLibraryResponse[] = []
-    const ids = new Set<string>()
-    let offset = 0
-    let total: number | null = null
-    for (;;) {
-      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
-      const result = await Catalog.listCatalogLibraries({
-        path: { workspaceId },
-        query: { limit: LIBRARY_PAGE_LIMIT, offset },
-        signal,
-      })
-      const page = unwrap<CatalogLibraryPageResponse>(result)
-      if (!page || !Array.isArray(page.items) || typeof page.totalCount !== 'number') {
-        throw new Error('catalog page is malformed')
-      }
-      if (page.offset !== offset) throw new Error('catalog page offset is inconsistent')
-      if (total === null) {
-        total = page.totalCount
-      } else if (page.totalCount !== total) {
-        throw new Error('catalog total count changed between pages')
-      }
-      if (page.items.length > LIBRARY_PAGE_LIMIT) {
-        throw new Error('catalog page exceeds the server page size')
-      }
-      if (offset + page.items.length > total) {
-        throw new Error('catalog page exceeds its total count')
-      }
-      if (page.items.length === 0) {
-        if (offset < total) throw new Error('catalog ended before its total count')
-        return items
-      }
-      for (const library of page.items) {
-        if (library.workspaceId !== workspaceId) {
-          throw new Error('catalog returned another workspace')
-        }
-      }
-      const pageIds = new Set(page.items.map((library) => library.id))
-      const overlap =
-        pageIds.size !== page.items.length || page.items.some((library) => ids.has(library.id))
-      if (overlap) {
-        if (restarted) throw new Error('catalog order kept moving between pages')
-        restarted = true
-        continue outer
-      }
-      for (const id of pageIds) ids.add(id)
-      items.push(...page.items)
-      offset += page.items.length
-      if (offset >= total) return items
-    }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const result = await readCatalogAttempt(workspaceId, signal)
+    if (result.status === 'ok') return result.items
   }
+  throw new Error('catalog order kept moving between pages')
 }
 
 export function useLibraryPicker(workspaceId: string, enabled: boolean) {

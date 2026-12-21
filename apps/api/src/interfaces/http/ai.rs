@@ -270,6 +270,9 @@ pub struct AvailableProviderModelResponse {
     pub input_modalities: Vec<String>,
     /// Published rates. `null` means no price is available, not that usage is free.
     pub pricing: Option<ModelPricing>,
+    /// Optional model-level runtime protocol declared by the provider listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_kind: Option<String>,
     /// Set when this model already has a catalog row.
     pub model_catalog_id: Option<Uuid>,
 }

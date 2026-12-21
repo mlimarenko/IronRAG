@@ -17,7 +17,6 @@ import {
 } from '@/components/ui'
 import {
   AlertTriangle,
-  BarChart3,
   BookText,
   ChevronsUpDown,
   GitBranch,
@@ -33,12 +32,6 @@ import { useTranslation } from 'react-i18next'
 import { versionApi } from '@/shared/api/version'
 import { useApp } from '@/shared/contexts/app-context'
 import { BUILD_VERSION_TAG, formatVersionTag } from '@/shared/lib/build-version'
-import {
-  readTelemetryConsentState,
-  subscribeTelemetryConsent,
-  type TelemetryConsentState,
-} from '@/shared/lib/telemetry/consent'
-import { requestTelemetryConsent } from '@/shared/lib/telemetry/accountConsent'
 import { ActionGroup, Badge, Button, IconButton } from '@/shared/ui'
 import { Tooltip } from '@/shared/Tooltip'
 import { Brand } from './Brand'
@@ -70,27 +63,10 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
   const [mobileOpen, setMobileOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [scopeOpen, setScopeOpen] = useState(false)
-  const [telemetryConsent, setTelemetryConsent] = useState<TelemetryConsentState>(() =>
-    readTelemetryConsentState(),
-  )
   const scopeSwitcherControl = useMemo(
     () => ({ openScopeSwitcher: () => setScopeOpen(true) }),
     [setScopeOpen],
   )
-
-  useEffect(
-    () => subscribeTelemetryConsent(() => setTelemetryConsent(readTelemetryConsentState())),
-    [],
-  )
-
-  const telemetryEnabled = telemetryConsent.consent === 'granted'
-  // The menu is signed in. Its analytics action belongs to this principal's
-  // account preference only; an unresolved or other-principal state must not
-  // offer a choice that the account load would silently overwrite.
-  const telemetryAvailable =
-    telemetryConsent.status === 'ready' && telemetryConsent.principalId === user?.id
-  const telemetryToggleKey = telemetryEnabled ? 'analytics.menuDisable' : 'analytics.menuEnable'
-  const telemetryLabel = telemetryAvailable ? t(telemetryToggleKey) : t('analytics.menuUnavailable')
 
   const isAdmin = user?.role === 'admin'
   const release = useQuery({
@@ -304,15 +280,6 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                       {t('nav.users')}
                     </DropdownMenuItem>
                   )}
-                  <DropdownMenuItem
-                    disabled={!telemetryAvailable}
-                    onSelect={() =>
-                      void requestTelemetryConsent(telemetryEnabled ? 'denied' : 'granted')
-                    }
-                  >
-                    <BarChart3 size={16} aria-hidden="true" />
-                    {telemetryLabel}
-                  </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem className="account-logout" onSelect={() => void logout()}>
                     <LogOut size={16} aria-hidden="true" />

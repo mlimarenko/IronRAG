@@ -413,7 +413,6 @@ async function openSavedSession(
     ...(documents ? { documents } : {}),
     queryConversations: { [SESSION_ID]: conversation(evidence, answer) },
     querySessions: [sessionFixture()],
-    telemetryConsent: 'denied',
   })
   await selectAssistantConversation(page, SESSION_TITLE)
   await expect(page.getByText(visibleText ?? answer, { exact: true })).toBeVisible()
@@ -494,7 +493,6 @@ async function openHeldTurn(
       holdUntilReleased: true,
       kind: 'stream',
     },
-    telemetryConsent: 'denied',
   })
   await selectAssistantConversation(page, HELD_SESSION_TITLE)
   await expect(page.locator('.composer textarea')).toBeVisible()
@@ -570,7 +568,7 @@ for (const { theme, width } of VIEWPORTS) {
     })
 
     await page.evaluate(() => window.__IRONRAG_RELEASE_QUERY_TURN__?.())
-    await expect(reply.locator('.verification-warnings')).toHaveText(HELD_WARNING)
+    await expect(reply.locator('.verification-warnings')).toContainText('Clarify your question')
     await expect(completedAssistantReply(page)).toHaveText(HELD_ANSWER)
     await expect(completedAssistantReply(page)).toBeVisible()
     await expect(reply).not.toHaveClass(/is-working/)

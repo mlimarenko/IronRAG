@@ -66,6 +66,16 @@ spec:
             - {{ printf "shared_buffers=%s" .Values.dependencies.postgres.sharedBuffers | quote }}
             - -c
             - {{ printf "work_mem=%s" .Values.dependencies.postgres.workMem | quote }}
+            - -c
+            - {{ printf "max_wal_size=%s" .Values.dependencies.postgres.maxWalSize | quote }}
+            - -c
+            - {{ printf "effective_cache_size=%s" .Values.dependencies.postgres.effectiveCacheSize | quote }}
+            - -c
+            - {{ printf "wal_buffers=%s" .Values.dependencies.postgres.walBuffers | quote }}
+            - -c
+            - {{ printf "wal_compression=%s" .Values.dependencies.postgres.walCompression | quote }}
+            - -c
+            - {{ printf "checkpoint_timeout=%s" .Values.dependencies.postgres.checkpointTimeout | quote }}
           securityContext:
             runAsNonRoot: true
             runAsUser: 999

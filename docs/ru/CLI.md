@@ -311,7 +311,7 @@ ironrag-maintenance migrate text-publication-schema --json
 и готовности API и воркера на том же артефакте.
 
 Отдельные исторические операции с индексами через `psql` не входят в CLI.
-Для [трех индексов](../../scripts/ops/apply-knowledge-structured-block-fk-indexes.sql)
+Для [трех индексов](../../apps/api/ops/apply-knowledge-structured-block-fk-indexes.sql)
 сверьте определения и независимо проверенные SHA-384 исходной и целевой
 версий. Условное обновление в скрипте должно затронуть ровно одну строку.
 

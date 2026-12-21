@@ -160,65 +160,83 @@ class _DocumentParser(HTMLParser):
             self.saw_main = True
             self.main_classes = classes
         if tag == "div":
-            if "entity-list" in classes:
-                self.saw_entity_list = True
-            if classes & {"entity-list", "grid"} and self._stack_has("main"):
-                self.saw_catalogue_listing = True
-            if "book-content" in classes:
-                self.saw_book_content = True
-            if {"book-contents", "entity-list"} <= classes:
-                self.saw_book_contents = True
+            self._record_div_markers(classes)
+            if attributes.get("component") == "page-display":
+                self._start_page_display(attributes, classes, depth)
         if tag == "a":
-            self._open_anchors.append(
-                _OpenAnchor(
-                    attrs=attributes,
-                    href=attributes.get("href"),
-                    text_parts=[],
-                    name_parts=[],
-                    name_depth=None,
-                    inside_attachments=self._inside_attachments(),
-                    inside_main=self._stack_has("main"),
-                    inside_catalogue_listing=self._stack_has_container({"entity-list", "grid"}),
-                    inside_book_contents=self._stack_has_container(
-                        {"book-contents", "entity-list"}, require_all=True
-                    ),
-                )
-            )
-
-        if self._open_anchors:
-            anchor = self._open_anchors[-1]
-            if anchor.name_depth is None and (
-                "entity-list-item-name" in classes
-                or "text-limit-lines-2" in classes
-                or (tag == "div" and "label" in classes)
-            ):
-                anchor.name_depth = depth
-
+            self._open_anchor(attributes)
+        self._maybe_mark_anchor_name(tag, classes, depth)
         if tag == "h1" and attributes.get("id") == "bkmrk-page-title":
             self._h1_depth = depth
             self._h1_parts = []
         if tag == "title":
             self._title_depth = depth
             self._title_parts = []
-        if tag == "div" and attributes.get("component") == "page-display":
-            raw_page_id = attributes.get("option:page-display:page-id", "")
-            page_id = _positive_int(raw_page_id)
-            if page_id is None:
-                raise PublicHtmlError("BookStack page display has no positive page id")
-            if self.page_id is not None or not self._stack_has("main"):
-                raise PublicHtmlError("BookStack page display is not unique inside main content")
-            self.page_id = page_id
-            self.saw_page_content_class = "page-content" in classes
-            self._page_display_start = self._abs_pos()
-            self._page_display_depth = depth
-            self._page_display_end = None
-        if tag == "img" and self._page_display_start is not None and self._page_display_end is None:
-            source = attributes.get("src", "")
-            if source:
-                self.image_srcs.append(source)
-
+        if tag == "img":
+            self._record_page_image(attributes)
         if tag not in _VOID_TAGS:
             self._stack.append((tag, attributes))
+
+    def _record_div_markers(self, classes: set[str]) -> None:
+        if "entity-list" in classes:
+            self.saw_entity_list = True
+        if classes & {"entity-list", "grid"} and self._stack_has("main"):
+            self.saw_catalogue_listing = True
+        if "book-content" in classes:
+            self.saw_book_content = True
+        if {"book-contents", "entity-list"} <= classes:
+            self.saw_book_contents = True
+
+    def _open_anchor(self, attributes: dict[str, str]) -> None:
+        self._open_anchors.append(
+            _OpenAnchor(
+                attrs=attributes,
+                href=attributes.get("href"),
+                text_parts=[],
+                name_parts=[],
+                name_depth=None,
+                inside_attachments=self._inside_attachments(),
+                inside_main=self._stack_has("main"),
+                inside_catalogue_listing=self._stack_has_container({"entity-list", "grid"}),
+                inside_book_contents=self._stack_has_container(
+                    {"book-contents", "entity-list"}, require_all=True
+                ),
+            )
+        )
+
+    def _maybe_mark_anchor_name(self, tag: str, classes: set[str], depth: int) -> None:
+        if not self._open_anchors:
+            return
+        anchor = self._open_anchors[-1]
+        if anchor.name_depth is not None:
+            return
+        if (
+            "entity-list-item-name" in classes
+            or "text-limit-lines-2" in classes
+            or (tag == "div" and "label" in classes)
+        ):
+            anchor.name_depth = depth
+
+    def _start_page_display(
+        self, attributes: dict[str, str], classes: set[str], depth: int
+    ) -> None:
+        page_id = _positive_int(attributes.get("option:page-display:page-id", ""))
+        if page_id is None:
+            raise PublicHtmlError("BookStack page display has no positive page id")
+        if self.page_id is not None or not self._stack_has("main"):
+            raise PublicHtmlError("BookStack page display is not unique inside main content")
+        self.page_id = page_id
+        self.saw_page_content_class = "page-content" in classes
+        self._page_display_start = self._abs_pos()
+        self._page_display_depth = depth
+        self._page_display_end = None
+
+    def _record_page_image(self, attributes: dict[str, str]) -> None:
+        if self._page_display_start is None or self._page_display_end is not None:
+            return
+        source = attributes.get("src", "")
+        if source:
+            self.image_srcs.append(source)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         # A self-closing element has no text; only its marker attributes matter.
@@ -236,26 +254,32 @@ class _DocumentParser(HTMLParser):
             if fallback:
                 self.title = fallback.split(" | ", 1)[0].strip()
             self._title_depth = None
-        if self._open_anchors:
-            anchor = self._open_anchors[-1]
-            if anchor.name_depth == depth:
-                anchor.name_depth = None
-        if self._open_anchors and tag == "a":
-            finished = self._open_anchors.pop()
-            self.anchors.append(_finished_anchor(finished))
-        if (
-            tag == "div"
-            and self._page_display_start is not None
-            and self._page_display_end is None
-            and self._page_display_depth == depth
-        ):
-            close = _DIV_END.match(self._html, self._abs_pos())
-            if close is None:
-                raise PublicHtmlError("BookStack page display has no matching closing tag")
-            self._page_display_end = close.end()
-            self.page_content_html = self._html[self._page_display_start : close.end()]
+        self._close_anchor(tag, depth)
+        if tag == "div":
+            self._close_page_display(depth)
         if self._stack and self._stack[-1][0] == tag:
             self._stack.pop()
+
+    def _close_anchor(self, tag: str, depth: int) -> None:
+        if not self._open_anchors:
+            return
+        if self._open_anchors[-1].name_depth == depth:
+            self._open_anchors[-1].name_depth = None
+        if tag == "a":
+            self.anchors.append(_finished_anchor(self._open_anchors.pop()))
+
+    def _close_page_display(self, depth: int) -> None:
+        if (
+            self._page_display_start is None
+            or self._page_display_end is not None
+            or self._page_display_depth != depth
+        ):
+            return
+        close = _DIV_END.match(self._html, self._abs_pos())
+        if close is None:
+            raise PublicHtmlError("BookStack page display has no matching closing tag")
+        self._page_display_end = close.end()
+        self.page_content_html = self._html[self._page_display_start : close.end()]
 
     def handle_data(self, data: str) -> None:
         if self._h1_depth is not None:
@@ -288,6 +312,60 @@ class _DocumentParser(HTMLParser):
         return False
 
 
+def _record_catalog_book(
+    anchor: _Anchor,
+    normalized: str,
+    slug: str,
+    is_book_path: bool,
+    books: dict[str, PublicBookLink],
+) -> None:
+    if not is_book_path:
+        raise PublicHtmlError(f"BookStack catalogue has an unexpected book path: {normalized}")
+    book_id = _positive_int(anchor.attrs.get("data-entity-id", ""))
+    if book_id is None:
+        raise PublicHtmlError("BookStack catalogue card has no positive book id")
+    existing = books.get(slug)
+    if existing is not None and existing.book_id != book_id:
+        raise PublicHtmlError(f"BookStack catalogue gives book {slug!r} two ids")
+    if existing is None:
+        books[slug] = PublicBookLink(
+            book_id=book_id,
+            slug=slug,
+            name=anchor.name or anchor.text or None,
+            path=normalized,
+        )
+
+
+def _record_catalog_anchor(
+    anchor: _Anchor,
+    origin: Origin,
+    base_url: str,
+    books: dict[str, PublicBookLink],
+    page_numbers: set[int],
+) -> None:
+    prefix = "/books/"
+    parts = _same_origin_parts(origin, base_url, anchor.href)
+    entity_type = anchor.attrs.get("data-entity-type")
+    is_card = anchor.inside_catalogue_listing and _is_bookstack_listing_item(anchor.attrs)
+    if parts is None:
+        if is_card or entity_type == "book":
+            raise PublicHtmlError("BookStack catalogue links a book to an invalid origin")
+        return
+    normalized = parts.path.rstrip("/")
+    if normalized == "/books" and not is_card:
+        page_numbers.update(_page_numbers(parts.query))
+        return
+    if not anchor.inside_catalogue_listing:
+        return
+    slug = normalized.removeprefix(prefix)
+    is_book_path = normalized.startswith(prefix) and bool(slug) and "/" not in slug
+    if entity_type != "book":
+        if is_card or is_book_path:
+            raise PublicHtmlError("BookStack catalogue card has no BookStack book marker")
+        return
+    _record_catalog_book(anchor, normalized, slug, is_book_path, books)
+
+
 def parse_public_book_catalog(
     html: str, *, base_url: str, current_page: int = 1
 ) -> PublicBookCatalog:
@@ -300,51 +378,143 @@ def parse_public_book_catalog(
     origin = _origin(base_url)
     books: dict[str, PublicBookLink] = {}
     page_numbers: set[int] = set()
-    prefix = "/books/"
-
     for anchor in parser.anchors:
-        if not anchor.inside_main:
-            continue
-        parts = _same_origin_parts(origin, base_url, anchor.href)
-        entity_type = anchor.attrs.get("data-entity-type")
-        is_card = anchor.inside_catalogue_listing and _is_bookstack_listing_item(anchor.attrs)
-        if parts is None:
-            if is_card or entity_type == "book":
-                raise PublicHtmlError("BookStack catalogue links a book to an invalid origin")
-            continue
-        normalized = parts.path.rstrip("/")
-        if normalized == "/books" and not is_card:
-            page_numbers.update(_page_numbers(parts.query))
-            continue
-        if not anchor.inside_catalogue_listing:
-            continue
-        slug = normalized.removeprefix(prefix)
-        is_book_path = normalized.startswith(prefix) and bool(slug) and "/" not in slug
-        if entity_type != "book":
-            if is_card or is_book_path:
-                raise PublicHtmlError("BookStack catalogue card has no BookStack book marker")
-            continue
-        if not is_book_path:
-            raise PublicHtmlError(f"BookStack catalogue has an unexpected book path: {normalized}")
-        book_id = _positive_int(anchor.attrs.get("data-entity-id", ""))
-        if book_id is None:
-            raise PublicHtmlError("BookStack catalogue card has no positive book id")
-        existing = books.get(slug)
-        if existing is not None and existing.book_id != book_id:
-            raise PublicHtmlError(f"BookStack catalogue gives book {slug!r} two ids")
-        if existing is None:
-            books[slug] = PublicBookLink(
-                book_id=book_id,
-                slug=slug,
-                name=anchor.name or anchor.text or None,
-                path=normalized,
-            )
+        if anchor.inside_main:
+            _record_catalog_anchor(anchor, origin, base_url, books, page_numbers)
 
     later_pages = {number for number in page_numbers if number > current_page}
     if later_pages and current_page + 1 not in page_numbers:
         raise PublicHtmlError("BookStack catalogue pagination skips the next page")
     next_page = current_page + 1 if current_page + 1 in page_numbers else None
     return PublicBookCatalog(books=tuple(books.values()), next_page=next_page)
+
+
+def _parse_toc_entity(
+    anchor: _Anchor,
+    *,
+    path: str,
+    prefix: str,
+    book_slug: str,
+    entity_kind: str,
+) -> tuple[int, str]:
+    entity_id = _positive_int(anchor.attrs.get("data-entity-id", ""))
+    if entity_id is None or not path.startswith(prefix):
+        raise PublicHtmlError(f"BookStack book {book_slug!r} has a malformed {entity_kind} link")
+    slug = path[len(prefix) :]
+    if not slug or "/" in slug:
+        raise PublicHtmlError(f"BookStack book {book_slug!r} has a malformed {entity_kind} slug")
+    return entity_id, slug
+
+
+def _record_toc_page(
+    anchor: _Anchor,
+    *,
+    path: str,
+    page_prefix: str,
+    book_slug: str,
+    current_chapter: tuple[int, str] | None,
+    pages: dict[int, PublicPageLink],
+    routes: dict[str, int],
+) -> None:
+    page_id, slug = _parse_toc_entity(
+        anchor,
+        path=path,
+        prefix=page_prefix,
+        book_slug=book_slug,
+        entity_kind="page",
+    )
+    chapter_id, chapter_slug = current_chapter if current_chapter else (None, None)
+    existing = pages.get(page_id)
+    if existing is not None:
+        if existing.path != path:
+            raise PublicHtmlError(
+                f"BookStack page {page_id} appears under two paths in book {book_slug!r}"
+            )
+        if existing.chapter_id is None and chapter_id is not None:
+            pages[page_id] = PublicPageLink(
+                page_id=page_id,
+                slug=slug,
+                name=existing.name,
+                path=path,
+                chapter_id=chapter_id,
+                chapter_slug=chapter_slug,
+            )
+        return
+    other_id = routes.get(path)
+    if other_id is not None and other_id != page_id:
+        raise PublicHtmlError(f"BookStack book {book_slug!r} gives page path {path!r} two ids")
+    routes[path] = page_id
+    pages[page_id] = PublicPageLink(
+        page_id=page_id,
+        slug=slug,
+        name=anchor.name or anchor.text or None,
+        path=path,
+        chapter_id=chapter_id,
+        chapter_slug=chapter_slug,
+    )
+
+
+def _record_toc_book_id(
+    anchor: _Anchor, *, path: str, book_prefix: str, book_ids: set[int]
+) -> None:
+    if path == book_prefix:
+        book_id = _positive_int(anchor.attrs.get("data-entity-id", ""))
+        if book_id is not None:
+            book_ids.add(book_id)
+
+
+def _process_toc_anchor(
+    anchor: _Anchor,
+    *,
+    origin: Origin,
+    base_url: str,
+    book_slug: str,
+    current_chapter: tuple[int, str] | None,
+    book_ids: set[int],
+    pages: dict[int, PublicPageLink],
+    routes: dict[str, int],
+) -> tuple[int, str] | None:
+    book_prefix = f"/books/{book_slug}"
+    page_prefix = f"{book_prefix}/page/"
+    chapter_prefix = f"{book_prefix}/chapter/"
+    parts = _same_origin_parts(origin, base_url, anchor.href)
+    entity_type = anchor.attrs.get("data-entity-type")
+    if parts is None:
+        if entity_type in {"page", "chapter"}:
+            raise PublicHtmlError(
+                f"BookStack book {book_slug!r} links a {entity_type} on a foreign origin"
+            )
+        return current_chapter
+    path = parts.path.rstrip("/")
+    if entity_type == "book":
+        _record_toc_book_id(anchor, path=path, book_prefix=book_prefix, book_ids=book_ids)
+        return current_chapter
+    if not anchor.inside_book_contents:
+        return current_chapter
+    if entity_type == "chapter":
+        return _parse_toc_entity(
+            anchor,
+            path=path,
+            prefix=chapter_prefix,
+            book_slug=book_slug,
+            entity_kind="chapter",
+        )
+    if entity_type == "page":
+        _record_toc_page(
+            anchor,
+            path=path,
+            page_prefix=page_prefix,
+            book_slug=book_slug,
+            current_chapter=current_chapter,
+            pages=pages,
+            routes=routes,
+        )
+        return current_chapter
+    if path.startswith(page_prefix) and _is_bookstack_listing_item(anchor.attrs):
+        raise PublicHtmlError(
+            f"BookStack book {book_slug!r} has a page link without a BookStack page marker"
+        )
+    return current_chapter
 
 
 def parse_public_book_toc(html: str, *, base_url: str, book_slug: str) -> PublicBookToc:
@@ -355,90 +525,21 @@ def parse_public_book_toc(html: str, *, base_url: str, book_slug: str) -> Public
             f"BookStack book {book_slug!r} has no book-content/book-contents structure"
         )
     origin = _origin(base_url)
-    book_prefix = f"/books/{book_slug}"
-    page_prefix = f"{book_prefix}/page/"
-    chapter_prefix = f"{book_prefix}/chapter/"
-
     book_ids: set[int] = set()
     pages: dict[int, PublicPageLink] = {}
     routes: dict[str, int] = {}
     current_chapter: tuple[int, str] | None = None
-
     for anchor in parser.anchors:
-        parts = _same_origin_parts(origin, base_url, anchor.href)
-        entity_type = anchor.attrs.get("data-entity-type")
-        if parts is None:
-            if entity_type in {"page", "chapter"}:
-                raise PublicHtmlError(
-                    f"BookStack book {book_slug!r} links a {entity_type} on a foreign origin"
-                )
-            continue
-        path = parts.path.rstrip("/")
-        if entity_type == "book":
-            if path == book_prefix:
-                book_id = _positive_int(anchor.attrs.get("data-entity-id", ""))
-                if book_id is not None:
-                    book_ids.add(book_id)
-            continue
-        if entity_type == "chapter":
-            if not anchor.inside_book_contents:
-                continue
-            chapter_id = _positive_int(anchor.attrs.get("data-entity-id", ""))
-            if chapter_id is None or not path.startswith(chapter_prefix):
-                raise PublicHtmlError(f"BookStack book {book_slug!r} has a malformed chapter link")
-            slug = path[len(chapter_prefix) :]
-            if not slug or "/" in slug:
-                raise PublicHtmlError(f"BookStack book {book_slug!r} has a malformed chapter slug")
-            current_chapter = (chapter_id, slug)
-            continue
-        if entity_type == "page":
-            if not anchor.inside_book_contents:
-                continue
-            page_id = _positive_int(anchor.attrs.get("data-entity-id", ""))
-            if page_id is None or not path.startswith(page_prefix):
-                raise PublicHtmlError(f"BookStack book {book_slug!r} has a malformed page link")
-            slug = path[len(page_prefix) :]
-            if not slug or "/" in slug:
-                raise PublicHtmlError(f"BookStack book {book_slug!r} has a malformed page slug")
-            chapter_id, chapter_slug = current_chapter if current_chapter else (None, None)
-            existing = pages.get(page_id)
-            if existing is not None:
-                if existing.path != path:
-                    raise PublicHtmlError(
-                        f"BookStack page {page_id} appears under two paths in book {book_slug!r}"
-                    )
-                if existing.chapter_id is None and chapter_id is not None:
-                    pages[page_id] = PublicPageLink(
-                        page_id=page_id,
-                        slug=slug,
-                        name=existing.name,
-                        path=path,
-                        chapter_id=chapter_id,
-                        chapter_slug=chapter_slug,
-                    )
-                continue
-            other_id = routes.get(path)
-            if other_id is not None and other_id != page_id:
-                raise PublicHtmlError(
-                    f"BookStack book {book_slug!r} gives page path {path!r} two ids"
-                )
-            routes[path] = page_id
-            pages[page_id] = PublicPageLink(
-                page_id=page_id,
-                slug=slug,
-                name=anchor.name or anchor.text or None,
-                path=path,
-                chapter_id=chapter_id,
-                chapter_slug=chapter_slug,
-            )
-            continue
-        if anchor.inside_book_contents and path.startswith(page_prefix):
-            if _is_bookstack_listing_item(anchor.attrs):
-                raise PublicHtmlError(
-                    f"BookStack book {book_slug!r} has a page link without a BookStack page marker"
-                )
-            continue
-
+        current_chapter = _process_toc_anchor(
+            anchor,
+            origin=origin,
+            base_url=base_url,
+            book_slug=book_slug,
+            current_chapter=current_chapter,
+            book_ids=book_ids,
+            pages=pages,
+            routes=routes,
+        )
     if len(book_ids) > 1:
         raise PublicHtmlError(f"BookStack book {book_slug!r} carries two book ids")
     return PublicBookToc(
@@ -446,6 +547,37 @@ def parse_public_book_toc(html: str, *, base_url: str, book_slug: str) -> Public
         book_slug=book_slug,
         pages=tuple(pages.values()),
     )
+
+
+def _collect_page_attachments(
+    anchors: list[_Anchor], origin: Origin, page_url: str
+) -> dict[int, PublicAttachmentLink]:
+    attachments: dict[int, PublicAttachmentLink] = {}
+    attachment_prefix = "/attachments/"
+    for anchor in anchors:
+        if not anchor.inside_attachments:
+            continue
+        parts = _same_origin_parts(origin, page_url, anchor.href)
+        if parts is None:
+            # An external attachment is a link an author pasted, not content
+            # BookStack serves. The authenticated mode skips it for the same
+            # reason (IRG-96).
+            continue
+        path = parts.path.rstrip("/")
+        if not path.startswith(attachment_prefix):
+            continue
+        remainder = path[len(attachment_prefix) :].removesuffix("/download")
+        attachment_id = _positive_int(remainder)
+        if attachment_id is None:
+            raise PublicHtmlError("BookStack attachment section has a malformed attachment link")
+        if attachment_id in attachments:
+            continue
+        attachments[attachment_id] = PublicAttachmentLink(
+            attachment_id=attachment_id,
+            name=anchor.name or anchor.text or f"attachment-{attachment_id}",
+            path=path,
+        )
+    return attachments
 
 
 def parse_public_page(html: str, *, page_url: str, expected_page_id: int) -> PublicPageDocument:
@@ -467,34 +599,7 @@ def parse_public_page(html: str, *, page_url: str, expected_page_id: int) -> Pub
         if absolute is not None:
             images.setdefault(absolute, None)
 
-    attachments: dict[int, PublicAttachmentLink] = {}
-    attachment_prefix = "/attachments/"
-    for anchor in parser.anchors:
-        if not anchor.inside_attachments:
-            continue
-        parts = _same_origin_parts(origin, page_url, anchor.href)
-        if parts is None:
-            # An external attachment is a link an author pasted, not content
-            # BookStack serves. The authenticated mode skips it for the same
-            # reason (IRG-96).
-            continue
-        path = parts.path.rstrip("/")
-        if not path.startswith(attachment_prefix):
-            continue
-        remainder = path[len(attachment_prefix) :]
-        if remainder.endswith("/download"):
-            remainder = remainder[: -len("/download")]
-        attachment_id = _positive_int(remainder)
-        if attachment_id is None:
-            raise PublicHtmlError("BookStack attachment section has a malformed attachment link")
-        if attachment_id in attachments:
-            continue
-        attachments[attachment_id] = PublicAttachmentLink(
-            attachment_id=attachment_id,
-            name=anchor.name or anchor.text or f"attachment-{attachment_id}",
-            path=path,
-        )
-
+    attachments = _collect_page_attachments(parser.anchors, origin, page_url)
     return PublicPageDocument(
         page_id=parser.page_id,
         title=parser.title,

@@ -475,11 +475,16 @@ pub(crate) fn is_document_enrichment_job_kind(job_kind: Option<&str>) -> bool {
 
 /// Publication supplies metadata, never operational document membership.
 /// Scope all callers of the shared status decision to the same canonical view.
-pub(crate) const CURRENT_DOCUMENT_REVISION_JOIN_SQL: &str =
-    "left join content_current_revision current_revision
-                on current_revision.document_id = d.id
-               and current_revision.workspace_id = d.workspace_id
-               and current_revision.library_id = d.library_id";
+/// A lateral lookup keeps generic prepared plans from materializing the whole
+/// library view and running a quadratic nested loop over active documents.
+pub(crate) const CURRENT_DOCUMENT_REVISION_JOIN_SQL: &str = "left join lateral (
+                select cr.revision_id, cr.source_file_name
+                from content_current_revision cr
+                where cr.document_id = d.id
+                  and cr.workspace_id = d.workspace_id
+                  and cr.library_id = d.library_id
+                limit 1
+            ) current_revision on true";
 
 fn literal_like_pattern(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len() + 2);
@@ -899,7 +904,7 @@ const DOCUMENT_LIST_BILLING_HEALTH_CTE_SQL: &str = "billing_health as materializ
                     select 1
                     from billing_execution_cost_rollup_state rollup_state
                     where rollup_state.library_id = $1
-                      and rollup_state.applied_generation < rollup_state.dirty_generation
+                      and rollup_state.is_dirty
                 ) as rollup_dirty,
                 (
                     select rollup_state.terminal_error_code
@@ -953,41 +958,7 @@ fn document_list_base_cte_sql(filters: &DocumentListFilters) -> String {
         document_list_search_fields_sql("$4"),
     );
     format!(
-        "with {DOCUMENT_LIST_BILLING_HEALTH_CTE_SQL}, document_costs as materialized (
-            -- A derived execution-cost row is not evidence that a provider price was
-            -- observed: rows without a settled or an unpriced call record nothing, and
-            -- unpriced calls carry no charge. This grid DTO has no coverage field, so it
-            -- must not label a partially or unreliably measured sum as a total: the cost
-            -- is exposed only when the document holds at least one settled call, no
-            -- unpriced or unresolved call, and a single currency. That keeps a genuinely
-            -- priced zero visible while withholding every sum the billing detail
-            -- surfaces would serve alongside partial/unknown coverage.
-            select
-                document_cost.knowledge_document_id,
-                document_cost.cost_mixed_currency,
-                case when document_cost.measured then document_cost.cost_total end
-                    as cost_total,
-                case when document_cost.measured then document_cost.cost_currency_code end
-                    as cost_currency_code
-            from (
-                select
-                    bec.knowledge_document_id,
-                    count(distinct bec.currency_code) > 1 as cost_mixed_currency,
-                    count(distinct bec.currency_code) <= 1
-                      and coalesce(sum(bec.unpriced_provider_call_count), 0) = 0
-                      and coalesce(sum(bec.provider_call_count), 0) > 0 as measured,
-                    coalesce(sum(bec.total_cost), 0) as cost_total,
-                    min(bec.currency_code) as cost_currency_code
-                from billing_health
-                join billing_execution_cost bec
-                  on not billing_health.rollup_dirty
-                 and billing_health.terminal_error_code is null
-                 and bec.library_id = $1
-                 and bec.knowledge_document_id is not null
-                 and (bec.provider_call_count > 0 or bec.unpriced_provider_call_count > 0)
-                group by bec.knowledge_document_id
-            ) document_cost
-        ), joined as (
+        "with {DOCUMENT_LIST_BILLING_HEALTH_CTE_SQL}, joined as (
             select
                 d.id,
                 d.workspace_id,
@@ -1076,16 +1047,48 @@ fn document_list_base_cte_sql(filters: &DocumentListFilters) -> String {
                 limit 1
             ) a on true
             cross join billing_health
-            left join document_costs c on c.knowledge_document_id = d.id
+            -- A derived execution-cost row is not evidence that a provider price was
+            -- observed: rows without a settled or an unpriced call record nothing, and
+            -- unpriced calls carry no charge. This grid DTO has no coverage field, so it
+            -- must not label a partially or unreliably measured sum as a total: the cost
+            -- is exposed only when the document holds at least one settled call, no
+            -- unpriced or unresolved call, and a single currency. That keeps a genuinely
+            -- priced zero visible while withholding every sum the billing detail
+            -- surfaces would serve alongside partial/unknown coverage. A lateral lookup
+            -- uses idx_billing_execution_cost_library_document and prevents generic plans
+            -- from running a quadratic nested loop over a materialized whole-library CTE.
+            left join lateral (
+                select
+                    document_cost.cost_mixed_currency,
+                    case when document_cost.measured then document_cost.cost_total end
+                        as cost_total,
+                    case when document_cost.measured then document_cost.cost_currency_code end
+                        as cost_currency_code
+                from (
+                    select
+                        count(distinct bec.currency_code) > 1 as cost_mixed_currency,
+                        count(distinct bec.currency_code) <= 1
+                          and coalesce(sum(bec.unpriced_provider_call_count), 0) = 0
+                          and coalesce(sum(bec.provider_call_count), 0) > 0 as measured,
+                        coalesce(sum(bec.total_cost), 0) as cost_total,
+                        min(bec.currency_code) as cost_currency_code
+                    from billing_execution_cost bec
+                    where not billing_health.rollup_dirty
+                      and billing_health.terminal_error_code is null
+                      and bec.library_id = $1
+                      and bec.knowledge_document_id = d.id
+                      and (bec.provider_call_count > 0 or bec.unpriced_provider_call_count > 0)
+                ) document_cost
+            ) c on true
             where d.library_id = $1
               and ($2::bool or (d.document_state = 'active' and d.deleted_at is null))
+              and (not $31::bool or d.id = any($32::uuid[]))
         ), base as (
             select * from joined j
             where true
               {search_sql}
               {DOCUMENT_LIST_FILTERS_SQL}
               {readable_sql}
-              and (not $31::bool or j.id = any($32::uuid[]))
         )",
     )
 }
@@ -2275,22 +2278,23 @@ fn library_ready_documents_cte_sql(document_scope_sql: &str) -> String {
 /// parameter is always `$3` of the statement that embeds the clause.
 const READY_DOCUMENT_SCOPE_SQL: &str = "and ($3::uuid[] is null or d.id = any($3))";
 
-/// Whether the active graph projection carries a document node for `ready`'s
-/// exact readable revision. The evidence join fences a node left behind by an
-/// older readable revision.
-const READY_DOCUMENT_GRAPH_PROJECTION_EXISTS_SQL: &str = "exists (
-            select 1
+/// Document/revision pairs the active graph projection covers with a document
+/// node and matching evidence row. Materializing this once avoids running a
+/// correlated `EXISTS` twice per row under generic plans when computing both
+/// `in_projection` and `graph_gap`.
+const PROJECTED_DOCUMENT_REVISIONS_CTE_SQL: &str = "projected_docs as materialized (
+            select distinct node.document_id, evidence.revision_id
             from runtime_graph_node node
             join runtime_graph_evidence evidence
               on evidence.library_id = node.library_id
              and evidence.target_kind = 'node'
              and evidence.target_id = node.id
-             and evidence.document_id = ready.id
-             and evidence.revision_id = ready.readable_revision_id
-            where node.library_id = $1
+             and evidence.document_id = node.document_id
+            where $2 > 0
+              and node.library_id = $1
               and node.projection_version = $2
               and node.node_type = 'document'
-              and node.document_id = ready.id
+              and node.document_id is not null
         )";
 
 /// The active projection version for the graph-coverage predicates, or `0`
@@ -2333,13 +2337,16 @@ where
     // see.
     let document_scope_sql = if document_ids.is_some() { READY_DOCUMENT_SCOPE_SQL } else { "" };
     let sql = format!(
-        "with ready_documents as ({cte})
+        "with ready_documents as materialized ({cte}),
+        {projected_docs}
         select count(*)::bigint
         from ready_documents ready
-        where ready.graph_fully_ready
-          and {projection_exists}",
+        join projected_docs pd
+          on pd.document_id = ready.id
+         and pd.revision_id = ready.readable_revision_id
+        where ready.graph_fully_ready",
         cte = library_ready_documents_cte_sql(document_scope_sql),
-        projection_exists = READY_DOCUMENT_GRAPH_PROJECTION_EXISTS_SQL,
+        projected_docs = PROJECTED_DOCUMENT_REVISIONS_CTE_SQL,
     );
     let query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*sql))
         .bind(library_id)
@@ -2362,13 +2369,20 @@ where
 {
     let document_scope_sql = if document_ids.is_some() { READY_DOCUMENT_SCOPE_SQL } else { "" };
     let sql = format!(
-        "with ready_documents as ({cte})
+        "with ready_documents as materialized ({cte}),
+        {projected_docs}
         select
-            count(*) filter (where $2 > 0 and ready.graph_fully_ready and {projection_exists})::bigint,
-            count(*) filter (where ready.graph_capable and not ($2 > 0 and ready.graph_fully_ready and {projection_exists}))::bigint
-        from ready_documents ready",
+            count(*) filter (where ready.graph_fully_ready and pd.document_id is not null)::bigint,
+            count(*) filter (
+                where ready.graph_capable
+                  and not (ready.graph_fully_ready and pd.document_id is not null)
+            )::bigint
+        from ready_documents ready
+        left join projected_docs pd
+          on pd.document_id = ready.id
+         and pd.revision_id = ready.readable_revision_id",
         cte = library_ready_documents_cte_sql(document_scope_sql),
-        projection_exists = READY_DOCUMENT_GRAPH_PROJECTION_EXISTS_SQL,
+        projected_docs = PROJECTED_DOCUMENT_REVISIONS_CTE_SQL,
     );
     let query = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(&*sql))
         .bind(library_id)
@@ -2431,12 +2445,16 @@ where
     E: Executor<'e, Database = Postgres>,
 {
     let sql = format!(
-        "with ready_documents as ({cte})
-        select ready.id, (ready.graph_fully_ready and ({projection_exists})) as graph_ready
+        "with ready_documents as materialized ({cte}),
+        {projected_docs}
+        select ready.id, (ready.graph_fully_ready and pd.document_id is not null) as graph_ready
         from ready_documents ready
+        left join projected_docs pd
+          on pd.document_id = ready.id
+         and pd.revision_id = ready.readable_revision_id
         order by ready.id",
         cte = library_ready_documents_cte_sql(""),
-        projection_exists = READY_DOCUMENT_GRAPH_PROJECTION_EXISTS_SQL,
+        projected_docs = PROJECTED_DOCUMENT_REVISIONS_CTE_SQL,
     );
     sqlx::query_as::<_, (Uuid, bool)>(sqlx::AssertSqlSafe(&*sql))
         .bind(library_id)
@@ -2520,13 +2538,6 @@ where
 /// prefer the readable revision, then fall back to the active revision while a
 /// document is still being prepared. `document_ids` narrows the population to
 /// an authorized set; `None` is the whole library and `Some(&[])` is zero.
-pub async fn count_library_documents_with_typed_facts(
-    postgres: &PgPool,
-    library_id: Uuid,
-) -> Result<i64, sqlx::Error> {
-    count_library_documents_with_typed_facts_with_executor(postgres, library_id, None).await
-}
-
 async fn count_library_documents_with_typed_facts_with_executor<'e, E>(
     executor: E,
     library_id: Uuid,

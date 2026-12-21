@@ -114,13 +114,35 @@ function answerWithReport(): AssistantMessage {
 }
 
 describe('MessageBubble verification badge', () => {
+  it('limits a verified absence to the checked document', () => {
+    const message = answerWithReport()
+    const evidence = message.evidence!
+    evidence.verificationState = 'verified'
+    evidence.answerDisposition = 'factual_ready'
+    evidence.semanticVerification!.outcome = {
+      status: 'completed',
+      assessment: {
+        claimSupport: 'supported',
+        completeness: 'complete',
+        responseClassification: 'factual_answer',
+        missingCaveats: [],
+        units: [{ unitId: '1', support: 'supported', assertsDocumentAbsence: true, evidence: [] }],
+      },
+    }
+    render(
+      <MessageBubble message={message} sourceCount={1} onClarify={vi.fn()} onSources={vi.fn()} />,
+    )
+    expect(screen.getByText(i18n.t('assistant.documentBound'))).toBeVisible()
+    expect(screen.queryByText(i18n.t('assistant.verified'))).toBeNull()
+  })
+
   it.each(['non_terminal', 'safe_fallback', 'clarification', undefined] as const)(
     'does not show a positive verdict for disposition %s',
     (disposition) => {
       const { ui, evidence } = renderVerification(disposition, 'verified')
       expect(ui.queryByText(i18n.t('assistant.verified'), { exact: true })).not.toBeInTheDocument()
       expect(ui.getByText('The measurement is recorded.')).toBeVisible()
-      expect(ui.getByText('Measurement date is missing.')).toBeVisible()
+      expect(ui.getByText(i18n.t('assistant.checkEvidence'))).toBeVisible()
       expect(evidence.verificationState).toBe('verified')
     },
   )
@@ -138,7 +160,7 @@ describe('MessageBubble verification badge', () => {
   ] as const)('retains the %s verdict', (state, label) => {
     const { ui } = renderVerification('non_terminal', state)
     expect(ui.getByText(i18n.t(label), { exact: true })).toBeVisible()
-    expect(ui.getByText('Measurement date is missing.')).toBeVisible()
+    expect(ui.queryByText('Measurement date is missing.')).toBeNull()
   })
 })
 
@@ -197,6 +219,29 @@ describe('MessageBubble markdown', () => {
         .map((cell) => cell.textContent),
     ).toEqual(['Разбор', 'Готово'])
     expect(container.textContent).not.toContain('|')
+  })
+
+  it('shows the caption text instead of a broken image for a Wiki-relative path', () => {
+    const { container } = renderBubble('![Схема стенда](images/stand.png)')
+
+    expect(container.querySelector('img')).toBeNull()
+    expect(screen.getByText('Схема стенда')).toBeVisible()
+    expect(container.textContent).not.toContain('images/stand.png')
+  })
+
+  it('shows the caption text instead of loading an absolute image URL', () => {
+    const { container } = renderBubble('![Пример](https://wiki.example.test/example.png)')
+
+    expect(container.querySelector('img')).toBeNull()
+    expect(screen.getByText('Пример')).toBeVisible()
+    expect(container.textContent).not.toContain('wiki.example.test')
+  })
+
+  it('drops an image reference that carries no caption text', () => {
+    const { container } = renderBubble('![](images/stand.png)')
+
+    expect(container.querySelector('img')).toBeNull()
+    expect(container.querySelector('.message-text')?.textContent).toBe('')
   })
 })
 

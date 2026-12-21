@@ -41,6 +41,7 @@ pub(crate) struct ResolvedDocumentState {
     pub(crate) status_reason: Option<String>,
     pub(crate) mime_type: Option<String>,
     pub(crate) source_uri: Option<String>,
+    pub(crate) document_hint: Option<String>,
     pub(crate) source_access: Option<ContentSourceAccess>,
     pub(crate) image_source: Option<ContentRevision>,
     pub(crate) content: Option<String>,

@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   FileText,
@@ -16,6 +16,7 @@ import { SearchBox } from '@/components/ui'
 import { useApp } from '@/shared/contexts/app-context'
 import { knowledgeApi, queries } from '@/shared/api'
 import { GraphPreparationError, type GraphTopologyProgress } from '@/shared/api/knowledge'
+import { ApiError } from '@/shared/api/runtime'
 import { formatNumber } from '@/shared/format'
 import { graphStatusLabel } from '@/shared/lib/enumLabels'
 import { Tooltip } from '@/shared/Tooltip'
@@ -37,7 +38,8 @@ import {
   type LegendFilter,
 } from './model/typeLegend'
 
-type StreamPhase = 'loading' | 'ready' | 'error'
+type StreamPhase = 'loading' | 'ready' | 'error' | 'denied'
+const EMPTY_GRAPH: { nodes: GraphNode[]; edges: GraphEdge[] } = { nodes: [], edges: [] }
 
 function statusTone(status: GraphStatus): string {
   if (status === 'ready') return 'ready'
@@ -62,8 +64,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
   const requestedNodeId = searchParams.get('nodeId')
   const summaryQuery = useGraphSummary(libraryId)
   const [retryToken, setRetryToken] = useState(0)
-  const [nodes, setNodes] = useState<GraphNode[]>([])
-  const [edges, setEdges] = useState<GraphEdge[]>([])
+  const [snapshot, setSnapshot] = useState<{ nodes: GraphNode[]; edges: GraphEdge[] } | null>(null)
   const [streamPhase, setStreamPhase] = useState<StreamPhase>('loading')
   const [preparationError, setPreparationError] = useState<GraphPreparationError['status'] | null>(
     null,
@@ -78,6 +79,45 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
   const [showDenseEdges, setShowDenseEdges] = useState(false)
   const [filtersOpen, setFiltersOpen] = useState(false)
   const fitViewRef = useRef<(() => void) | null>(null)
+  const updating = preparationError === 'superseded'
+  const graphStatus = summaryQuery.data?.graphStatus
+  const processing =
+    graphStatus === 'stale' || graphStatus === 'rebuilding' || graphStatus === 'building'
+  const queryClient = useQueryClient()
+  const previewOptions = queries.getKnowledgeGraphPreviewOptions({ path: { libraryId } })
+  const previewQuery = useQuery({
+    ...previewOptions,
+    enabled: (streamPhase === 'loading' || streamPhase === 'error') && (updating || processing),
+    gcTime: 0,
+    retry: false,
+    refetchInterval: 30000,
+  })
+  const preview = useMemo(() => {
+    const data = previewQuery.data
+    if (
+      !data?.nodes.length ||
+      previewQuery.isError ||
+      streamPhase === 'ready' ||
+      streamPhase === 'denied'
+    )
+      return null
+    return mapGraphTopology({
+      documents: [],
+      documentLinks: [],
+      entities: data.nodes.map(({ id, label, nodeType }) => ({
+        entityId: id,
+        canonicalLabel: label,
+        entityType: nodeType,
+      })),
+      relations: data.edges.map(({ fromNodeId, toNodeId, relationType, supportCount }) => ({
+        subjectEntityId: fromNodeId,
+        objectEntityId: toNodeId,
+        predicate: relationType,
+        supportCount,
+      })),
+    })
+  }, [previewQuery.data, previewQuery.isError, streamPhase])
+  const { nodes, edges } = snapshot ?? preview ?? EMPTY_GRAPH
 
   useEffect(() => {
     const handle = window.setTimeout(() => setDebouncedSearch(search), 250)
@@ -87,6 +127,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
   useEffect(() => {
     let cancelled = false
     const controller = new AbortController()
+    let timer: number | undefined
 
     // eslint-disable-next-line no-restricted-syntax -- NDJSON topology progress is not representable by a generated query option.
     void knowledgeApi
@@ -98,19 +139,31 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
       })
       .then((topology) => {
         if (cancelled) return
-        const mapped = mapGraphTopology(topology)
-        setNodes(mapped.nodes)
-        setEdges(mapped.edges)
+        setSnapshot(mapGraphTopology(topology))
+        setPreparationError(null)
         setStreamPhase('ready')
       })
       .catch((error: unknown) => {
         if (cancelled) return
+        if (
+          (error instanceof GraphPreparationError && error.status === 'superseded') ||
+          (error instanceof ApiError &&
+            (error.status === 409 || error.code === 'graph_preparation_capacity'))
+        ) {
+          setPreparationError('superseded')
+          setProgress(null)
+          timer = window.setTimeout(() => setRetryToken((current) => current + 1), 15000)
+          return
+        }
         setPreparationError(error instanceof GraphPreparationError ? error.status : null)
-        setStreamPhase('error')
+        setStreamPhase(
+          error instanceof ApiError && [401, 403, 404].includes(error.status) ? 'denied' : 'error',
+        )
       })
 
     return () => {
       cancelled = true
+      window.clearTimeout(timer)
       controller.abort()
     }
   }, [libraryId, retryToken])
@@ -192,7 +245,6 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
     />
   )
   const selectedBasic = selectedId ? (adjacency.nodeById.get(selectedId) ?? null) : null
-  const graphStatus = summaryQuery.data?.graphStatus
   const ready = summaryQuery.data?.documentCountsByStatus?.ready ?? 0
   const covered = summaryQuery.data?.graphReadyDocumentCount ?? 0
   const showGap = graphStatus === 'partial' && ready > covered
@@ -204,8 +256,10 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
   const verifying = expected > 0 && received === expected
 
   const retry = () => {
-    setNodes([])
-    setEdges([])
+    if (streamPhase === 'denied') {
+      void queryClient.resetQueries({ queryKey: previewOptions.queryKey, exact: true })
+    }
+    setSnapshot(null)
     setStreamPhase('loading')
     setPreparationError(null)
     setProgress(null)
@@ -226,7 +280,22 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
       <PageHeader title={t('graph.title')} description={description} />
 
       <div className="graph-counts" aria-live="polite">
-        {showGap ? (
+        {preview ? (
+          <>
+            <span>{t(streamPhase === 'error' ? 'graph.previewOnly' : 'graph.preview')}</span>
+            {streamPhase === 'error' && (
+              <Button size="sm" onClick={retry}>
+                {t('common.tryAgain')}
+              </Button>
+            )}
+            <span>
+              {t('graph.previewCounts', {
+                nodes: formatNumber(nodes.length, locale),
+                edges: formatNumber(edges.length, locale),
+              })}
+            </span>
+          </>
+        ) : showGap ? (
           <Tooltip content={t('graph.coverageHint')}>
             <Link className="graph-coverage-link" to="/documents?status=graphgap">
               <FileText size={15} aria-hidden="true" />
@@ -238,7 +307,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
             <Badge tone={statusTone(graphStatus)}>{graphStatusLabel(graphStatus, t)}</Badge>
           )
         )}
-        {graphStatus && hasPublishedGraphCounts(graphStatus) && (
+        {!preview && graphStatus && hasPublishedGraphCounts(graphStatus) && (
           <>
             <span>
               {formatNumber(nodeCount, locale)} {t('graph.nodes')}
@@ -255,11 +324,15 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
         )}
       </div>
 
-      {streamPhase === 'loading' && (
+      {streamPhase === 'loading' && !preview && (
         <div className="graph-loading">
           <LoaderCircle className="spin" size={24} aria-hidden="true" />
           <div>
-            <strong role="status">{t(verifying ? 'graph.verifying' : 'graph.loading')}</strong>
+            <strong role="status">
+              {updating
+                ? t('graph.preparation.superseded')
+                : t(verifying ? 'graph.verifying' : 'graph.loading')}
+            </strong>
             {progress && !verifying && (
               <>
                 <span>
@@ -281,7 +354,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
         </div>
       )}
 
-      {streamPhase === 'error' && (
+      {(streamPhase === 'denied' || (streamPhase === 'error' && !preview)) && (
         <div className="state-card state-card--error" role="alert">
           <AlertTriangle size={22} />
           <div>
@@ -303,7 +376,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
         />
       )}
 
-      {streamPhase === 'ready' && nodes.length > 0 && (
+      {nodes.length > 0 && (
         <div className={`graph-workbench${selectedBasic ? ' is-inspecting' : ''}`}>
           <div className="graph-toolbar" role="group" aria-label={t('graph.toolbar')}>
             <SearchBox

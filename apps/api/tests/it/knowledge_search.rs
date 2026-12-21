@@ -77,6 +77,15 @@ async fn seed_prepared_structured_revision(
     store: &PgDocumentStore,
     seed: PreparedStructuredRevisionSeed<'_>,
 ) -> Result<()> {
+    let library_id = seed.library_id;
+    seed_structured_artifact(store, seed).await?;
+    publish_declared_search_sources(&store.pool, library_id).await
+}
+
+async fn seed_structured_artifact(
+    store: &PgDocumentStore,
+    seed: PreparedStructuredRevisionSeed<'_>,
+) -> Result<()> {
     let PreparedStructuredRevisionSeed {
         workspace_id,
         library_id,
@@ -129,7 +138,6 @@ async fn seed_prepared_structured_revision(
             }],
         )
         .await?;
-    publish_declared_search_sources(&store.pool, library_id).await?;
     Ok(())
 }
 

@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.6.8
+
+### Added
+
+- Explore up to 200 visible relationships while the full graph is being
+  prepared. Search, filters and layout controls work in the preview. The full
+  graph replaces it automatically when ready.
+- Connect NVIDIA NIM models directly or through LiteLLM.
+- Import OpenDocument text files (`.odt`) with embedded images. Repeated
+  references to the same picture retain separate positions in the document.
+
+### Changed
+
+- **Browser telemetry:** builds configured with an OTLP endpoint now enable
+  telemetry by default without a per-user consent prompt. To disable it,
+  set `IRONRAG_TELEMETRY_ENABLED=false` on the backend.
+- The authenticated BookStack connector revisits Markdown and plain-text pages
+  on the first sync after upgrade to include the page creator when available.
+  This can trigger reindexing. The creator is not necessarily the author.
+- `read_document` returns the published revision's navigation hint when the
+  library allows it. The hint is separate from the quoted source text.
+- Duration histograms now use buckets in seconds, including subsecond intervals.
+  Compare percentiles over windows that use the same bucket boundaries.
+
+### Fixed
+
+- Chat shows document titles instead of document and revision IDs. Quoted
+  Markdown images display their captions without fetching remote files.
+  Verification notices explain what to check in the selected language.
+- The assistant distinguishes a missing byline from a confirmed author and
+  no longer treats a support contact as evidence of authorship.
+- Graph preparation stops retrying obsolete snapshots. If a download breaks,
+  the viewer keeps the authorized preview and discards incomplete data.
+  Retrying after an access denial clears the cached preview.
+- The extractor detects image formats from the bytes before counting TIFF
+  frames. Empty drawing placeholders no longer block DOCX extraction.
+- Backend and PostgreSQL images update Debian `shadow` packages to address
+  `CVE-2026-150246`.
+
+### Performance
+
+- Graph rebuilds avoid redundant evidence writes and no longer wait for a
+  second database connection during the source check. Dashboard coverage,
+  graph cleanup, lease recovery and billing queries use more selective scans.
+- YouTrack sync avoids a redundant read when related items still match the
+  validated snapshot. Connectors no longer log every successful HTTP request.
+
 ## 0.6.7
 
 ### Added

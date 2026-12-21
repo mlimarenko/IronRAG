@@ -1,0 +1,2174 @@
+@@ 7 2 2
+--- Dumped from database version 18.4 (Debian 18.4-1.pgdg12+1)
+--- Dumped by pg_dump version 18.4 (Debian 18.4-1.pgdg12+1)
++-- Dumped from database version 18.6 (Debian 18.6-1.pgdg12+2)
++-- Dumped by pg_dump version 18.6 (Debian 18.6-1.pgdg12+2)
+@@ 15 7 0
+-
+-create extension if not exists btree_gin with schema public;
+-create extension if not exists dblink with schema public;
+-create extension if not exists pg_trgm with schema public;
+-create extension if not exists pgcrypto with schema public;
+-create extension if not exists vector;
+-create extension if not exists unaccent;
+@@ 30 1 1
+--- Name: public; Type: SCHEMA; Schema: -; Owner: -
++-- Name: btree_gin; Type: EXTENSION; Schema: -; Owner: -
+@@ 33 1 1
+-CREATE SCHEMA IF NOT EXISTS public;
++CREATE EXTENSION IF NOT EXISTS btree_gin WITH SCHEMA public;
+@@ 37 1 1
+--- Name: SCHEMA public; Type: COMMENT; Schema: -; Owner: -
++-- Name: EXTENSION btree_gin; Type: COMMENT; Schema: -; Owner: -
+@@ 40 1 71
+-COMMENT ON SCHEMA public IS 'standard public schema';
++COMMENT ON EXTENSION btree_gin IS 'support for indexing common datatypes in GIN';
++
++
++--
++-- Name: dblink; Type: EXTENSION; Schema: -; Owner: -
++--
++
++CREATE EXTENSION IF NOT EXISTS dblink WITH SCHEMA public;
++
++
++--
++-- Name: EXTENSION dblink; Type: COMMENT; Schema: -; Owner: -
++--
++
++COMMENT ON EXTENSION dblink IS 'connect to other PostgreSQL databases from within a database';
++
++
++--
++-- Name: pg_trgm; Type: EXTENSION; Schema: -; Owner: -
++--
++
++CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
++
++
++--
++-- Name: EXTENSION pg_trgm; Type: COMMENT; Schema: -; Owner: -
++--
++
++COMMENT ON EXTENSION pg_trgm IS 'text similarity measurement and index searching based on trigrams';
++
++
++--
++-- Name: pgcrypto; Type: EXTENSION; Schema: -; Owner: -
++--
++
++CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
++
++
++--
++-- Name: EXTENSION pgcrypto; Type: COMMENT; Schema: -; Owner: -
++--
++
++COMMENT ON EXTENSION pgcrypto IS 'cryptographic functions';
++
++
++--
++-- Name: unaccent; Type: EXTENSION; Schema: -; Owner: -
++--
++
++CREATE EXTENSION IF NOT EXISTS unaccent WITH SCHEMA public;
++
++
++--
++-- Name: EXTENSION unaccent; Type: COMMENT; Schema: -; Owner: -
++--
++
++COMMENT ON EXTENSION unaccent IS 'text search dictionary that removes accents';
++
++
++--
++-- Name: vector; Type: EXTENSION; Schema: -; Owner: -
++--
++
++CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
++
++
++--
++-- Name: EXTENSION vector; Type: COMMENT; Schema: -; Owner: -
++--
++
++COMMENT ON EXTENSION vector IS 'vector data type and ivfflat and hnsw access methods';
+@@ 93 2 0
+-
+-
+@@ 267 1 2
+-    'web_capture'
++    'web_capture',
++    'visibility'
+@@ 285 10 0
+---
+--- Name: admission_visibility_policy; Type: TYPE; Schema: public; Owner: -
+---
+-
+-CREATE TYPE public.admission_visibility_policy AS ENUM (
+-    'readable',
+-    'suppressed_until_ready'
+-);
+-
+-
+@@ 797 0 19
++--
++-- Name: carry_readable_projection_version(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.carry_readable_projection_version() RETURNS trigger
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++begin
++    if new.source_truth_version is distinct from old.source_truth_version
++       and new.readable_projection_version is not distinct from old.readable_projection_version
++       and old.readable_projection_version is not distinct from old.source_truth_version then
++        new.readable_projection_version := new.source_truth_version;
++    end if;
++    return new;
++end
++$$;
++
++
+@@ 849 20 0
+---
+--- Name: prevent_ai_account_scope_change(); Type: FUNCTION; Schema: public; Owner: -
+---
+-
+-CREATE FUNCTION public.prevent_ai_account_scope_change() RETURNS trigger
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-begin
+-    if row(new.scope_kind, new.workspace_id, new.library_id)
+-        is distinct from row(old.scope_kind, old.workspace_id, old.library_id) then
+-        raise check_violation using
+-            constraint = 'ai_account_scope_immutable',
+-            message = 'ai_account scope cannot change after creation';
+-    end if;
+-    return new;
+-end
+-$$;
+-
+-
+@@ 1028 0 15
++--
++-- Name: initialize_readable_projection_version(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.initialize_readable_projection_version() RETURNS trigger
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++begin
++    new.readable_projection_version := new.source_truth_version;
++    return new;
++end
++$$;
++
++
+@@ 1358 0 16
++--
++-- Name: invalidate_library_readable_projection(uuid); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.invalidate_library_readable_projection(target_library_id uuid) RETURNS void
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++begin
++    update public.catalog_library
++    set readable_projection_version = null
++    where id = target_library_id;
++end
++$$;
++
++
+@@ 1371 17 0
+---
+--- Name: prevent_catalog_provisioning_owner_change(); Type: FUNCTION; Schema: public; Owner: -
+---
+-
+-CREATE FUNCTION public.prevent_catalog_provisioning_owner_change() RETURNS trigger
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-begin
+-    if new.provisioned_by_principal_id is distinct from old.provisioned_by_principal_id then
+-        raise exception 'catalog provisioning ownership is immutable';
+-    end if;
+-    return new;
+-end
+-$$;
+-
+-
+@@ 1408 0 328
++--
++-- Name: maintain_projection_version_from_content_document(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.maintain_projection_version_from_content_document() RETURNS trigger
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++declare
++    target_library_id uuid;
++begin
++    if tg_op = 'UPDATE'
++       and new.workspace_id is not distinct from old.workspace_id
++       and new.library_id is not distinct from old.library_id
++       and new.external_key is not distinct from old.external_key
++       and new.document_state is not distinct from old.document_state
++       and new.deleted_at is not distinct from old.deleted_at
++       and new.parent_document_id is not distinct from old.parent_document_id
++       and new.document_role is not distinct from old.document_role then
++        return new;
++    end if;
++
++    target_library_id := case when tg_op = 'DELETE' then old.library_id else new.library_id end;
++    perform public.invalidate_library_readable_projection(target_library_id);
++    perform public.refresh_library_readable_projection_version(target_library_id);
++    if tg_op = 'DELETE' then
++        return old;
++    end if;
++    return new;
++end
++$$;
++
++
++--
++-- Name: maintain_projection_version_from_content_head(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.maintain_projection_version_from_content_head() RETURNS trigger
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++declare
++    target_document_id uuid;
++    target_library_id uuid;
++begin
++    if tg_op = 'UPDATE'
++       and new.active_revision_id is not distinct from old.active_revision_id
++       and new.readable_revision_id is not distinct from old.readable_revision_id then
++        return new;
++    end if;
++
++    target_document_id := case when tg_op = 'DELETE' then old.document_id else new.document_id end;
++    select document.library_id
++    into target_library_id
++    from public.content_document as document
++    where document.id = target_document_id;
++
++    if target_library_id is not null then
++        perform public.invalidate_library_readable_projection(target_library_id);
++        perform public.refresh_library_readable_projection_version(target_library_id);
++    end if;
++    if tg_op = 'DELETE' then
++        return old;
++    end if;
++    return new;
++end
++$$;
++
++
++--
++-- Name: maintain_projection_version_from_content_revision(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.maintain_projection_version_from_content_revision() RETURNS trigger
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++declare
++    target_revision_id uuid;
++    target_library_id uuid;
++begin
++    if tg_op = 'UPDATE'
++       and new.document_id is not distinct from old.document_id
++       and new.workspace_id is not distinct from old.workspace_id
++       and new.library_id is not distinct from old.library_id
++       and new.revision_number is not distinct from old.revision_number
++       and new.content_source_kind is not distinct from old.content_source_kind
++       and new.source_uri is not distinct from old.source_uri
++       and new.document_hint is not distinct from old.document_hint
++       and new.mime_type is not distinct from old.mime_type
++       and new.checksum is not distinct from old.checksum
++       and new.title is not distinct from old.title
++       and new.byte_size is not distinct from old.byte_size then
++        return new;
++    end if;
++
++    target_revision_id := case when tg_op = 'DELETE' then old.id else new.id end;
++    target_library_id := case when tg_op = 'DELETE' then old.library_id else new.library_id end;
++    if exists (
++        select 1
++        from public.content_document_head as head
++        where head.active_revision_id = target_revision_id
++           or head.readable_revision_id = target_revision_id
++    ) then
++        perform public.invalidate_library_readable_projection(target_library_id);
++        perform public.refresh_library_readable_projection_version(target_library_id);
++    end if;
++    if tg_op = 'DELETE' then
++        return old;
++    end if;
++    return new;
++end
++$$;
++
++
++--
++-- Name: maintain_projection_version_from_ingest_job(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.maintain_projection_version_from_ingest_job() RETURNS trigger
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++declare
++    target_library_id uuid;
++begin
++    if tg_op = 'UPDATE' and new.queue_state is not distinct from old.queue_state then
++        return new;
++    end if;
++
++    target_library_id := case when tg_op = 'DELETE' then old.library_id else new.library_id end;
++    perform public.invalidate_library_readable_projection(target_library_id);
++    perform public.refresh_library_readable_projection_version(target_library_id);
++    if tg_op = 'DELETE' then
++        return old;
++    end if;
++    return new;
++end
++$$;
++
++
++--
++-- Name: maintain_projection_version_from_knowledge_document(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.maintain_projection_version_from_knowledge_document() RETURNS trigger
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++declare
++    target_library_id uuid;
++begin
++    if tg_op = 'UPDATE'
++       and new.workspace_id is not distinct from old.workspace_id
++       and new.library_id is not distinct from old.library_id
++       and new.external_key is not distinct from old.external_key
++       and new.document_state is not distinct from old.document_state
++       and new.active_revision_id is not distinct from old.active_revision_id
++       and new.readable_revision_id is not distinct from old.readable_revision_id
++       and new.deleted_at is not distinct from old.deleted_at
++       and new.parent_document_id is not distinct from old.parent_document_id
++       and new.document_role is not distinct from old.document_role then
++        return new;
++    end if;
++
++    target_library_id := case when tg_op = 'DELETE' then old.library_id else new.library_id end;
++    perform public.invalidate_library_readable_projection(target_library_id);
++    perform public.refresh_library_readable_projection_version(target_library_id);
++    if tg_op = 'DELETE' then
++        return old;
++    end if;
++    return new;
++end
++$$;
++
++
++--
++-- Name: maintain_projection_version_from_knowledge_revision(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.maintain_projection_version_from_knowledge_revision() RETURNS trigger
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++declare
++    target_revision_id uuid;
++    target_library_id uuid;
++begin
++    if tg_op = 'UPDATE'
++       and new.document_id is not distinct from old.document_id
++       and new.workspace_id is not distinct from old.workspace_id
++       and new.library_id is not distinct from old.library_id
++       and new.revision_number is not distinct from old.revision_number
++       and new.revision_kind is not distinct from old.revision_kind
++       and new.source_uri is not distinct from old.source_uri
++       and new.document_hint is not distinct from old.document_hint
++       and new.mime_type is not distinct from old.mime_type
++       and new.checksum is not distinct from old.checksum
++       and new.title is not distinct from old.title
++       and new.byte_size is not distinct from old.byte_size then
++        return new;
++    end if;
++
++    target_revision_id := case when tg_op = 'DELETE' then old.revision_id else new.revision_id end;
++    target_library_id := case when tg_op = 'DELETE' then old.library_id else new.library_id end;
++    if exists (
++        select 1
++        from public.knowledge_document as document
++        where document.library_id = target_library_id
++          and (
++                document.active_revision_id = target_revision_id
++             or document.readable_revision_id = target_revision_id
++          )
++    ) then
++        perform public.invalidate_library_readable_projection(target_library_id);
++        perform public.refresh_library_readable_projection_version(target_library_id);
++    end if;
++    if tg_op = 'DELETE' then
++        return old;
++    end if;
++    return new;
++end
++$$;
++
++
++--
++-- Name: preserve_content_lineage_owner(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.preserve_content_lineage_owner() RETURNS trigger
++    LANGUAGE plpgsql
++    AS $$
++BEGIN
++    IF TG_TABLE_NAME = 'content_document' THEN
++        IF (NEW.id, NEW.workspace_id, NEW.library_id) IS DISTINCT FROM (OLD.id, OLD.workspace_id, OLD.library_id) THEN
++            RAISE EXCEPTION 'document scope is immutable' USING ERRCODE = '23514';
++        END IF;
++    ELSIF (NEW.id, NEW.mutation_id, NEW.document_id) IS DISTINCT FROM (OLD.id, OLD.mutation_id, OLD.document_id) THEN
++        RAISE EXCEPTION 'mutation item ownership is immutable' USING ERRCODE = '23514';
++    END IF;
++    RETURN NEW;
++END;
++$$;
++
++
++--
++-- Name: preserve_content_mutation_reference(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.preserve_content_mutation_reference() RETURNS trigger
++    LANGUAGE plpgsql
++    AS $$
++BEGIN
++    IF TG_OP = 'DELETE' THEN
++        PERFORM 1 FROM public.content_mutation_reference WHERE id=OLD.id FOR UPDATE;
++        IF FOUND THEN
++            RAISE EXCEPTION 'historical audit deletion requires registry parent deletion' USING ERRCODE = '23514';
++        END IF;
++        RETURN OLD;
++    END IF;
++    IF TG_TABLE_NAME = 'content_mutation_predecessor_audit' OR NEW IS DISTINCT FROM OLD THEN
++        RAISE EXCEPTION 'mutation reference and historical audit are immutable' USING ERRCODE = '23514';
++    END IF;
++    RETURN NEW;
++END;
++$$;
++
++
++--
++-- Name: preserve_content_request_identity(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.preserve_content_request_identity() RETURNS trigger
++    LANGUAGE plpgsql
++    AS $$
++BEGIN
++    IF TG_OP = 'INSERT' THEN
++        IF NEW.request_identity IS NULL OR NEW.request_fingerprint IS NULL
++           OR jsonb_typeof(NEW.request_identity) <> 'object' THEN
++            RAISE EXCEPTION 'new content mutation requires semantic identity and fingerprint' USING ERRCODE = '23514';
++        END IF;
++    ELSIF (NEW.id, NEW.workspace_id, NEW.library_id) IS DISTINCT FROM (OLD.id, OLD.workspace_id, OLD.library_id)
++       OR NEW.request_identity IS DISTINCT FROM OLD.request_identity
++       OR NEW.request_fingerprint IS DISTINCT FROM OLD.request_fingerprint THEN
++        RAISE EXCEPTION 'content request identity is immutable' USING ERRCODE = '23514';
++    END IF;
++    RETURN NEW;
++END;
++$$;
++
++
++--
++-- Name: prevent_ai_account_scope_change(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.prevent_ai_account_scope_change() RETURNS trigger
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++begin
++    if row(new.scope_kind, new.workspace_id, new.library_id)
++        is distinct from row(old.scope_kind, old.workspace_id, old.library_id) then
++        raise check_violation using
++            constraint = 'ai_account_scope_immutable',
++            message = 'ai_account scope cannot change after creation';
++    end if;
++    return new;
++end
++$$;
++
++
++--
++-- Name: prevent_catalog_provisioning_owner_change(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.prevent_catalog_provisioning_owner_change() RETURNS trigger
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++begin
++    if new.provisioned_by_principal_id is distinct from old.provisioned_by_principal_id then
++        raise exception 'catalog provisioning ownership is immutable';
++    end if;
++    return new;
++end
++$$;
++
++
+@@ 1442 0 97
++--
++-- Name: refresh_library_readable_projection_version(uuid); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.refresh_library_readable_projection_version(target_library_id uuid) RETURNS bigint
++    LANGUAGE plpgsql
++    SET search_path TO 'pg_catalog', 'public'
++    AS $$
++declare
++    refreshed_version bigint;
++begin
++    update public.catalog_library as library
++    set readable_projection_version = case
++        when not exists (
++            select 1
++            from public.ingest_job as job
++            where job.library_id = target_library_id
++              and job.queue_state in ('queued', 'leased', 'paused')
++        )
++        and not exists (
++            select 1
++            from public.content_document as stored_document
++            left join public.content_document_head as stored_head
++              on stored_head.document_id = stored_document.id
++            left join public.knowledge_document as projected_document
++              on projected_document.document_id = stored_document.id
++             and projected_document.library_id = stored_document.library_id
++            where stored_document.library_id = target_library_id
++              and stored_document.document_state = 'active'
++              and stored_document.deleted_at is null
++              and (
++                    stored_head.document_id is null
++                 or stored_head.active_revision_id is distinct from stored_head.readable_revision_id
++                 or projected_document.document_id is null
++                 or stored_document.workspace_id is distinct from projected_document.workspace_id
++                 or stored_document.external_key is distinct from projected_document.external_key
++                 or stored_document.parent_document_id is distinct from projected_document.parent_document_id
++                 or stored_document.document_role::text is distinct from projected_document.document_role
++                 or stored_head.active_revision_id is distinct from projected_document.active_revision_id
++                 or stored_head.readable_revision_id is distinct from projected_document.readable_revision_id
++                 or projected_document.document_state is distinct from 'active'
++                 or projected_document.deleted_at is not null
++              )
++        )
++        and not exists (
++            select 1
++            from public.knowledge_document as projected_document
++            left join public.content_document as stored_document
++              on stored_document.id = projected_document.document_id
++             and stored_document.library_id = projected_document.library_id
++            where projected_document.library_id = target_library_id
++              and projected_document.document_state = 'active'
++              and projected_document.deleted_at is null
++              and (
++                    stored_document.id is null
++                 or stored_document.document_state is distinct from 'active'
++                 or stored_document.deleted_at is not null
++              )
++        )
++        and not exists (
++            select 1
++            from public.content_document as stored_document
++            join public.content_document_head as stored_head
++              on stored_head.document_id = stored_document.id
++            join public.content_revision as stored_revision
++              on stored_revision.id = stored_head.readable_revision_id
++            left join public.knowledge_revision as projected_revision
++              on projected_revision.revision_id = stored_revision.id
++             and projected_revision.library_id = stored_revision.library_id
++            where stored_document.library_id = target_library_id
++              and stored_document.document_state = 'active'
++              and stored_document.deleted_at is null
++              and (
++                    projected_revision.revision_id is null
++                 or stored_revision.document_id is distinct from projected_revision.document_id
++                 or stored_revision.workspace_id is distinct from projected_revision.workspace_id
++                 or stored_revision.revision_number::bigint is distinct from projected_revision.revision_number
++                 or stored_revision.content_source_kind::text is distinct from projected_revision.revision_kind
++                 or stored_revision.source_uri is distinct from projected_revision.source_uri
++                 or stored_revision.document_hint is distinct from projected_revision.document_hint
++                 or stored_revision.mime_type is distinct from projected_revision.mime_type
++                 or stored_revision.checksum is distinct from projected_revision.checksum
++                 or stored_revision.title is distinct from projected_revision.title
++                 or stored_revision.byte_size is distinct from projected_revision.byte_size
++              )
++        )
++        then library.source_truth_version
++        else null
++    end
++    where library.id = target_library_id
++    returning library.readable_projection_version into refreshed_version;
++
++    return refreshed_version;
++end
++$$;
++
++
+@@ 1487 0 75
++--
++-- Name: verify_content_mutation_lineage(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.verify_content_mutation_lineage() RETURNS trigger
++    LANGUAGE plpgsql
++    AS $$
++DECLARE
++    affected jsonb := to_jsonb(NEW);
++    mutation uuid := (affected->>'mutation_id')::uuid;
++    affected_document uuid := (affected->>'document_id')::uuid;
++    item_id uuid;
++    job_id uuid;
++BEGIN
++    IF TG_TABLE_NAME = 'content_mutation_item' THEN item_id := NEW.id;
++    ELSIF TG_TABLE_NAME = 'ingest_job' THEN item_id := NEW.mutation_item_id; job_id := NEW.id;
++    ELSE mutation := NEW.latest_mutation_id;
++    END IF;
++    IF EXISTS (SELECT 1 FROM public.content_mutation_item item
++        JOIN public.content_mutation_reference owner ON owner.id = item.mutation_id
++        JOIN public.content_document document ON document.id = item.document_id
++        WHERE item.id = item_id AND (owner.workspace_id, owner.library_id) <> (document.workspace_id, document.library_id))
++       OR EXISTS (SELECT 1 FROM public.content_mutation_item item
++        LEFT JOIN public.content_revision result ON result.id=item.result_revision_id
++        LEFT JOIN public.content_revision base ON base.id=item.base_revision_id
++        WHERE item.id=item_id AND ((result.id IS NOT NULL AND result.document_id<>item.document_id)
++            OR (base.id IS NOT NULL AND base.document_id<>item.document_id)))
++       OR EXISTS (SELECT 1 FROM public.content_document_head head
++        JOIN public.content_mutation_reference owner ON owner.id = head.latest_mutation_id
++        JOIN public.content_document document ON document.id = head.document_id
++        WHERE head.document_id = affected_document AND (owner.workspace_id, owner.library_id) <> (document.workspace_id, document.library_id))
++       OR EXISTS (SELECT 1 FROM public.ingest_job job
++        JOIN public.content_mutation_item item ON item.id = job.mutation_item_id
++        WHERE (job.id = job_id OR item.id = item_id)
++          AND (job.mutation_id IS DISTINCT FROM item.mutation_id
++           OR job.knowledge_document_id IS DISTINCT FROM item.document_id))
++       OR EXISTS (SELECT 1 FROM public.content_mutation_predecessor_audit audit
++        JOIN public.content_mutation_item item ON item.mutation_id = audit.id
++        WHERE audit.id = mutation AND (item.item_state NOT IN ('applied', 'failed', 'conflicted', 'skipped') OR item.visibility_intent_id IS NOT NULL)) THEN
++        RAISE EXCEPTION 'mutation lineage scope or historical item state is invalid' USING ERRCODE = '23514';
++    END IF;
++    RETURN NULL;
++END;
++$$;
++
++
++--
++-- Name: verify_content_mutation_representation(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.verify_content_mutation_representation() RETURNS trigger
++    LANGUAGE plpgsql
++    AS $$
++DECLARE mutation uuid; representations integer;
++BEGIN
++    mutation := COALESCE(NEW.id, OLD.id);
++    PERFORM 1 FROM public.content_mutation_reference WHERE id = mutation FOR UPDATE;
++    IF NOT FOUND THEN RETURN NULL; END IF;
++    SELECT (SELECT count(*) FROM public.content_mutation WHERE id = mutation)
++         + (SELECT count(*) FROM public.content_mutation_predecessor_audit WHERE id = mutation)
++        INTO representations;
++    IF representations <> 1 THEN
++        RAISE EXCEPTION 'mutation reference requires exactly one representation' USING ERRCODE = '23514';
++    END IF;
++    IF EXISTS (SELECT 1 FROM public.content_mutation_predecessor_audit audit
++               JOIN public.content_mutation_item item ON item.mutation_id = audit.id
++               WHERE audit.id = mutation AND (item.item_state NOT IN ('applied', 'failed', 'conflicted', 'skipped')
++                 OR item.visibility_intent_id IS NOT NULL)) THEN
++        RAISE EXCEPTION 'historical mutation items must be terminal and unbound' USING ERRCODE = '23514';
++    END IF;
++    RETURN NULL;
++END;
++$$;
++
++
+@@ 1552 0 10
++--
++-- Name: ai_model_binding_purpose; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.ai_model_binding_purpose (
++    model_catalog_id uuid NOT NULL,
++    binding_purpose public.ai_binding_purpose NOT NULL
++);
++
++
+@@ 1573 2 2
+-    CONSTRAINT ai_model_catalog_prices_nonnegative CHECK (((input_price_per_1m >= (0)::numeric) AND (cached_input_price_per_1m >= (0)::numeric) AND (cache_write_input_price_per_1m >= (0)::numeric) AND (output_price_per_1m >= (0)::numeric))),
+-    CONSTRAINT ai_model_catalog_long_context_all_or_none CHECK ((((long_context_threshold_tokens IS NULL) AND (long_context_input_price_per_1m IS NULL) AND (long_context_cached_input_price_per_1m IS NULL) AND (long_context_output_price_per_1m IS NULL)) OR ((long_context_threshold_tokens IS NOT NULL) AND (long_context_threshold_tokens > 0) AND (long_context_input_price_per_1m IS NOT NULL) AND (long_context_input_price_per_1m >= (0)::numeric) AND (long_context_cached_input_price_per_1m IS NOT NULL) AND (long_context_cached_input_price_per_1m >= (0)::numeric) AND (long_context_output_price_per_1m IS NOT NULL) AND (long_context_output_price_per_1m >= (0)::numeric))))
++    CONSTRAINT ai_model_catalog_long_context_all_or_none CHECK ((((long_context_threshold_tokens IS NULL) AND (long_context_input_price_per_1m IS NULL) AND (long_context_cached_input_price_per_1m IS NULL) AND (long_context_output_price_per_1m IS NULL)) OR ((long_context_threshold_tokens IS NOT NULL) AND (long_context_threshold_tokens > 0) AND (long_context_input_price_per_1m IS NOT NULL) AND (long_context_input_price_per_1m >= (0)::numeric) AND (long_context_cached_input_price_per_1m IS NOT NULL) AND (long_context_cached_input_price_per_1m >= (0)::numeric) AND (long_context_output_price_per_1m IS NOT NULL) AND (long_context_output_price_per_1m >= (0)::numeric)))),
++    CONSTRAINT ai_model_catalog_prices_nonnegative CHECK (((input_price_per_1m >= (0)::numeric) AND (cached_input_price_per_1m >= (0)::numeric) AND (cache_write_input_price_per_1m >= (0)::numeric) AND (output_price_per_1m >= (0)::numeric)))
+@@ 1578 12 0
+---
+--- Name: ai_model_binding_purpose; Type: TABLE; Schema: public; Owner: -
+---
+-
+-CREATE TABLE public.ai_model_binding_purpose (
+-    model_catalog_id uuid NOT NULL,
+-    binding_purpose public.ai_binding_purpose NOT NULL
+-);
+-
+-
+-
+-
+@@ 1757 1 1
+-    CONSTRAINT catalog_library_recognition_policy_raster_engine_check CHECK (((recognition_policy ? 'rasterImageEngine'::text) AND ((recognition_policy ->> 'rasterImageEngine'::text) = ANY (ARRAY['docling'::text, 'vision'::text])) AND ((recognition_policy - 'rasterImageEngine'::text) = '{}'::jsonb))),
++    CONSTRAINT catalog_library_recognition_policy_raster_engine_check CHECK ((recognition_policy = '{"rasterImageEngine": "vision"}'::jsonb)),
+@@ 1841 0 1
++    revision_sequence integer DEFAULT 0 NOT NULL,
+@@ 1842 0 1
++    CONSTRAINT content_document_revision_sequence_check CHECK ((revision_sequence >= 0)),
+@@ 1861 1 2
+-    dead_letter_at timestamp with time zone
++    dead_letter_at timestamp with time zone,
++    visibility_intent_id uuid
+@@ 1875 2 0
+-    request_surface public.surface_kind NOT NULL,
+-    idempotency_key text,
+@@ 1883 1 0
+-    idempotency_scope text,
+@@ 1885 1 2
+-    visibility_policy public.admission_visibility_policy DEFAULT 'readable'::public.admission_visibility_policy NOT NULL
++    request_identity jsonb NOT NULL,
++    CONSTRAINT content_mutation_identity_object_check CHECK ((jsonb_typeof(request_identity) = 'object'::text))
+@@ 1889 7 0
+---
+--- Name: COLUMN content_mutation.idempotency_scope; Type: COMMENT; Schema: public; Owner: -
+---
+-
+-COMMENT ON COLUMN public.content_mutation.idempotency_scope IS 'Versioned actor/workspace scope used to serialize idempotent admission, including system requests without a principal.';
+-
+-
+@@ 1903 7 0
+---
+--- Name: COLUMN content_mutation.visibility_policy; Type: COMMENT; Schema: public; Owner: -
+---
+-
+-COMMENT ON COLUMN public.content_mutation.visibility_policy IS 'Durable, typed admission visibility decision. `readable` is the single legacy default: the accepted replacement is published without suppressing the current readable revision. `suppressed_until_ready` means this REQUIRED replacement cleared both head projections in its admission transaction and only a later accepted mutation that publishes READY restores readability. Every null-head repair predicate reads this column.';
+-
+-
+@@ 1921 1 2
+-    message text
++    message text,
++    visibility_intent_id uuid
+@@ 1947 0 1
++    admission_identity jsonb,
+@@ 1951 0 232
++--
++-- Name: content_visibility_intent; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.content_visibility_intent (
++    mutation_item_id uuid NOT NULL,
++    document_id uuid NOT NULL,
++    revision_floor integer NOT NULL,
++    CONSTRAINT content_visibility_intent_revision_floor_check CHECK ((revision_floor >= 0))
++);
++
++
++--
++-- Name: knowledge_revision; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.knowledge_revision (
++    revision_id uuid NOT NULL,
++    workspace_id uuid NOT NULL,
++    library_id uuid NOT NULL,
++    document_id uuid NOT NULL,
++    revision_number bigint NOT NULL,
++    revision_state text NOT NULL,
++    revision_kind text NOT NULL,
++    storage_ref text,
++    source_uri text,
++    document_hint text,
++    mime_type text NOT NULL,
++    checksum text NOT NULL,
++    title text,
++    byte_size bigint NOT NULL,
++    normalized_text text,
++    text_checksum text,
++    image_checksum text,
++    text_state text NOT NULL,
++    vector_state text NOT NULL,
++    graph_state text NOT NULL,
++    text_readable_at timestamp with time zone,
++    vector_ready_at timestamp with time zone,
++    graph_ready_at timestamp with time zone,
++    superseded_by_revision_id uuid,
++    created_at timestamp with time zone NOT NULL,
++    CONSTRAINT knowledge_revision_graph_state_canonical_check CHECK ((graph_state = ANY (ARRAY['accepted'::text, 'processing'::text, 'ready'::text, 'graph_degraded'::text, 'failed'::text]))),
++    CONSTRAINT knowledge_revision_text_state_canonical_check CHECK ((text_state = ANY (ARRAY['accepted'::text, 'extracting_text'::text, 'text_readable'::text, 'failed'::text]))),
++    CONSTRAINT knowledge_revision_vector_state_canonical_check CHECK ((vector_state = ANY (ARRAY['accepted'::text, 'processing'::text, 'ready'::text, 'failed'::text])))
++);
++
++
++--
++-- Name: TABLE knowledge_revision; Type: COMMENT; Schema: public; Owner: -
++--
++
++COMMENT ON TABLE public.knowledge_revision IS 'Replaces Arango collection knowledge_revision and collapses knowledge_document_revision_edge into document_id.';
++
++
++--
++-- Name: content_current_revision; Type: VIEW; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.preserve_revision_admission_identity() RETURNS trigger
++LANGUAGE plpgsql AS $$
++DECLARE identity jsonb := NEW.admission_identity; replacement jsonb; provenance jsonb;
++BEGIN
++    IF TG_OP = 'UPDATE' AND (NEW.admission_identity IS DISTINCT FROM OLD.admission_identity
++        OR (NEW.id, NEW.document_id, NEW.workspace_id, NEW.library_id) IS DISTINCT FROM
++           (OLD.id, OLD.document_id, OLD.workspace_id, OLD.library_id)) THEN
++        RAISE EXCEPTION 'revision admission and ownership are immutable' USING ERRCODE = '23514';
++    END IF;
++    IF identity IS NULL THEN RETURN NEW; END IF;
++    replacement := identity->'replacement';
++    IF NOT COALESCE(jsonb_typeof(identity) = 'object'
++        AND jsonb_typeof(replacement) = 'object'
++        AND replacement ?& ARRAY['checksum','byteSize','mimeType','fileName','title','languageCode','sourceUri','documentHint']
++        AND replacement - ARRAY['checksum','byteSize','mimeType','fileName','title','languageCode','sourceUri','documentHint'] = '{}'::jsonb
++        AND replacement->>'checksum' = NEW.checksum
++        AND replacement->'byteSize' = to_jsonb(NEW.byte_size)
++        AND replacement->>'mimeType' = NEW.mime_type
++        AND jsonb_typeof(replacement->'checksum') = 'string'
++        AND replacement->>'checksum' ~ '^sha256:[0-9a-f]{64}$'
++        AND NEW.byte_size >= 0
++        AND jsonb_typeof(replacement->'mimeType') = 'string'
++        AND NEW.mime_type <> '' AND NEW.mime_type = lower(btrim(NEW.mime_type))
++        AND jsonb_typeof(replacement->'fileName') = 'string'
++        AND replacement->>'fileName' ~ '[^[:space:]]'
++        AND replacement->>'fileName' = btrim(replacement->>'fileName')
++        AND replacement->>'fileName' !~ '[/\\[:cntrl:]]'
++        AND replacement->>'fileName' NOT IN ('.', '..')
++        AND replacement->'title' = COALESCE(to_jsonb(NEW.title), 'null'::jsonb)
++        AND replacement->'languageCode' = COALESCE(to_jsonb(NEW.language_code), 'null'::jsonb)
++        AND replacement->'sourceUri' = COALESCE(to_jsonb(NEW.source_uri), 'null'::jsonb)
++        AND jsonb_typeof(replacement->'documentHint') IN ('string','null'), false) THEN
++        RAISE EXCEPTION 'revision admission descriptor is invalid' USING ERRCODE = '23514';
++    END IF;
++    IF identity->>'origin' = 'mutation' THEN
++        IF NOT COALESCE(identity ?& ARRAY['origin','replacement','sourceIdentity','materializationToken','visibilityIntentId']
++            AND identity - ARRAY['origin','replacement','sourceIdentity','materializationToken','visibilityIntentId'] = '{}'::jsonb
++            AND jsonb_typeof(identity->'sourceIdentity') IN ('string','null')
++            AND jsonb_typeof(identity->'materializationToken') IN ('string','null')
++            AND (identity->'visibilityIntentId' = 'null'::jsonb OR (
++                jsonb_typeof(identity->'visibilityIntentId') = 'string'
++                AND identity->>'visibilityIntentId' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
++                AND jsonb_typeof(identity->'sourceIdentity') = 'string'
++                AND identity->>'sourceIdentity' ~ '[^[:space:]]')), false) THEN
++            RAISE EXCEPTION 'revision mutation admission is invalid' USING ERRCODE = '23514';
++        END IF;
++    ELSIF identity->>'origin' = 'certified_import' THEN
++        provenance := identity->'provenance';
++        IF NOT COALESCE(identity - ARRAY['origin','replacement','provenance'] = '{}'::jsonb
++            AND jsonb_typeof(provenance) = 'object'
++            AND provenance ?& ARRAY['recoverySnapshotId','identityCertificateSha256','sourceBaselineSha384','admittedBy']
++            AND provenance - ARRAY['recoverySnapshotId','identityCertificateSha256','sourceBaselineSha384','admittedBy'] = '{}'::jsonb
++            AND jsonb_typeof(provenance->'recoverySnapshotId') = 'string'
++            AND provenance->>'recoverySnapshotId' ~ '^[0-9a-f]{64}$'
++            AND jsonb_typeof(provenance->'identityCertificateSha256') = 'string'
++            AND provenance->>'identityCertificateSha256' ~ '^[0-9a-f]{64}$'
++            AND jsonb_typeof(provenance->'sourceBaselineSha384') = 'string'
++            AND provenance->>'sourceBaselineSha384' ~ '^[0-9a-f]{96}$'
++            AND jsonb_typeof(provenance->'admittedBy') = 'string'
++            AND provenance->>'admittedBy' ~ '[^[:space:]]'
++            AND provenance->>'admittedBy' !~ '[[:cntrl:]]', false) THEN
++            RAISE EXCEPTION 'revision import provenance is invalid' USING ERRCODE = '23514';
++        END IF;
++    ELSE
++        RAISE EXCEPTION 'unknown revision admission origin' USING ERRCODE = '23514';
++    END IF;
++    RETURN NEW;
++END;
++$$;
++CREATE TRIGGER content_revision_admission_immutable BEFORE INSERT OR UPDATE ON public.content_revision
++    FOR EACH ROW EXECUTE FUNCTION public.preserve_revision_admission_identity();
++CREATE FUNCTION public.verify_head_revision_admission() RETURNS trigger
++LANGUAGE plpgsql AS $$
++BEGIN
++    IF EXISTS (SELECT 1 FROM public.content_document_head head
++        JOIN public.content_document document ON document.id = head.document_id
++        LEFT JOIN public.content_revision revision ON revision.id = head.readable_revision_id
++        WHERE head.document_id = NEW.document_id AND head.readable_revision_id IS NOT NULL
++          AND (revision.id IS NULL OR revision.admission_identity IS NULL
++            OR (revision.document_id, revision.workspace_id, revision.library_id) IS DISTINCT FROM
++               (document.id, document.workspace_id, document.library_id))) THEN
++        RAISE EXCEPTION 'readable head requires an admitted revision in its scope' USING ERRCODE = '23514';
++    END IF;
++    RETURN NULL;
++END;
++$$;
++CREATE CONSTRAINT TRIGGER content_document_head_revision_admission AFTER INSERT OR UPDATE ON public.content_document_head
++    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.verify_head_revision_admission();
++
++
++CREATE VIEW public.content_current_revision AS
++SELECT d.id AS document_id, d.workspace_id, d.library_id, r.id AS revision_id,
++       h.visibility_intent_id,
++       r.admission_identity->'replacement'->>'fileName' AS source_file_name
++FROM public.content_document d
++JOIN public.content_document_head h ON h.document_id = d.id
++JOIN public.content_revision r ON r.id = h.readable_revision_id AND r.document_id = d.id
++    AND r.workspace_id = d.workspace_id AND r.library_id = d.library_id
++JOIN public.knowledge_revision k ON k.revision_id = r.id AND k.document_id = d.id
++    AND k.workspace_id = d.workspace_id AND k.library_id = d.library_id
++LEFT JOIN public.content_visibility_intent intent
++    ON intent.mutation_item_id = h.visibility_intent_id AND intent.document_id = d.id
++LEFT JOIN public.content_mutation_item intent_item ON intent_item.id = intent.mutation_item_id
++LEFT JOIN public.content_mutation intent_mutation ON intent_mutation.id = intent_item.mutation_id
++WHERE d.document_state = 'active' AND d.deleted_at IS NULL
++  AND jsonb_typeof(r.admission_identity) = 'object'
++  AND k.text_state = 'text_readable' AND k.text_readable_at IS NOT NULL
++  AND (h.visibility_intent_id IS NULL OR (
++      intent.mutation_item_id IS NOT NULL
++      AND r.admission_identity->>'origin' = 'mutation'
++      AND r.admission_identity->>'visibilityIntentId' = intent.mutation_item_id::text
++      AND r.revision_number > intent.revision_floor
++      AND intent_mutation.workspace_id = d.workspace_id AND intent_mutation.library_id = d.library_id
++      AND k.vector_state = 'ready' AND k.vector_ready_at IS NOT NULL
++      AND k.graph_state IN ('ready', 'graph_degraded')
++      AND r.admission_identity->'replacement'->>'checksum' = r.checksum
++      AND r.admission_identity->'replacement'->'byteSize' = to_jsonb(r.byte_size)
++      AND r.admission_identity->'replacement'->>'mimeType' = r.mime_type
++      AND jsonb_typeof(r.admission_identity->'replacement'->'fileName') = 'string'
++      AND r.admission_identity->'replacement'->>'fileName' ~ '[^[:space:]]'
++      AND r.admission_identity->'replacement'->>'title' IS NOT DISTINCT FROM r.title
++      AND r.admission_identity->'replacement'->>'languageCode' IS NOT DISTINCT FROM r.language_code
++      AND r.admission_identity->'replacement'->>'sourceUri' IS NOT DISTINCT FROM r.source_uri
++      AND r.admission_identity->'replacement'->>'documentHint' IS NOT DISTINCT FROM r.document_hint
++      AND r.admission_identity->'replacement' = intent_mutation.request_identity->'replacement'
++      AND r.admission_identity->'sourceIdentity' = intent_mutation.request_identity->'sourceIdentity'
++      AND r.admission_identity->'materializationToken' = intent_mutation.request_identity->'materializationToken'
++  ));
++
++
++--
++-- Name: content_mutation_predecessor_audit; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.content_mutation_predecessor_audit (
++    id uuid NOT NULL,
++    workspace_id uuid NOT NULL,
++    library_id uuid NOT NULL,
++    operation_kind public.content_mutation_operation_kind NOT NULL,
++    requested_by_principal_id uuid,
++    source_identity text,
++    mutation_state public.content_mutation_state NOT NULL,
++    requested_at timestamp with time zone NOT NULL,
++    completed_at timestamp with time zone,
++    failure_code text,
++    conflict_code text,
++    request_fingerprint text,
++    request_identity jsonb,
++    predecessor_baseline_sha384 bytea CONSTRAINT content_mutation_predecesso_predecessor_baseline_sha38_not_null NOT NULL,
++    origin_workspace_id uuid NOT NULL,
++    origin_library_id uuid NOT NULL,
++    CONSTRAINT content_mutation_predecessor_audit_certificate_check CHECK ((predecessor_baseline_sha384 = decode('bc9ee0ed6d3b14c32ced3759377f9323d7944e2e18cebb09f8e841dfaa9a20b123bd3532654b8d4edba8efaf2e4768bb'::text, 'hex'::text))),
++    CONSTRAINT content_mutation_predecessor_audit_identity_check CHECK ((request_identity IS NULL)),
++    CONSTRAINT content_mutation_predecessor_audit_terminal_check CHECK ((mutation_state = ANY (ARRAY['applied'::public.content_mutation_state, 'failed'::public.content_mutation_state, 'conflicted'::public.content_mutation_state, 'canceled'::public.content_mutation_state])))
++);
++
++
++--
++-- Name: content_mutation_reference; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.content_mutation_reference (
++    id uuid NOT NULL,
++    workspace_id uuid NOT NULL,
++    library_id uuid NOT NULL,
++    request_surface public.surface_kind NOT NULL,
++    idempotency_scope text,
++    idempotency_key text,
++    reservation_principal_id uuid,
++    CONSTRAINT content_mutation_reference_reservable_check CHECK (((idempotency_key IS NULL) OR (idempotency_scope IS NOT NULL) OR (reservation_principal_id IS NOT NULL)))
++);
++
++
+@@ 2183 15 0
+---
+--- Name: iam_session; Type: TABLE; Schema: public; Owner: -
+---
+-
+-CREATE TABLE public.iam_session (
+-    id uuid DEFAULT uuidv7() NOT NULL,
+-    principal_id uuid NOT NULL,
+-    session_secret_hash text NOT NULL,
+-    issued_at timestamp with time zone DEFAULT now() NOT NULL,
+-    expires_at timestamp with time zone NOT NULL,
+-    revoked_at timestamp with time zone,
+-    last_seen_at timestamp with time zone DEFAULT now() NOT NULL
+-);
+-
+-
+@@ 2210 2 2
+-    CONSTRAINT iam_service_identity_provisioning_authority_check CHECK (((provisioning_authority IS NULL) OR (provisioning_authority = 'integration'::text))),
+-    CONSTRAINT iam_service_identity_oidc_owner_check CHECK (((owner_auth_provider_kind ~~ 'oidc:%'::text) AND (btrim(owner_external_subject) <> ''::text)))
++    CONSTRAINT iam_service_identity_oidc_owner_check CHECK (((owner_auth_provider_kind ~~ 'oidc:%'::text) AND (btrim(owner_external_subject) <> ''::text))),
++    CONSTRAINT iam_service_identity_provisioning_authority_check CHECK (((provisioning_authority IS NULL) OR (provisioning_authority = 'integration'::text)))
+@@ 2221 2 2
+-    service_identity_principal_id uuid NOT NULL,
+-    owner_auth_provider_kind text NOT NULL,
++    service_identity_principal_id uuid CONSTRAINT iam_service_identity_operat_service_identity_principal_not_null NOT NULL,
++    owner_auth_provider_kind text CONSTRAINT iam_service_identity_operatio_owner_auth_provider_kind_not_null NOT NULL,
+@@ 2232 1 1
+-    CONSTRAINT iam_service_identity_operation_credential_check CHECK (((operation_kind = 'revoke'::text) AND (credential_secret_version IS NULL) AND (encrypted_credential IS NULL) AND (superseded_at IS NULL)) OR ((operation_kind = ANY (ARRAY['create'::text, 'rotate'::text])) AND (credential_secret_version IS NOT NULL) AND (((encrypted_credential IS NOT NULL) AND (superseded_at IS NULL)) OR ((encrypted_credential IS NULL) AND (superseded_at IS NOT NULL))))),
++    CONSTRAINT iam_service_identity_operation_credential_check CHECK ((((operation_kind = 'revoke'::text) AND (credential_secret_version IS NULL) AND (encrypted_credential IS NULL) AND (superseded_at IS NULL)) OR ((operation_kind = ANY (ARRAY['create'::text, 'rotate'::text])) AND (credential_secret_version IS NOT NULL) AND (((encrypted_credential IS NOT NULL) AND (superseded_at IS NULL)) OR ((encrypted_credential IS NULL) AND (superseded_at IS NOT NULL)))))),
+@@ 2239 0 15
++--
++-- Name: iam_session; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.iam_session (
++    id uuid DEFAULT uuidv7() NOT NULL,
++    principal_id uuid NOT NULL,
++    session_secret_hash text NOT NULL,
++    issued_at timestamp with time zone DEFAULT now() NOT NULL,
++    expires_at timestamp with time zone NOT NULL,
++    revoked_at timestamp with time zone,
++    last_seen_at timestamp with time zone DEFAULT now() NOT NULL
++);
++
++
+@@ 2825 43 0
+---
+--- Name: knowledge_revision; Type: TABLE; Schema: public; Owner: -
+---
+-
+-CREATE TABLE public.knowledge_revision (
+-    revision_id uuid NOT NULL,
+-    workspace_id uuid NOT NULL,
+-    library_id uuid NOT NULL,
+-    document_id uuid NOT NULL,
+-    revision_number bigint NOT NULL,
+-    revision_state text NOT NULL,
+-    revision_kind text NOT NULL,
+-    storage_ref text,
+-    source_uri text,
+-    document_hint text,
+-    mime_type text NOT NULL,
+-    checksum text NOT NULL,
+-    title text,
+-    byte_size bigint NOT NULL,
+-    normalized_text text,
+-    text_checksum text,
+-    image_checksum text,
+-    text_state text NOT NULL,
+-    vector_state text NOT NULL,
+-    graph_state text NOT NULL,
+-    text_readable_at timestamp with time zone,
+-    vector_ready_at timestamp with time zone,
+-    graph_ready_at timestamp with time zone,
+-    superseded_by_revision_id uuid,
+-    created_at timestamp with time zone NOT NULL,
+-    CONSTRAINT knowledge_revision_graph_state_canonical_check CHECK ((graph_state = ANY (ARRAY['accepted'::text, 'processing'::text, 'ready'::text, 'graph_degraded'::text, 'failed'::text]))),
+-    CONSTRAINT knowledge_revision_text_state_canonical_check CHECK ((text_state = ANY (ARRAY['accepted'::text, 'extracting_text'::text, 'text_readable'::text, 'failed'::text]))),
+-    CONSTRAINT knowledge_revision_vector_state_canonical_check CHECK ((vector_state = ANY (ARRAY['accepted'::text, 'processing'::text, 'ready'::text, 'failed'::text])))
+-);
+-
+-
+---
+--- Name: TABLE knowledge_revision; Type: COMMENT; Schema: public; Owner: -
+---
+-
+-COMMENT ON TABLE public.knowledge_revision IS 'Replaces Arango collection knowledge_revision and collapses knowledge_document_revision_edge into document_id.';
+-
+-
+@@ 3243 5 1
+-    CONSTRAINT chk_runtime_execution_lifecycle_completion CHECK (
+-        ((lifecycle_state = ANY (ARRAY['accepted'::public.runtime_lifecycle_state, 'running'::public.runtime_lifecycle_state])) AND completed_at IS NULL)
+-        OR
+-        ((lifecycle_state = ANY (ARRAY['completed'::public.runtime_lifecycle_state, 'recovered'::public.runtime_lifecycle_state, 'failed'::public.runtime_lifecycle_state, 'canceled'::public.runtime_lifecycle_state])) AND completed_at IS NOT NULL)
+-    )
++    CONSTRAINT chk_runtime_execution_lifecycle_completion CHECK ((((lifecycle_state = ANY (ARRAY['accepted'::public.runtime_lifecycle_state, 'running'::public.runtime_lifecycle_state])) AND (completed_at IS NULL)) OR ((lifecycle_state = ANY (ARRAY['completed'::public.runtime_lifecycle_state, 'recovered'::public.runtime_lifecycle_state, 'failed'::public.runtime_lifecycle_state, 'canceled'::public.runtime_lifecycle_state])) AND (completed_at IS NOT NULL))))
+@@ 3794 0 8
++--
++-- Name: ai_account ai_account_id_provider_catalog_id_key; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.ai_account
++    ADD CONSTRAINT ai_account_id_provider_catalog_id_key UNIQUE (id, provider_catalog_id);
++
++
+@@ 3818 8 0
+---
+--- Name: ai_model_catalog ai_model_catalog_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.ai_model_catalog
+-    ADD CONSTRAINT ai_model_catalog_pkey PRIMARY KEY (id);
+-
+-
+@@ 3834 0 8
++--
++-- Name: ai_model_catalog ai_model_catalog_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.ai_model_catalog
++    ADD CONSTRAINT ai_model_catalog_pkey PRIMARY KEY (id);
++
++
+@@ 3842 3 0
+-
+-
+-
+@@ 3869 8 0
+---
+--- Name: ai_account ai_account_id_provider_catalog_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.ai_account
+-    ADD CONSTRAINT ai_account_id_provider_catalog_id_key UNIQUE (id, provider_catalog_id);
+-
+-
+@@ 4029 0 8
++--
++-- Name: content_mutation_item content_mutation_item_id_document_key; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_mutation_item
++    ADD CONSTRAINT content_mutation_item_id_document_key UNIQUE (id, document_id);
++
++
+@@ 4037 0 8
++--
++-- Name: content_mutation_item content_mutation_item_published_lineage_key; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_mutation_item
++    ADD CONSTRAINT content_mutation_item_published_lineage_key UNIQUE (id, document_id, result_revision_id);
++
++
+@@ 4045 0 24
++--
++-- Name: content_mutation_predecessor_audit content_mutation_predecessor_audit_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_mutation_predecessor_audit
++    ADD CONSTRAINT content_mutation_predecessor_audit_pkey PRIMARY KEY (id);
++
++
++--
++-- Name: content_mutation_reference content_mutation_reference_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_mutation_reference
++    ADD CONSTRAINT content_mutation_reference_pkey PRIMARY KEY (id);
++
++
++--
++-- Name: content_mutation_reference content_mutation_reference_scope_key; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_mutation_reference
++    ADD CONSTRAINT content_mutation_reference_scope_key UNIQUE (id, workspace_id, library_id);
++
++
+@@ 4077 0 16
++--
++-- Name: content_visibility_intent content_visibility_intent_document_key; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_visibility_intent
++    ADD CONSTRAINT content_visibility_intent_document_key UNIQUE (mutation_item_id, document_id);
++
++
++--
++-- Name: content_visibility_intent content_visibility_intent_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_visibility_intent
++    ADD CONSTRAINT content_visibility_intent_pkey PRIMARY KEY (mutation_item_id);
++
++
+@@ 4198 1 1
+--- Name: iam_session iam_session_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++-- Name: iam_service_identity_operation iam_service_identity_operation_owner_idempotency_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+@@ 4201 2 10
+-ALTER TABLE ONLY public.iam_session
+-    ADD CONSTRAINT iam_session_pkey PRIMARY KEY (id);
++ALTER TABLE ONLY public.iam_service_identity_operation
++    ADD CONSTRAINT iam_service_identity_operation_owner_idempotency_key_key UNIQUE (owner_auth_provider_kind, owner_external_subject, idempotency_key);
++
++
++--
++-- Name: iam_service_identity_operation iam_service_identity_operation_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.iam_service_identity_operation
++    ADD CONSTRAINT iam_service_identity_operation_pkey PRIMARY KEY (id);
+@@ 4222 1 1
+--- Name: iam_service_identity_operation iam_service_identity_operation_owner_idempotency_key_key; Type: CONSTRAINT; Schema: public; Owner: -
++-- Name: iam_session iam_session_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+@@ 4225 10 2
+-ALTER TABLE ONLY public.iam_service_identity_operation
+-    ADD CONSTRAINT iam_service_identity_operation_owner_idempotency_key_key UNIQUE (owner_auth_provider_kind, owner_external_subject, idempotency_key);
+-
+-
+---
+--- Name: iam_service_identity_operation iam_service_identity_operation_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.iam_service_identity_operation
+-    ADD CONSTRAINT iam_service_identity_operation_pkey PRIMARY KEY (id);
++ALTER TABLE ONLY public.iam_session
++    ADD CONSTRAINT iam_session_pkey PRIMARY KEY (id);
+@@ 4856 14 0
+---
+--- Name: ai_binding_model_provider_idx; Type: INDEX; Schema: public; Owner: -
+---
+-
+-CREATE INDEX ai_binding_model_provider_idx ON public.ai_binding USING btree (model_catalog_id, provider_catalog_id);
+-
+-
+---
+--- Name: ai_binding_model_purpose_idx; Type: INDEX; Schema: public; Owner: -
+---
+-
+-CREATE INDEX ai_binding_model_purpose_idx ON public.ai_binding USING btree (model_catalog_id, binding_purpose);
+-
+-
+@@ 4884 0 14
++--
++-- Name: ai_binding_model_provider_idx; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX ai_binding_model_provider_idx ON public.ai_binding USING btree (model_catalog_id, provider_catalog_id);
++
++
++--
++-- Name: ai_binding_model_purpose_idx; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX ai_binding_model_purpose_idx ON public.ai_binding USING btree (model_catalog_id, binding_purpose);
++
++
+@@ 4905 0 7
++--
++-- Name: content_mutation_item_document_result_idx; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX content_mutation_item_document_result_idx ON public.content_mutation_item USING btree (document_id, result_revision_id);
++
++
+@@ 4947 9 0
+-
+-
+-
+-
+-
+-
+-
+-
+-
+@@ 5075 0 7
++--
++-- Name: idx_catalog_library_provisioning_owner; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX idx_catalog_library_provisioning_owner ON public.catalog_library USING btree (provisioned_by_principal_id, workspace_id) WHERE (provisioned_by_principal_id IS NOT NULL);
++
++
+@@ 5082 0 7
++--
++-- Name: idx_catalog_workspace_provisioning_owner; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX idx_catalog_workspace_provisioning_owner ON public.catalog_workspace USING btree (provisioned_by_principal_id) WHERE (provisioned_by_principal_id IS NOT NULL);
++
++
+@@ 5142 1 1
+-CREATE UNIQUE INDEX idx_content_mutation_idempotency ON public.content_mutation USING btree (requested_by_principal_id, request_surface, idempotency_key) WHERE (idempotency_key IS NOT NULL);
++CREATE UNIQUE INDEX idx_content_mutation_idempotency ON public.content_mutation_reference USING btree (reservation_principal_id, request_surface, idempotency_key) WHERE (idempotency_key IS NOT NULL);
+@@ 5170 1 1
+-CREATE UNIQUE INDEX idx_content_mutation_scoped_idempotency ON public.content_mutation USING btree (idempotency_scope, request_surface, idempotency_key) WHERE ((idempotency_scope IS NOT NULL) AND (idempotency_key IS NOT NULL));
++CREATE UNIQUE INDEX idx_content_mutation_scoped_idempotency ON public.content_mutation_reference USING btree (idempotency_scope, request_surface, idempotency_key) WHERE ((idempotency_scope IS NOT NULL) AND (idempotency_key IS NOT NULL));
+@@ 5299 0 7
++--
++-- Name: idx_iam_grant_principal_resource; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX idx_iam_grant_principal_resource ON public.iam_grant USING btree (principal_id, resource_kind, resource_id);
++
++
+@@ 5312 0 5
++
++--
++-- Name: idx_iam_service_identity_provisioning_authority; Type: INDEX; Schema: public; Owner: -
++--
++
+@@ 5314 11 0
+-CREATE INDEX idx_catalog_workspace_provisioning_owner ON public.catalog_workspace USING btree (provisioned_by_principal_id) WHERE (provisioned_by_principal_id IS NOT NULL);
+-
+-CREATE INDEX idx_catalog_library_provisioning_owner ON public.catalog_library USING btree (provisioned_by_principal_id, workspace_id) WHERE (provisioned_by_principal_id IS NOT NULL);
+-
+-
+---
+--- Name: idx_iam_grant_principal_resource; Type: INDEX; Schema: public; Owner: -
+---
+-
+-CREATE INDEX idx_iam_grant_principal_resource ON public.iam_grant USING btree (principal_id, resource_kind, resource_id);
+-
+@@ 5452 7 0
+---
+--- Name: idx_knowledge_evidence_chunk_fk; Type: INDEX; Schema: public; Owner: -
+---
+-
+-CREATE INDEX idx_knowledge_evidence_chunk_fk ON public.knowledge_evidence USING btree (chunk_id) WHERE (chunk_id IS NOT NULL);
+-
+-
+@@ 5466 0 7
++--
++-- Name: idx_knowledge_evidence_chunk_fk; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX idx_knowledge_evidence_chunk_fk ON public.knowledge_evidence USING btree (chunk_id) WHERE (chunk_id IS NOT NULL);
++
++
+@@ 6103 0 7
++--
++-- Name: knowledge_chunk_content_text_lower_trgm; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX knowledge_chunk_content_text_lower_trgm ON public.knowledge_chunk USING gin (lower(content_text) public.gin_trgm_ops);
++
++
+@@ 6124 0 7
++--
++-- Name: knowledge_chunk_library_lower_text_trgm; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX knowledge_chunk_library_lower_text_trgm ON public.knowledge_chunk USING gin (library_id, (((((lower(normalized_text) || chr(1)) || lower(content_text)) || chr(1)) || lower(COALESCE(window_text, ''::text)))) public.gin_trgm_ops);
++
++
+@@ 6131 6 0
+---
+--- Name: knowledge_chunk_normalized_text_trgm; Type: INDEX; Schema: public; Owner: -
+---
+-
+-CREATE INDEX knowledge_chunk_normalized_text_trgm ON public.knowledge_chunk USING gin (normalized_text public.gin_trgm_ops);
+-
+@@ 6143 5 0
+---
+--- Name: knowledge_chunk_content_text_lower_trgm; Type: INDEX; Schema: public; Owner: -
+---
+-
+-CREATE INDEX knowledge_chunk_content_text_lower_trgm ON public.knowledge_chunk USING gin (lower(content_text) public.gin_trgm_ops);
+@@ 6150 1 1
+--- Name: knowledge_chunk_window_text_lower_trgm; Type: INDEX; Schema: public; Owner: -
++-- Name: knowledge_chunk_normalized_text_trgm; Type: INDEX; Schema: public; Owner: -
+@@ 6153 8 1
+-CREATE INDEX knowledge_chunk_window_text_lower_trgm ON public.knowledge_chunk USING gin (lower(COALESCE(window_text, ''::text)) public.gin_trgm_ops);
+-
+-
+---
+--- Name: knowledge_chunk_library_lower_text_trgm; Type: INDEX; Schema: public; Owner: -
+---
+-
+-CREATE INDEX knowledge_chunk_library_lower_text_trgm ON public.knowledge_chunk USING gin (library_id, ((lower(normalized_text) || chr(1) || lower(content_text) || chr(1) || lower(COALESCE(window_text, ''::text)))) public.gin_trgm_ops);
++CREATE INDEX knowledge_chunk_normalized_text_trgm ON public.knowledge_chunk USING gin (normalized_text public.gin_trgm_ops);
+@@ 6184 0 7
++--
++-- Name: knowledge_chunk_window_text_lower_trgm; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX knowledge_chunk_window_text_lower_trgm ON public.knowledge_chunk USING gin (lower(COALESCE(window_text, ''::text)) public.gin_trgm_ops);
++
++
+@@ 6485 9 3
+-CREATE FUNCTION public.initialize_readable_projection_version() RETURNS trigger
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-begin
+-    new.readable_projection_version := new.source_truth_version;
+-    return new;
+-end
+-$$;
++--
++-- Name: content_document_head content_document_head_mutation_lineage; Type: TRIGGER; Schema: public; Owner: -
++--
+@@ 6495 323 1
+-
+-CREATE FUNCTION public.carry_readable_projection_version() RETURNS trigger
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-begin
+-    if new.source_truth_version is distinct from old.source_truth_version
+-       and new.readable_projection_version is not distinct from old.readable_projection_version
+-       and old.readable_projection_version is not distinct from old.source_truth_version then
+-        new.readable_projection_version := new.source_truth_version;
+-    end if;
+-    return new;
+-end
+-$$;
+-
+-
+-CREATE FUNCTION public.invalidate_library_readable_projection(target_library_id uuid) RETURNS void
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-begin
+-    update public.catalog_library
+-    set readable_projection_version = null
+-    where id = target_library_id;
+-end
+-$$;
+-
+-
+-CREATE FUNCTION public.refresh_library_readable_projection_version(target_library_id uuid) RETURNS bigint
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-declare
+-    refreshed_version bigint;
+-begin
+-    update public.catalog_library as library
+-    set readable_projection_version = case
+-        when not exists (
+-            select 1
+-            from public.ingest_job as job
+-            where job.library_id = target_library_id
+-              and job.queue_state in ('queued', 'leased', 'paused')
+-        )
+-        and not exists (
+-            select 1
+-            from public.content_document as stored_document
+-            left join public.content_document_head as stored_head
+-              on stored_head.document_id = stored_document.id
+-            left join public.knowledge_document as projected_document
+-              on projected_document.document_id = stored_document.id
+-             and projected_document.library_id = stored_document.library_id
+-            where stored_document.library_id = target_library_id
+-              and stored_document.document_state = 'active'
+-              and stored_document.deleted_at is null
+-              and (
+-                    stored_head.document_id is null
+-                 or stored_head.active_revision_id is distinct from stored_head.readable_revision_id
+-                 or projected_document.document_id is null
+-                 or stored_document.workspace_id is distinct from projected_document.workspace_id
+-                 or stored_document.external_key is distinct from projected_document.external_key
+-                 or stored_document.parent_document_id is distinct from projected_document.parent_document_id
+-                 or stored_document.document_role::text is distinct from projected_document.document_role
+-                 or stored_head.active_revision_id is distinct from projected_document.active_revision_id
+-                 or stored_head.readable_revision_id is distinct from projected_document.readable_revision_id
+-                 or projected_document.document_state is distinct from 'active'
+-                 or projected_document.deleted_at is not null
+-              )
+-        )
+-        and not exists (
+-            select 1
+-            from public.knowledge_document as projected_document
+-            left join public.content_document as stored_document
+-              on stored_document.id = projected_document.document_id
+-             and stored_document.library_id = projected_document.library_id
+-            where projected_document.library_id = target_library_id
+-              and projected_document.document_state = 'active'
+-              and projected_document.deleted_at is null
+-              and (
+-                    stored_document.id is null
+-                 or stored_document.document_state is distinct from 'active'
+-                 or stored_document.deleted_at is not null
+-              )
+-        )
+-        and not exists (
+-            select 1
+-            from public.content_document as stored_document
+-            join public.content_document_head as stored_head
+-              on stored_head.document_id = stored_document.id
+-            join public.content_revision as stored_revision
+-              on stored_revision.id = stored_head.readable_revision_id
+-            left join public.knowledge_revision as projected_revision
+-              on projected_revision.revision_id = stored_revision.id
+-             and projected_revision.library_id = stored_revision.library_id
+-            where stored_document.library_id = target_library_id
+-              and stored_document.document_state = 'active'
+-              and stored_document.deleted_at is null
+-              and (
+-                    projected_revision.revision_id is null
+-                 or stored_revision.document_id is distinct from projected_revision.document_id
+-                 or stored_revision.workspace_id is distinct from projected_revision.workspace_id
+-                 or stored_revision.revision_number::bigint is distinct from projected_revision.revision_number
+-                 or stored_revision.content_source_kind::text is distinct from projected_revision.revision_kind
+-                 or stored_revision.source_uri is distinct from projected_revision.source_uri
+-                 or stored_revision.document_hint is distinct from projected_revision.document_hint
+-                 or stored_revision.mime_type is distinct from projected_revision.mime_type
+-                 or stored_revision.checksum is distinct from projected_revision.checksum
+-                 or stored_revision.title is distinct from projected_revision.title
+-                 or stored_revision.byte_size is distinct from projected_revision.byte_size
+-              )
+-        )
+-        then library.source_truth_version
+-        else null
+-    end
+-    where library.id = target_library_id
+-    returning library.readable_projection_version into refreshed_version;
+-
+-    return refreshed_version;
+-end
+-$$;
+-
+-
+-CREATE FUNCTION public.maintain_projection_version_from_content_document() RETURNS trigger
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-declare
+-    target_library_id uuid;
+-begin
+-    if tg_op = 'UPDATE'
+-       and new.workspace_id is not distinct from old.workspace_id
+-       and new.library_id is not distinct from old.library_id
+-       and new.external_key is not distinct from old.external_key
+-       and new.document_state is not distinct from old.document_state
+-       and new.deleted_at is not distinct from old.deleted_at
+-       and new.parent_document_id is not distinct from old.parent_document_id
+-       and new.document_role is not distinct from old.document_role then
+-        return new;
+-    end if;
+-
+-    target_library_id := case when tg_op = 'DELETE' then old.library_id else new.library_id end;
+-    perform public.invalidate_library_readable_projection(target_library_id);
+-    perform public.refresh_library_readable_projection_version(target_library_id);
+-    if tg_op = 'DELETE' then
+-        return old;
+-    end if;
+-    return new;
+-end
+-$$;
+-
+-
+-CREATE FUNCTION public.maintain_projection_version_from_content_head() RETURNS trigger
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-declare
+-    target_document_id uuid;
+-    target_library_id uuid;
+-begin
+-    if tg_op = 'UPDATE'
+-       and new.active_revision_id is not distinct from old.active_revision_id
+-       and new.readable_revision_id is not distinct from old.readable_revision_id then
+-        return new;
+-    end if;
+-
+-    target_document_id := case when tg_op = 'DELETE' then old.document_id else new.document_id end;
+-    select document.library_id
+-    into target_library_id
+-    from public.content_document as document
+-    where document.id = target_document_id;
+-
+-    if target_library_id is not null then
+-        perform public.invalidate_library_readable_projection(target_library_id);
+-        perform public.refresh_library_readable_projection_version(target_library_id);
+-    end if;
+-    if tg_op = 'DELETE' then
+-        return old;
+-    end if;
+-    return new;
+-end
+-$$;
+-
+-
+-CREATE FUNCTION public.maintain_projection_version_from_content_revision() RETURNS trigger
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-declare
+-    target_revision_id uuid;
+-    target_library_id uuid;
+-begin
+-    if tg_op = 'UPDATE'
+-       and new.document_id is not distinct from old.document_id
+-       and new.workspace_id is not distinct from old.workspace_id
+-       and new.library_id is not distinct from old.library_id
+-       and new.revision_number is not distinct from old.revision_number
+-       and new.content_source_kind is not distinct from old.content_source_kind
+-       and new.source_uri is not distinct from old.source_uri
+-       and new.document_hint is not distinct from old.document_hint
+-       and new.mime_type is not distinct from old.mime_type
+-       and new.checksum is not distinct from old.checksum
+-       and new.title is not distinct from old.title
+-       and new.byte_size is not distinct from old.byte_size then
+-        return new;
+-    end if;
+-
+-    target_revision_id := case when tg_op = 'DELETE' then old.id else new.id end;
+-    target_library_id := case when tg_op = 'DELETE' then old.library_id else new.library_id end;
+-    if exists (
+-        select 1
+-        from public.content_document_head as head
+-        where head.active_revision_id = target_revision_id
+-           or head.readable_revision_id = target_revision_id
+-    ) then
+-        perform public.invalidate_library_readable_projection(target_library_id);
+-        perform public.refresh_library_readable_projection_version(target_library_id);
+-    end if;
+-    if tg_op = 'DELETE' then
+-        return old;
+-    end if;
+-    return new;
+-end
+-$$;
+-
+-
+-CREATE FUNCTION public.maintain_projection_version_from_knowledge_document() RETURNS trigger
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-declare
+-    target_library_id uuid;
+-begin
+-    if tg_op = 'UPDATE'
+-       and new.workspace_id is not distinct from old.workspace_id
+-       and new.library_id is not distinct from old.library_id
+-       and new.external_key is not distinct from old.external_key
+-       and new.document_state is not distinct from old.document_state
+-       and new.active_revision_id is not distinct from old.active_revision_id
+-       and new.readable_revision_id is not distinct from old.readable_revision_id
+-       and new.deleted_at is not distinct from old.deleted_at
+-       and new.parent_document_id is not distinct from old.parent_document_id
+-       and new.document_role is not distinct from old.document_role then
+-        return new;
+-    end if;
+-
+-    target_library_id := case when tg_op = 'DELETE' then old.library_id else new.library_id end;
+-    perform public.invalidate_library_readable_projection(target_library_id);
+-    perform public.refresh_library_readable_projection_version(target_library_id);
+-    if tg_op = 'DELETE' then
+-        return old;
+-    end if;
+-    return new;
+-end
+-$$;
+-
+-
+-CREATE FUNCTION public.maintain_projection_version_from_knowledge_revision() RETURNS trigger
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-declare
+-    target_revision_id uuid;
+-    target_library_id uuid;
+-begin
+-    if tg_op = 'UPDATE'
+-       and new.document_id is not distinct from old.document_id
+-       and new.workspace_id is not distinct from old.workspace_id
+-       and new.library_id is not distinct from old.library_id
+-       and new.revision_number is not distinct from old.revision_number
+-       and new.revision_kind is not distinct from old.revision_kind
+-       and new.source_uri is not distinct from old.source_uri
+-       and new.document_hint is not distinct from old.document_hint
+-       and new.mime_type is not distinct from old.mime_type
+-       and new.checksum is not distinct from old.checksum
+-       and new.title is not distinct from old.title
+-       and new.byte_size is not distinct from old.byte_size then
+-        return new;
+-    end if;
+-
+-    target_revision_id := case when tg_op = 'DELETE' then old.revision_id else new.revision_id end;
+-    target_library_id := case when tg_op = 'DELETE' then old.library_id else new.library_id end;
+-    if exists (
+-        select 1
+-        from public.knowledge_document as document
+-        where document.library_id = target_library_id
+-          and (
+-                document.active_revision_id = target_revision_id
+-             or document.readable_revision_id = target_revision_id
+-          )
+-    ) then
+-        perform public.invalidate_library_readable_projection(target_library_id);
+-        perform public.refresh_library_readable_projection_version(target_library_id);
+-    end if;
+-    if tg_op = 'DELETE' then
+-        return old;
+-    end if;
+-    return new;
+-end
+-$$;
+-
+-
+-CREATE FUNCTION public.maintain_projection_version_from_ingest_job() RETURNS trigger
+-    LANGUAGE plpgsql
+-    SET search_path TO 'pg_catalog', 'public'
+-    AS $$
+-declare
+-    target_library_id uuid;
+-begin
+-    if tg_op = 'UPDATE' and new.queue_state is not distinct from old.queue_state then
+-        return new;
+-    end if;
+-
+-    target_library_id := case when tg_op = 'DELETE' then old.library_id else new.library_id end;
+-    perform public.invalidate_library_readable_projection(target_library_id);
+-    perform public.refresh_library_readable_projection_version(target_library_id);
+-    if tg_op = 'DELETE' then
+-        return old;
+-    end if;
+-    return new;
+-end
+-$$;
+-
+-
+-CREATE TRIGGER trg_catalog_library_initialize_readable_projection_version BEFORE INSERT ON public.catalog_library FOR EACH ROW EXECUTE FUNCTION public.initialize_readable_projection_version();
++CREATE CONSTRAINT TRIGGER content_document_head_mutation_lineage AFTER INSERT OR UPDATE ON public.content_document_head DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.verify_content_mutation_lineage();
+@@ 6821 1 1
+--- Name: catalog_library trg_catalog_library_provisioning_owner_immutable; Type: TRIGGER; Schema: public; Owner: -
++-- Name: content_document content_document_scope_immutable; Type: TRIGGER; Schema: public; Owner: -
+@@ 6824 1 1
+-CREATE TRIGGER trg_catalog_library_provisioning_owner_immutable BEFORE UPDATE OF provisioned_by_principal_id ON public.catalog_library FOR EACH ROW EXECUTE FUNCTION public.prevent_catalog_provisioning_owner_change();
++CREATE TRIGGER content_document_scope_immutable BEFORE UPDATE ON public.content_document FOR EACH ROW EXECUTE FUNCTION public.preserve_content_lineage_owner();
+@@ 6827 1 5
+-CREATE TRIGGER trg_catalog_library_carry_readable_projection_version BEFORE UPDATE OF source_truth_version ON public.catalog_library FOR EACH ROW EXECUTE FUNCTION public.carry_readable_projection_version();
++--
++-- Name: content_mutation_item content_mutation_item_lineage; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE CONSTRAINT TRIGGER content_mutation_item_lineage AFTER INSERT OR UPDATE ON public.content_mutation_item DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.verify_content_mutation_lineage();
+@@ 6830 1 5
+-CREATE TRIGGER trg_content_document_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.content_document FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_content_document();
++--
++-- Name: content_mutation_item content_mutation_item_owner_immutable; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER content_mutation_item_owner_immutable BEFORE UPDATE ON public.content_mutation_item FOR EACH ROW EXECUTE FUNCTION public.preserve_content_lineage_owner();
+@@ 6833 1 5
+-CREATE TRIGGER trg_content_document_head_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.content_document_head FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_content_head();
++--
++-- Name: content_mutation_predecessor_audit content_mutation_predecessor_audit_immutable; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER content_mutation_predecessor_audit_immutable BEFORE DELETE OR UPDATE ON public.content_mutation_predecessor_audit FOR EACH ROW EXECUTE FUNCTION public.preserve_content_mutation_reference();
+@@ 6836 1 5
+-CREATE TRIGGER trg_content_revision_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.content_revision FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_content_revision();
++--
++-- Name: content_mutation_predecessor_audit content_mutation_predecessor_audit_representation; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE CONSTRAINT TRIGGER content_mutation_predecessor_audit_representation AFTER INSERT OR DELETE OR UPDATE ON public.content_mutation_predecessor_audit DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.verify_content_mutation_representation();
+@@ 6839 1 5
+-CREATE TRIGGER trg_knowledge_document_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.knowledge_document FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_knowledge_document();
++--
++-- Name: content_mutation_reference content_mutation_reference_immutable; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER content_mutation_reference_immutable BEFORE UPDATE ON public.content_mutation_reference FOR EACH ROW EXECUTE FUNCTION public.preserve_content_mutation_reference();
+@@ 6842 1 5
+-CREATE TRIGGER trg_knowledge_revision_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.knowledge_revision FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_knowledge_revision();
++--
++-- Name: content_mutation_reference content_mutation_reference_representation; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE CONSTRAINT TRIGGER content_mutation_reference_representation AFTER INSERT ON public.content_mutation_reference DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.verify_content_mutation_representation();
+@@ 6845 1 19
+-CREATE TRIGGER trg_ingest_job_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.ingest_job FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_ingest_job();
++--
++-- Name: content_mutation content_mutation_representation; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE CONSTRAINT TRIGGER content_mutation_representation AFTER INSERT OR DELETE OR UPDATE ON public.content_mutation DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.verify_content_mutation_representation();
++
++
++--
++-- Name: content_mutation content_mutation_request_identity_immutable; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER content_mutation_request_identity_immutable BEFORE INSERT OR UPDATE ON public.content_mutation FOR EACH ROW EXECUTE FUNCTION public.preserve_content_request_identity();
++
++
++--
++-- Name: ingest_job ingest_job_mutation_lineage; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE CONSTRAINT TRIGGER ingest_job_mutation_lineage AFTER INSERT OR UPDATE ON public.ingest_job DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.verify_content_mutation_lineage();
+@@ 6862 7 0
+---
+--- Name: ai_account trg_ai_account_update_source_generations; Type: TRIGGER; Schema: public; Owner: -
+---
+-
+-CREATE TRIGGER trg_ai_account_update_source_generations AFTER UPDATE ON public.ai_account REFERENCING OLD TABLE AS old_accounts NEW TABLE AS new_accounts FOR EACH STATEMENT EXECUTE FUNCTION public.invalidate_ai_account_update_source_generations();
+-
+-
+@@ 6876 0 7
++--
++-- Name: ai_account trg_ai_account_update_source_generations; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER trg_ai_account_update_source_generations AFTER UPDATE ON public.ai_account REFERENCING OLD TABLE AS old_accounts NEW TABLE AS new_accounts FOR EACH STATEMENT EXECUTE FUNCTION public.invalidate_ai_account_update_source_generations();
++
++
+@@ 6960 0 21
++--
++-- Name: catalog_library trg_catalog_library_carry_readable_projection_version; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER trg_catalog_library_carry_readable_projection_version BEFORE UPDATE OF source_truth_version ON public.catalog_library FOR EACH ROW EXECUTE FUNCTION public.carry_readable_projection_version();
++
++
++--
++-- Name: catalog_library trg_catalog_library_initialize_readable_projection_version; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER trg_catalog_library_initialize_readable_projection_version BEFORE INSERT ON public.catalog_library FOR EACH ROW EXECUTE FUNCTION public.initialize_readable_projection_version();
++
++
++--
++-- Name: catalog_library trg_catalog_library_provisioning_owner_immutable; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER trg_catalog_library_provisioning_owner_immutable BEFORE UPDATE OF provisioned_by_principal_id ON public.catalog_library FOR EACH ROW EXECUTE FUNCTION public.prevent_catalog_provisioning_owner_change();
++
++
+@@ 6974 0 42
++--
++-- Name: content_document_head trg_content_document_head_readable_projection_version; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER trg_content_document_head_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.content_document_head FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_content_head();
++
++
++--
++-- Name: content_document trg_content_document_readable_projection_version; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER trg_content_document_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.content_document FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_content_document();
++
++
++--
++-- Name: content_revision trg_content_revision_readable_projection_version; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER trg_content_revision_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.content_revision FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_content_revision();
++
++
++--
++-- Name: ingest_job trg_ingest_job_readable_projection_version; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER trg_ingest_job_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.ingest_job FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_ingest_job();
++
++
++--
++-- Name: knowledge_document trg_knowledge_document_readable_projection_version; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER trg_knowledge_document_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.knowledge_document FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_knowledge_document();
++
++
++--
++-- Name: knowledge_revision trg_knowledge_revision_readable_projection_version; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER trg_knowledge_revision_readable_projection_version AFTER INSERT OR DELETE OR UPDATE ON public.knowledge_revision FOR EACH ROW EXECUTE FUNCTION public.maintain_projection_version_from_knowledge_revision();
++
++
+@@ 7026 8 0
+---
+--- Name: ai_binding ai_binding_model_purpose_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.ai_binding
+-    ADD CONSTRAINT ai_binding_model_purpose_fkey FOREIGN KEY (model_catalog_id, binding_purpose) REFERENCES public.ai_model_binding_purpose(model_catalog_id, binding_purpose) ON DELETE RESTRICT;
+-
+-
+@@ 7042 0 8
++--
++-- Name: ai_binding ai_binding_model_purpose_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.ai_binding
++    ADD CONSTRAINT ai_binding_model_purpose_fkey FOREIGN KEY (model_catalog_id, binding_purpose) REFERENCES public.ai_model_binding_purpose(model_catalog_id, binding_purpose) ON DELETE RESTRICT;
++
++
+@@ 7066 6 0
+-
+-
+-
+-
+-
+-
+@@ 7120 3 0
+-
+-
+-
+@@ 7288 1 1
+-    ADD CONSTRAINT content_document_head_latest_mutation_id_fkey FOREIGN KEY (latest_mutation_id) REFERENCES public.content_mutation(id) ON DELETE SET NULL;
++    ADD CONSTRAINT content_document_head_latest_mutation_id_fkey FOREIGN KEY (latest_mutation_id) REFERENCES public.content_mutation_reference(id) ON DELETE SET NULL;
+@@ 7299 0 6
++--
++-- Name: content_document_head content_document_head_readable_lineage_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++
++
+@@ 7307 0 8
++--
++-- Name: content_document_head content_document_head_visibility_intent_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_document_head
++    ADD CONSTRAINT content_document_head_visibility_intent_fkey FOREIGN KEY (visibility_intent_id, document_id) REFERENCES public.content_visibility_intent(mutation_item_id, document_id) DEFERRABLE INITIALLY DEFERRED;
++
++
+@@ 7336 1 1
+-    ADD CONSTRAINT content_mutation_item_mutation_id_fkey FOREIGN KEY (mutation_id) REFERENCES public.content_mutation(id) ON DELETE CASCADE;
++    ADD CONSTRAINT content_mutation_item_mutation_id_fkey FOREIGN KEY (mutation_id) REFERENCES public.content_mutation_reference(id) ON DELETE CASCADE;
+@@ 7348 1 17
+--- Name: content_mutation content_mutation_library_id_workspace_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++-- Name: content_mutation_item content_mutation_item_visibility_intent_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_mutation_item
++    ADD CONSTRAINT content_mutation_item_visibility_intent_fkey FOREIGN KEY (visibility_intent_id, document_id) REFERENCES public.content_visibility_intent(mutation_item_id, document_id) DEFERRABLE INITIALLY DEFERRED;
++
++
++--
++-- Name: content_mutation_predecessor_audit content_mutation_predecessor_audit_reference_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_mutation_predecessor_audit
++    ADD CONSTRAINT content_mutation_predecessor_audit_reference_fkey FOREIGN KEY (id, workspace_id, library_id) REFERENCES public.content_mutation_reference(id, workspace_id, library_id) ON DELETE CASCADE;
++
++
++--
++-- Name: content_mutation content_mutation_reference_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+@@ 7352 1 9
+-    ADD CONSTRAINT content_mutation_library_id_workspace_id_fkey FOREIGN KEY (library_id, workspace_id) REFERENCES public.catalog_library(id, workspace_id) ON DELETE CASCADE;
++    ADD CONSTRAINT content_mutation_reference_fkey FOREIGN KEY (id, workspace_id, library_id) REFERENCES public.content_mutation_reference(id, workspace_id, library_id) ON DELETE CASCADE;
++
++
++--
++-- Name: content_mutation_reference content_mutation_reference_library_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_mutation_reference
++    ADD CONSTRAINT content_mutation_reference_library_fkey FOREIGN KEY (library_id, workspace_id) REFERENCES public.catalog_library(id, workspace_id) ON DELETE CASCADE;
+@@ 7403 0 16
++--
++-- Name: content_visibility_intent content_visibility_intent_document_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_visibility_intent
++    ADD CONSTRAINT content_visibility_intent_document_fkey FOREIGN KEY (document_id) REFERENCES public.content_document(id) ON DELETE CASCADE;
++
++
++--
++-- Name: content_visibility_intent content_visibility_intent_item_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.content_visibility_intent
++    ADD CONSTRAINT content_visibility_intent_item_fkey FOREIGN KEY (mutation_item_id, document_id) REFERENCES public.content_mutation_item(id, document_id) ON DELETE CASCADE;
++
++
+@@ 7464 1 1
+-    ADD CONSTRAINT content_web_ingest_run_mutation_id_fkey FOREIGN KEY (mutation_id) REFERENCES public.content_mutation(id) ON DELETE CASCADE;
++    ADD CONSTRAINT content_web_ingest_run_mutation_id_fkey FOREIGN KEY (mutation_id, workspace_id, library_id) REFERENCES public.content_mutation_reference(id, workspace_id, library_id) ON DELETE CASCADE;
+@@ 7483 0 8
++--
++-- Name: entity_dedup_verification_cache entity_dedup_verification_cache_library_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.entity_dedup_verification_cache
++    ADD CONSTRAINT entity_dedup_verification_cache_library_id_fkey FOREIGN KEY (library_id) REFERENCES public.catalog_library(id) ON DELETE CASCADE;
++
++
+@@ 7587 8 0
+---
+--- Name: iam_session iam_session_principal_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.iam_session
+-    ADD CONSTRAINT iam_session_principal_id_fkey FOREIGN KEY (principal_id) REFERENCES public.iam_principal(id) ON DELETE CASCADE;
+-
+-
+@@ 7603 16 0
+---
+--- Name: iam_service_identity iam_service_identity_principal_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.iam_service_identity
+-    ADD CONSTRAINT iam_service_identity_principal_id_fkey FOREIGN KEY (principal_id) REFERENCES public.iam_api_token(principal_id) ON DELETE CASCADE;
+-
+-
+---
+--- Name: iam_service_identity_operation iam_service_identity_operation_identity_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.iam_service_identity_operation
+-    ADD CONSTRAINT iam_service_identity_operation_identity_fkey FOREIGN KEY (service_identity_principal_id, owner_auth_provider_kind, owner_external_subject) REFERENCES public.iam_service_identity(principal_id, owner_auth_provider_kind, owner_external_subject) ON DELETE CASCADE;
+-
+-
+@@ 7627 0 8
++--
++-- Name: iam_service_identity_operation iam_service_identity_operation_identity_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.iam_service_identity_operation
++    ADD CONSTRAINT iam_service_identity_operation_identity_fkey FOREIGN KEY (service_identity_principal_id, owner_auth_provider_kind, owner_external_subject) REFERENCES public.iam_service_identity(principal_id, owner_auth_provider_kind, owner_external_subject) ON DELETE CASCADE;
++
++
+@@ 7635 0 16
++--
++-- Name: iam_service_identity iam_service_identity_principal_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.iam_service_identity
++    ADD CONSTRAINT iam_service_identity_principal_id_fkey FOREIGN KEY (principal_id) REFERENCES public.iam_api_token(principal_id) ON DELETE CASCADE;
++
++
++--
++-- Name: iam_session iam_session_principal_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.iam_session
++    ADD CONSTRAINT iam_session_principal_id_fkey FOREIGN KEY (principal_id) REFERENCES public.iam_principal(id) ON DELETE CASCADE;
++
++
+@@ 7704 1 1
+-    ADD CONSTRAINT ingest_job_mutation_id_fkey FOREIGN KEY (mutation_id) REFERENCES public.content_mutation(id) ON DELETE SET NULL;
++    ADD CONSTRAINT ingest_job_mutation_id_fkey FOREIGN KEY (mutation_id, workspace_id, library_id) REFERENCES public.content_mutation_reference(id, workspace_id, library_id) ON DELETE SET NULL (mutation_id);
+@@ 7747 56 0
+---
+--- Name: entity_dedup_verification_cache entity_dedup_verification_cache_library_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.entity_dedup_verification_cache
+-    ADD CONSTRAINT entity_dedup_verification_cache_library_id_fkey FOREIGN KEY (library_id) REFERENCES public.catalog_library(id) ON DELETE CASCADE;
+-
+-
+---
+--- Name: knowledge_context_bundle knowledge_context_bundle_library_id_workspace_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.knowledge_context_bundle
+-    ADD CONSTRAINT knowledge_context_bundle_library_id_workspace_id_fkey FOREIGN KEY (library_id, workspace_id) REFERENCES public.catalog_library(id, workspace_id) ON DELETE CASCADE;
+-
+-
+---
+--- Name: knowledge_document knowledge_document_library_id_workspace_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.knowledge_document
+-    ADD CONSTRAINT knowledge_document_library_id_workspace_id_fkey FOREIGN KEY (library_id, workspace_id) REFERENCES public.catalog_library(id, workspace_id) ON DELETE CASCADE;
+-
+-
+---
+--- Name: knowledge_entity knowledge_entity_library_id_workspace_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.knowledge_entity
+-    ADD CONSTRAINT knowledge_entity_library_id_workspace_id_fkey FOREIGN KEY (library_id, workspace_id) REFERENCES public.catalog_library(id, workspace_id) ON DELETE CASCADE;
+-
+-
+---
+--- Name: knowledge_relation knowledge_relation_library_id_workspace_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.knowledge_relation
+-    ADD CONSTRAINT knowledge_relation_library_id_workspace_id_fkey FOREIGN KEY (library_id, workspace_id) REFERENCES public.catalog_library(id, workspace_id) ON DELETE CASCADE;
+-
+-
+---
+--- Name: knowledge_vector_relation_manifest knowledge_vector_relation_manifest_library_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.knowledge_vector_relation_manifest
+-    ADD CONSTRAINT knowledge_vector_relation_manifest_library_id_fkey FOREIGN KEY (library_id) REFERENCES public.catalog_library(id) ON DELETE CASCADE;
+-
+-
+---
+--- Name: runtime_graph_community runtime_graph_community_library_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+---
+-
+-ALTER TABLE ONLY public.runtime_graph_community
+-    ADD CONSTRAINT runtime_graph_community_library_id_fkey FOREIGN KEY (library_id) REFERENCES public.catalog_library(id) ON DELETE CASCADE;
+-
+-
+@@ 7891 0 16
++--
++-- Name: knowledge_context_bundle knowledge_context_bundle_library_id_workspace_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.knowledge_context_bundle
++    ADD CONSTRAINT knowledge_context_bundle_library_id_workspace_id_fkey FOREIGN KEY (library_id, workspace_id) REFERENCES public.catalog_library(id, workspace_id) ON DELETE CASCADE;
++
++
++--
++-- Name: knowledge_document knowledge_document_library_id_workspace_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.knowledge_document
++    ADD CONSTRAINT knowledge_document_library_id_workspace_id_fkey FOREIGN KEY (library_id, workspace_id) REFERENCES public.catalog_library(id, workspace_id) ON DELETE CASCADE;
++
++
+@@ 7907 0 8
++--
++-- Name: knowledge_entity knowledge_entity_library_id_workspace_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.knowledge_entity
++    ADD CONSTRAINT knowledge_entity_library_id_workspace_id_fkey FOREIGN KEY (library_id, workspace_id) REFERENCES public.catalog_library(id, workspace_id) ON DELETE CASCADE;
++
++
+@@ 7995 0 8
++--
++-- Name: knowledge_relation knowledge_relation_library_id_workspace_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.knowledge_relation
++    ADD CONSTRAINT knowledge_relation_library_id_workspace_id_fkey FOREIGN KEY (library_id, workspace_id) REFERENCES public.catalog_library(id, workspace_id) ON DELETE CASCADE;
++
++
+@@ 8091 0 8
++--
++-- Name: knowledge_vector_relation_manifest knowledge_vector_relation_manifest_library_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.knowledge_vector_relation_manifest
++    ADD CONSTRAINT knowledge_vector_relation_manifest_library_id_fkey FOREIGN KEY (library_id) REFERENCES public.catalog_library(id) ON DELETE CASCADE;
++
++
+@@ 8363 0 8
++--
++-- Name: runtime_graph_community runtime_graph_community_library_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.runtime_graph_community
++    ADD CONSTRAINT runtime_graph_community_library_id_fkey FOREIGN KEY (library_id) REFERENCES public.catalog_library(id) ON DELETE CASCADE;
++
++
+@@ 8627 4 0
+--- Restore the migration connection's canonical lookup path before SQLx records
+--- this migration in its unqualified `_sqlx_migrations` history table.
+-SELECT pg_catalog.set_config('search_path', 'public', false);
+-
+@@ 8634 0 3
++
++-- Restore the SQLx session namespace after pg_dump's isolated DDL namespace.
++SELECT pg_catalog.set_config('search_path', 'public', false);

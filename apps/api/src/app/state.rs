@@ -30,7 +30,6 @@ use crate::{
         catalog_service::CatalogService,
         content::service::ContentService,
         content::storage::ContentStorageService,
-        graph::projection_guard::GraphWriteGuardService,
         graph::quality_guard::GraphQualityGuardService,
         graph::reconciliation_scope::GraphReconciliationScopeService,
         graph::service::GraphService,
@@ -207,7 +206,6 @@ pub struct PipelineHardeningSettings {
 
 #[derive(Clone)]
 pub struct ResolveSettleBlockersSettings {
-    pub projection_retry_limit: usize,
     pub provider_request_size_soft_limit_bytes: usize,
     pub provider_timeout_retry_limit: usize,
     pub extraction_resume_downgrade_level_one_after_replays: usize,
@@ -249,7 +247,6 @@ pub struct ApplicationServices {
 
 #[derive(Clone, Default)]
 pub struct ResolveSettleBlockersServices {
-    pub graph_projection_guard: GraphWriteGuardService,
     pub provider_failure_classification: ProviderFailureClassificationService,
 }
 
@@ -535,7 +532,6 @@ impl AppState {
                 .max(1),
         };
         let resolve_settle_blockers = ResolveSettleBlockersSettings {
-            projection_retry_limit: 3,
             provider_request_size_soft_limit_bytes: 256 * 1024,
             provider_timeout_retry_limit: 1,
             extraction_resume_downgrade_level_one_after_replays: settings
@@ -544,9 +540,6 @@ impl AppState {
                 .runtime_graph_extract_resume_downgrade_level_two_after_replays,
         };
         let resolve_settle_blockers_services = ResolveSettleBlockersServices {
-            graph_projection_guard: GraphWriteGuardService::new(
-                resolve_settle_blockers.projection_retry_limit,
-            ),
             provider_failure_classification: ProviderFailureClassificationService::new(
                 resolve_settle_blockers.provider_request_size_soft_limit_bytes,
             ),

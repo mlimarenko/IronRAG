@@ -1599,6 +1599,43 @@ def _read_pinned_ordinary_json(
         raise ValueError(f"{label} is not valid JSON") from None
 
 
+VERSION_ENDPOINT_PATH = "/version"
+
+
+def _validate_ordinary_bundle_backend(images: Any) -> str:
+    if not isinstance(images, list) or not all(isinstance(image, dict) for image in images):
+        raise ValueError("release bundle images are invalid")
+    backends = [image for image in images if image.get("artifact_key") == "backend"]
+    if len(backends) != 1 or backends[0].get("build_job") != "image:backend:build":
+        raise ValueError("release bundle must identify exactly one backend build")
+    backend = backends[0]
+    backend_digest = backend.get("digest")
+    if not isinstance(backend_digest, str) or re.fullmatch(
+        r"sha256:[0-9a-f]{64}", backend_digest
+    ) is None:
+        raise ValueError("release bundle backend digest must be lowercase SHA-256")
+    repository = _ordinary_text(backend.get("repository"), "release bundle backend repository")
+    if backend.get("digest_ref") != f"{repository}@{backend_digest}":
+        raise ValueError("release bundle backend digest_ref does not match its digest")
+    return backend_digest
+
+
+def _validate_ordinary_bundle(release_bundle: Path, bundle_sha256: str) -> tuple[str, str, str, Any]:
+    bundle = _read_pinned_ordinary_json(release_bundle, bundle_sha256, "release bundle")
+    if not isinstance(bundle, dict) or bundle.get("schema") != "ci-components.release/v1":
+        raise ValueError("ordinary release bundle has an unsupported schema")
+    source_commit = bundle.get("commit")
+    if not isinstance(source_commit, str) or re.fullmatch(
+        r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source_commit
+    ) is None:
+        raise ValueError("release bundle commit must be a full lowercase Git object ID")
+    pipeline_id = bundle.get("pipeline_id")
+    if not isinstance(pipeline_id, str) or re.fullmatch(r"[1-9][0-9]*", pipeline_id) is None:
+        raise ValueError("release bundle pipeline_id is invalid")
+    backend_digest = _validate_ordinary_bundle_backend(bundle.get("images"))
+    return source_commit, pipeline_id, backend_digest, bundle.get("version")
+
+
 def load_ordinary_target(
     path: Path, target_sha256: str, release_bundle: Path
 ) -> OrdinaryTarget:
@@ -1619,32 +1656,9 @@ def load_ordinary_target(
     bundle_sha256 = _ordinary_sha256(
         payload.get("releaseBundleSha256"), "releaseBundleSha256"
     )
-    bundle = _read_pinned_ordinary_json(release_bundle, bundle_sha256, "release bundle")
-    if not isinstance(bundle, dict) or bundle.get("schema") != "ci-components.release/v1":
-        raise ValueError("ordinary release bundle has an unsupported schema")
-    source_commit = bundle.get("commit")
-    if not isinstance(source_commit, str) or re.fullmatch(
-        r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source_commit
-    ) is None:
-        raise ValueError("release bundle commit must be a full lowercase Git object ID")
-    pipeline_id = bundle.get("pipeline_id")
-    if not isinstance(pipeline_id, str) or re.fullmatch(r"[1-9][0-9]*", pipeline_id) is None:
-        raise ValueError("release bundle pipeline_id is invalid")
-    images = bundle.get("images")
-    if not isinstance(images, list) or not all(isinstance(image, dict) for image in images):
-        raise ValueError("release bundle images are invalid")
-    backends = [image for image in images if image.get("artifact_key") == "backend"]
-    if len(backends) != 1 or backends[0].get("build_job") != "image:backend:build":
-        raise ValueError("release bundle must identify exactly one backend build")
-    backend = backends[0]
-    backend_digest = backend.get("digest")
-    if not isinstance(backend_digest, str) or re.fullmatch(
-        r"sha256:[0-9a-f]{64}", backend_digest
-    ) is None:
-        raise ValueError("release bundle backend digest must be lowercase SHA-256")
-    repository = _ordinary_text(backend.get("repository"), "release bundle backend repository")
-    if backend.get("digest_ref") != f"{repository}@{backend_digest}":
-        raise ValueError("release bundle backend digest_ref does not match its digest")
+    source_commit, pipeline_id, backend_digest, bundle_version = _validate_ordinary_bundle(
+        release_bundle, bundle_sha256
+    )
     logical_db = redis.get("logicalDb")
     if isinstance(logical_db, bool) or not isinstance(logical_db, int) or logical_db < 0:
         raise ValueError("redis.logicalDb must be a non-negative integer")
@@ -1654,7 +1668,7 @@ def load_ordinary_target(
         release_pipeline_id=pipeline_id,
         source_commit=source_commit,
         backend_image_digest=backend_digest,
-        release=_ordinary_release(bundle.get("version")),
+        release=_ordinary_release(bundle_version),
         service=_ordinary_text(payload.get("service"), "service"),
         environment=_ordinary_text(payload.get("environment"), "environment"),
         role=_ordinary_text(payload.get("role"), "role"),
@@ -1670,36 +1684,27 @@ def load_ordinary_target(
     )
 
 
-def validate_ordinary_witness(witness: Any, target: OrdinaryTarget) -> dict[str, Any]:
-    if not isinstance(witness, dict) or set(witness) != ORDINARY_WITNESS_KEYS:
-        raise OrdinaryAttestationError("benchmark witness schema is unsupported")
-    postgres = witness.get("postgres")
-    redis = witness.get("redis")
-    if not isinstance(postgres, dict) or set(postgres) != ORDINARY_POSTGRES_KEYS:
-        raise OrdinaryAttestationError("benchmark witness postgres schema is unsupported")
-    if not isinstance(redis, dict) or set(redis) != ORDINARY_REDIS_KEYS:
-        raise OrdinaryAttestationError("benchmark witness redis schema is unsupported")
-    try:
-        canonical_uuid(witness.get("startupId"), "startupId")
-        _ordinary_sha256(witness.get("identitySha256"), "identitySha256")
-        _ordinary_sha256(witness.get("binarySha256"), "binarySha256")
-        _ordinary_sha256(witness.get("resolvedConfigSha256"), "resolvedConfigSha256")
-        _ordinary_sha256(witness.get("runtimeResourcesSha256"), "runtimeResourcesSha256")
-        canonical_uuid(postgres.get("deploymentId"), "postgres.deploymentId")
-        _ordinary_sha256(
-            postgres.get("instanceFingerprintSha256"),
-            "postgres.instanceFingerprintSha256",
-        )
-        _ordinary_sha256(redis.get("runIdSha256"), "redis.runIdSha256")
-        if isinstance(redis.get("logicalDb"), bool) or not isinstance(
-            redis.get("logicalDb"), int
-        ) or redis["logicalDb"] < 0:
-            raise ValueError("redis.logicalDb must be a non-negative integer")
-        for key in ("service", "environment", "role"):
-            _ordinary_text(witness.get(key), key)
-        _ordinary_release(witness["version"])
-    except ValueError as error:
-        raise OrdinaryAttestationError(str(error)) from None
+def _validate_ordinary_witness_fields(
+    witness: dict[str, Any], postgres: dict[str, Any], redis: dict[str, Any]
+) -> None:
+    canonical_uuid(witness.get("startupId"), "startupId")
+    for field in ("identitySha256", "binarySha256", "resolvedConfigSha256", "runtimeResourcesSha256"):
+        _ordinary_sha256(witness.get(field), field)
+    canonical_uuid(postgres.get("deploymentId"), "postgres.deploymentId")
+    _ordinary_sha256(
+        postgres.get("instanceFingerprintSha256"),
+        "postgres.instanceFingerprintSha256",
+    )
+    _ordinary_sha256(redis.get("runIdSha256"), "redis.runIdSha256")
+    logical_db = redis.get("logicalDb")
+    if isinstance(logical_db, bool) or not isinstance(logical_db, int) or logical_db < 0:
+        raise ValueError("redis.logicalDb must be a non-negative integer")
+    for key in ("service", "environment", "role"):
+        _ordinary_text(witness.get(key), key)
+    _ordinary_release(witness["version"])
+
+
+def _validate_ordinary_witness_matches(witness: dict[str, Any], target: OrdinaryTarget) -> None:
     expected = {
         "service": target.service,
         "version": target.release,
@@ -1710,6 +1715,22 @@ def validate_ordinary_witness(witness: Any, target: OrdinaryTarget) -> dict[str,
     for key, value in expected.items():
         if witness.get(key) != value:
             raise OrdinaryAttestationError(f"benchmark witness {key} differs from ordinary target")
+
+
+def validate_ordinary_witness(witness: Any, target: OrdinaryTarget) -> dict[str, Any]:
+    if not isinstance(witness, dict) or set(witness) != ORDINARY_WITNESS_KEYS:
+        raise OrdinaryAttestationError("benchmark witness schema is unsupported")
+    postgres = witness.get("postgres")
+    redis = witness.get("redis")
+    if not isinstance(postgres, dict) or set(postgres) != ORDINARY_POSTGRES_KEYS:
+        raise OrdinaryAttestationError("benchmark witness postgres schema is unsupported")
+    if not isinstance(redis, dict) or set(redis) != ORDINARY_REDIS_KEYS:
+        raise OrdinaryAttestationError("benchmark witness redis schema is unsupported")
+    try:
+        _validate_ordinary_witness_fields(witness, postgres, redis)
+    except ValueError as error:
+        raise OrdinaryAttestationError(str(error)) from None
+    _validate_ordinary_witness_matches(witness, target)
     if postgres.get("deploymentId") != target.postgres_deployment_id:
         raise OrdinaryAttestationError("benchmark witness postgres.deploymentId differs")
     if (
@@ -1865,7 +1886,7 @@ class BenchmarkClient:
         witness = validate_ordinary_witness(witness_response.json(), self.ordinary_target)
         self.ordinary_witness = witness
         self.ordinary_identity = witness["identitySha256"]
-        version = self._ordinary_json("GET", "/version")
+        version = self._ordinary_json("GET", VERSION_ENDPOINT_PATH)
         self.ordinary_version = validate_ordinary_version(
             version, witness, self.ordinary_target
         )
@@ -1884,7 +1905,7 @@ class BenchmarkClient:
         final_witness = validate_ordinary_witness(response.json(), self.ordinary_target)
         if final_witness != self.ordinary_witness:
             raise OrdinaryAttestationError("ordinary process witness changed during the run")
-        final_version = self._ordinary_json("GET", "/version")
+        final_version = self._ordinary_json("GET", VERSION_ENDPOINT_PATH)
         validate_ordinary_version(final_version, final_witness, self.ordinary_target)
         if final_version != self.ordinary_version:
             raise OrdinaryAttestationError("ordinary /version changed during the run")
@@ -2432,47 +2453,89 @@ def _expected_documents_by_name(document_paths: list[Path]) -> dict[str, Path]:
     return expected_by_name
 
 
+def _next_corpus_page_path(
+    page: Mapping[str, Any],
+    base: str,
+    remaining: int,
+    has_items: bool,
+    cursors: set[str],
+) -> str | None:
+    if "nextCursor" not in page:
+        if remaining:
+            raise ValueError("incomplete benchmark document list")
+        return None
+    cursor = page["nextCursor"]
+    if (
+        not has_items or not remaining or not isinstance(cursor, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]+", cursor) or cursor in cursors
+    ):
+        raise ValueError("invalid or repeated benchmark document cursor")
+    cursors.add(cursor)
+    return f"{base}&cursor={cursor}"
+
+
+def _validate_corpus_page(
+    page: Mapping[str, Any], expected_count: int, snapshot: Any, remaining: int, limit: int
+) -> tuple[Any, list[Any]]:
+    if page.get("scopePending") is not False:
+        raise ValueError("benchmark document list is not ready")
+    if require_integer(page.get("totalCount"), "totalCount") != expected_count:
+        raise ValueError(f"benchmark document count differs from {expected_count}")
+    if snapshot is None:
+        snapshot = page.get("snapshotAt")
+        require_datetime(snapshot, "document list snapshotAt")
+    elif page.get("snapshotAt") != snapshot:
+        raise ValueError("benchmark document list snapshotAt changed")
+    items = page.get("items")
+    if not isinstance(items, list) or len(items) > min(remaining, limit):
+        raise ValueError("invalid benchmark document page")
+    return snapshot, items
+
+
 def _corpus_rows(
     client: BenchmarkClient, library_id: str, expected_count: int
 ) -> Iterator[Mapping[str, Any]]:
     limit = 100
     base = f"/content/libraries/{library_id}/documents?limit={limit}"
-    path = base
+    path: str | None = base
     snapshot = None
     cursors: set[str] = set()
     remaining = expected_count
-    while True:
+    while path is not None:
         page = require_object(client.get_json(path), "document list")
-        if page.get("scopePending") is not False:
-            raise ValueError("benchmark document list is not ready")
-        if require_integer(page.get("totalCount"), "totalCount") != expected_count:
-            raise ValueError(f"benchmark document count differs from {expected_count}")
-        if snapshot is None:
-            snapshot = page.get("snapshotAt")
-            require_datetime(snapshot, "document list snapshotAt")
-        elif page.get("snapshotAt") != snapshot:
-            raise ValueError("benchmark document list snapshotAt changed")
-
-        items = page.get("items")
-        if not isinstance(items, list) or len(items) > min(remaining, limit):
-            raise ValueError("invalid benchmark document page")
+        snapshot, items = _validate_corpus_page(page, expected_count, snapshot, remaining, limit)
         remaining -= len(items)
-        if "nextCursor" not in page:
-            if remaining:
-                raise ValueError("incomplete benchmark document list")
-        else:
-            cursor = page["nextCursor"]
-            if (
-                not items or not remaining or not isinstance(cursor, str)
-                or not re.fullmatch(r"[A-Za-z0-9_-]+", cursor) or cursor in cursors
-            ):
-                raise ValueError("invalid or repeated benchmark document cursor")
-            cursors.add(cursor)
-            path = f"{base}&cursor={cursor}"
+        path = _next_corpus_page_path(page, base, remaining, bool(items), cursors)
         for item in items:
             yield require_object(item, "document list item")
         if not remaining:
             return
+
+
+def _index_corpus_row(
+    row: Mapping[str, Any],
+    expected_by_name: Mapping[str, Path],
+    *,
+    workspace_id: str,
+    library_id: str,
+    ids_by_name: dict[str, tuple[str, str]],
+    seen_ids: set[str],
+    revisions: set[str],
+) -> None:
+    if row.get("workspaceId") != workspace_id or row.get("libraryId") != library_id:
+        raise ValueError("benchmark document belongs to a different workspace or library")
+    if row.get("documentState") != "active" or row.get("status") != "ready":
+        raise ValueError("benchmark library contains an inactive or unready document")
+    name = row.get("fileName")
+    if not isinstance(name, str) or name not in expected_by_name or name in ids_by_name:
+        raise ValueError("unexpected or duplicate benchmark filename")
+    document_id = canonical_uuid(row.get("id"), "document.id")
+    revision = canonical_uuid(row.get("readableRevisionId"), "readableRevisionId")
+    if document_id in seen_ids or revision in revisions:
+        raise ValueError("duplicate benchmark document or revision")
+    ids_by_name[name] = document_id, revision
+    seen_ids.add(document_id)
+    revisions.add(revision)
 
 
 def verify_server_corpus_bytes(
@@ -2488,20 +2551,15 @@ def verify_server_corpus_bytes(
     seen_ids: set[str] = set()
     revisions: set[str] = set()
     for row in _corpus_rows(client, library_id, len(expected_by_name)):
-        if row.get("workspaceId") != workspace_id or row.get("libraryId") != library_id:
-            raise ValueError("benchmark document belongs to a different workspace or library")
-        if row.get("documentState") != "active" or row.get("status") != "ready":
-            raise ValueError("benchmark library contains an inactive or unready document")
-        name = row.get("fileName")
-        if not isinstance(name, str) or name not in expected_by_name or name in ids_by_name:
-            raise ValueError("unexpected or duplicate benchmark filename")
-        document_id = canonical_uuid(row.get("id"), "document.id")
-        revision = canonical_uuid(row.get("readableRevisionId"), "readableRevisionId")
-        if document_id in seen_ids or revision in revisions:
-            raise ValueError("duplicate benchmark document or revision")
-        ids_by_name[name] = document_id, revision
-        seen_ids.add(document_id)
-        revisions.add(revision)
+        _index_corpus_row(
+            row,
+            expected_by_name,
+            workspace_id=workspace_id,
+            library_id=library_id,
+            ids_by_name=ids_by_name,
+            seen_ids=seen_ids,
+            revisions=revisions,
+        )
 
     verified = {}
     catalog = []
@@ -2921,6 +2979,23 @@ def validate_cost_scope(
                 raise ValueError("cost evidence belongs to another scope")
 
 
+def _validate_cost_amount(payload: dict[str, Any], unpriced: int) -> None:
+    amount, currency = payload["totalCost"], payload["currencyCode"]
+    coverage = payload.get("costCoverage")
+    if coverage == "unknown":
+        if amount is not None or currency is not None:
+            raise ValueError("unknown cost must not report amount or currency")
+        return
+    amount = cost_decimal(amount)
+    if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
+        raise ValueError("invalid cost currency")
+    if not (
+        (coverage == "complete" and unpriced == 0)
+        or (coverage == "partial" and unpriced > 0 and amount > 0)
+    ):
+        raise ValueError("cost coverage contradicts evidence")
+
+
 def validate_execution_cost(
     payload: Any,
     execution_id: str,
@@ -2942,20 +3017,7 @@ def validate_execution_cost(
         raise ValueError("cost row has no observed provider calls")
     if "totalCost" not in payload or "currencyCode" not in payload:
         raise ValueError("missing cost fields")
-    amount, currency = payload["totalCost"], payload["currencyCode"]
-    coverage = payload.get("costCoverage")
-    if coverage == "unknown":
-        if amount is not None or currency is not None:
-            raise ValueError("unknown cost must not report amount or currency")
-    else:
-        amount = cost_decimal(amount)
-        if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
-            raise ValueError("invalid cost currency")
-        if not (
-            (coverage == "complete" and unpriced == 0)
-            or (coverage == "partial" and unpriced > 0 and amount > 0)
-        ):
-            raise ValueError("cost coverage contradicts evidence")
+    _validate_cost_amount(payload, unpriced)
     return payload
 
 
@@ -2964,6 +3026,7 @@ MAX_COST_DEPTH = 8
 MAX_COST_REFERENCES = 256
 FAILED_COST_STATES = ("failed", "canceled")
 LOCAL_COST_RESPONSE_ERRORS = (requests.RequestException, ValueError, TypeError, KeyError)
+COST_LINEAGE_LIMIT_MESSAGE = "unavailable or excessive cost lineage"
 
 
 class ExcessiveCostLineage(ValueError):
@@ -3037,44 +3100,55 @@ def tool_billing_references(call: dict[str, Any]) -> list[tuple[str, str]]:
     return references
 
 
+def _grounded_answer_error_flag(call: dict[str, Any], previous: set[str]) -> bool | None:
+    replay = call.get("replayedQueryExecutionId")
+    started = call.get("childStartedBeforeError")
+    if call["isError"]:
+        if type(started) is not bool or replay is not None:
+            raise ValueError("unknown admission of failed grounded answer")
+        return True if started else None
+    if started is not None:
+        raise ValueError("unexpected failure marker")
+    if replay is not None:
+        if cost_execution_id(replay) not in previous:
+            raise ValueError("unattributed child replay")
+        return None
+    return False
+
+
+def _admit_child_call(
+    call: Any, previous: set[str], errors: list[bool], tool_references: list[tuple[str, str]]
+) -> None:
+    if (
+        not isinstance(call, dict)
+        or not isinstance(call.get("name"), str)
+        or type(call.get("isError")) is not bool
+    ):
+        raise ValueError("invalid tool call")
+    if call["name"] in TOOL_BILLING_KINDS:
+        tool_references.extend(tool_billing_references(call))
+        return
+    if call.get("billingExecutions") is not None:
+        raise ValueError("unexpected tool billing references")
+    if call["name"] != "grounded_answer":
+        if call.get("replayedQueryExecutionId") is not None or call.get("childStartedBeforeError") is not None:
+            raise ValueError("unexpected child execution")
+        return
+    flag = _grounded_answer_error_flag(call, previous)
+    if flag is not None:
+        errors.append(flag)
+
+
 def child_call_admissions(
     calls: Any, previous: set[str]
 ) -> tuple[list[bool], list[tuple[str, str]]]:
     """Return child error flags and tool billing references in dispatch order."""
     if not isinstance(calls, list):
         raise ValueError("missing tool calls")
-    errors = []
+    errors: list[bool] = []
     tool_references: list[tuple[str, str]] = []
     for call in calls:
-        if (
-            not isinstance(call, dict)
-            or not isinstance(call.get("name"), str)
-            or type(call.get("isError")) is not bool
-        ):
-            raise ValueError("invalid tool call")
-        billing = call.get("billingExecutions")
-        if call["name"] in TOOL_BILLING_KINDS:
-            tool_references.extend(tool_billing_references(call))
-            continue
-        if billing is not None:
-            raise ValueError("unexpected tool billing references")
-        replay = call.get("replayedQueryExecutionId")
-        started = call.get("childStartedBeforeError")
-        if call["name"] != "grounded_answer":
-            if replay is not None or started is not None:
-                raise ValueError("unexpected child execution")
-        elif call["isError"]:
-            if type(started) is not bool or replay is not None:
-                raise ValueError("unknown admission of failed grounded answer")
-            if started:
-                errors.append(True)
-        elif started is not None:
-            raise ValueError("unexpected failure marker")
-        elif replay is not None:
-            if cost_execution_id(replay) not in previous:
-                raise ValueError("unattributed child replay")
-        else:
-            errors.append(False)
+        _admit_child_call(call, previous, errors, tool_references)
     return errors, tool_references
 
 
@@ -3109,7 +3183,7 @@ def cost_snapshot_children(
         ):
             raise ValueError("invalid typed child references")
         if len(children) + len(references) > MAX_COST_REFERENCES:
-            raise ExcessiveCostLineage("unavailable or excessive cost lineage")
+            raise ExcessiveCostLineage(COST_LINEAGE_LIMIT_MESSAGE)
         errors, iteration_tools = child_call_admissions(
             iteration.get("responseToolCalls"),
             {child.query_id for child in children if not child.tool_error},
@@ -3121,7 +3195,7 @@ def cost_snapshot_children(
             + len(iteration_tools)
             > MAX_COST_REFERENCES
         ):
-            raise ExcessiveCostLineage("unavailable or excessive cost lineage")
+            raise ExcessiveCostLineage(COST_LINEAGE_LIMIT_MESSAGE)
         children.extend(
             CostChild(cost_execution_id(child), cost_execution_id(runtime), error)
             for child, runtime, error in zip(references, runtimes, errors, strict=True)
@@ -3299,7 +3373,7 @@ def walk_cost_lineage(
         visited.add(current)
         references += len(tool_references[current]) + len(edges[current])
         if references > MAX_COST_REFERENCES:
-            raise ValueError("unavailable or excessive cost lineage")
+            raise ValueError(COST_LINEAGE_LIMIT_MESSAGE)
         if tool_references[current] and len(ancestors) == MAX_COST_DEPTH:
             raise ValueError("cyclic or excessive cost lineage depth")
         for child in edges[current]:
@@ -3375,79 +3449,151 @@ def fetch_query_component(
     return {"billing": billing, "executionDetail": detail}
 
 
+def _load_query_cost_component(
+    client: BenchmarkClient,
+    current: str,
+    edge: CostEdge | None,
+    execution_detail: Any,
+    components: list[dict[str, Any]],
+    query_cache: dict[str, dict[str, Any] | None],
+    tool_cache: dict[tuple[str, str], dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    if current not in query_cache:
+        if len(query_cache) + len(tool_cache) >= MAX_COST_EXECUTIONS:
+            raise ExcessiveCostLineage("excessive cost components")
+        try:
+            query_cache[current] = fetch_query_component(
+                client,
+                current,
+                components,
+                detail=execution_detail if edge is None else None,
+                parent=edge.parent if edge else None,
+            )
+        except LOCAL_COST_RESPONSE_ERRORS:
+            query_cache[current] = None
+            raise
+    return query_cache[current]
+
+
+def _attach_tool_billings(
+    client: BenchmarkClient,
+    component: dict[str, Any],
+    tool_references: list[tuple[str, str]],
+    query_cache: dict[str, dict[str, Any] | None],
+    tool_cache: dict[tuple[str, str], dict[str, Any] | None],
+    failure: str | None,
+) -> str | None:
+    for key in dict.fromkeys(tool_references):
+        kind, tool_id = key
+        if key not in tool_cache:
+            if len(query_cache) + len(tool_cache) >= MAX_COST_EXECUTIONS:
+                raise ValueError("excessive cost components")
+            try:
+                tool_cache[key] = validate_execution_cost(
+                    client.get_json(f"{BILLING_EXECUTIONS}{kind}/{tool_id}"),
+                    tool_id,
+                    execution_kind=kind,
+                    execution=component["executionDetail"]["execution"],
+                )
+            except LOCAL_COST_RESPONSE_ERRORS as error:
+                # Do not retry a failed lookup or hide the remaining receipts.
+                tool_cache[key] = None
+                failure = failure or type(error).__name__
+        if tool_cache[key] is not None:
+            component.setdefault("toolBillings", []).append({"billing": tool_cache[key]})
+    return failure
+
+
+def _expand_cost_edge(
+    client: BenchmarkClient,
+    depth: int,
+    edge: CostEdge | None,
+    execution_id: str,
+    execution_detail: Any,
+    components: list[dict[str, Any]],
+    query_cache: dict[str, dict[str, Any] | None],
+    tool_cache: dict[tuple[str, str], dict[str, Any] | None],
+    expanded: set[str],
+) -> tuple[dict[str, Any], dict[str, Any], list[CostChild], list[tuple[str, str]]] | None:
+    current = edge.child.query_id if edge else execution_id
+    if depth > MAX_COST_DEPTH:
+        raise ValueError("excessive cost lineage depth")
+    component = _load_query_cost_component(
+        client, current, edge, execution_detail, components, query_cache, tool_cache
+    )
+    if component is None:
+        return None
+    detail = component["executionDetail"]
+    # Cache the GETs, not the verdict: another edge can bind the same child.
+    if edge is not None:
+        validate_cost_child(edge.child, edge.parent, detail)
+    if current in expanded:
+        return None
+    expanded.add(current)
+    components.append(component)
+    failed = detail["execution"]["lifecycleState"] in FAILED_COST_STATES
+    snapshot = fetch_cost_snapshot(client, current, failed_child=edge is not None and failed)
+    children, tool_references = cost_component_lineage(detail, snapshot)
+    component["llmContext"] = snapshot
+    return component, detail, children, tool_references
+
+
+def _validate_cost_step_limits(
+    depth: int, references: int, tool_references: Sequence[Any]
+) -> None:
+    if references > MAX_COST_REFERENCES:
+        raise ValueError("excessive cost lineage references")
+    if tool_references and depth + 1 > MAX_COST_DEPTH:
+        raise ValueError("excessive cost lineage depth")
+
+
+def _traverse_execution_cost(
+    client: BenchmarkClient,
+    execution_id: str,
+    execution_detail: Any,
+    components: list[dict[str, Any]],
+    evidence: dict[str, Any],
+) -> str | None:
+    cost_execution_id(execution_id)
+    pending: list[tuple[int, CostEdge | None]] = [(0, None)]
+    query_cache: dict[str, dict[str, Any] | None] = {}
+    expanded: set[str] = set()
+    tool_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+    references = 0
+    failure = None
+    while pending:
+        depth, edge = pending.pop()
+        try:
+            step = _expand_cost_edge(
+                client, depth, edge, execution_id, execution_detail,
+                components, query_cache, tool_cache, expanded,
+            )
+        except ExcessiveCostLineage:
+            raise
+        except LOCAL_COST_RESPONSE_ERRORS as error:
+            failure = failure or type(error).__name__
+            continue
+        if step is None:
+            continue
+        component, detail, children, tool_references = step
+        references += len(children) + len(tool_references)
+        _validate_cost_step_limits(depth, references, tool_references)
+        failure = _attach_tool_billings(
+            client, component, tool_references, query_cache, tool_cache, failure
+        )
+        pending.extend((depth + 1, CostEdge(child, detail)) for child in children)
+    if failure is None:
+        validate_cost_observation(evidence, execution_id)
+    return failure
+
+
 def fetch_execution_cost(
     client: BenchmarkClient, execution_id: str, *, execution_detail: Any = None
 ) -> dict[str, Any]:
     components: list[dict[str, Any]] = []
     evidence = {"rootExecutionId": execution_id, "components": components}
-    failure = None
     try:
-        cost_execution_id(execution_id)
-        pending: list[tuple[int, CostEdge | None]] = [(0, None)]
-        query_cache: dict[str, dict[str, Any] | None] = {}
-        expanded: set[str] = set()
-        tool_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
-        references = 0
-        while pending:
-            depth, edge = pending.pop()
-            current = edge.child.query_id if edge else execution_id
-            if depth > MAX_COST_DEPTH:
-                raise ValueError("excessive cost lineage depth")
-            try:
-                if current not in query_cache:
-                    if len(query_cache) + len(tool_cache) >= MAX_COST_EXECUTIONS:
-                        raise ExcessiveCostLineage("excessive cost components")
-                    query_cache[current] = None
-                    query_cache[current] = fetch_query_component(
-                        client, current, components,
-                        detail=execution_detail if edge is None else None,
-                        parent=edge.parent if edge else None,
-                    )
-                component = query_cache[current]
-                if component is None:
-                    continue
-                detail = component["executionDetail"]
-                # Cache the GETs, not the verdict: another edge can bind the same child.
-                if edge is not None:
-                    validate_cost_child(edge.child, edge.parent, detail)
-                if current in expanded:
-                    continue
-                expanded.add(current)
-                components.append(component)
-                failed = detail["execution"]["lifecycleState"] in FAILED_COST_STATES
-                snapshot = fetch_cost_snapshot(client, current, failed_child=edge is not None and failed)
-                children, tool_references = cost_component_lineage(detail, snapshot)
-                component["llmContext"] = snapshot
-            except ExcessiveCostLineage:
-                raise
-            except LOCAL_COST_RESPONSE_ERRORS as error:
-                failure = failure or type(error).__name__
-                continue
-            references += len(children) + len(tool_references)
-            if references > MAX_COST_REFERENCES:
-                raise ValueError("excessive cost lineage references")
-            if tool_references and depth + 1 > MAX_COST_DEPTH:
-                raise ValueError("excessive cost lineage depth")
-            for key in dict.fromkeys(tool_references):
-                kind, tool_id = key
-                if key not in tool_cache:
-                    if len(query_cache) + len(tool_cache) >= MAX_COST_EXECUTIONS:
-                        raise ValueError("excessive cost components")
-                    try:
-                        tool_cache[key] = validate_execution_cost(
-                            client.get_json(f"{BILLING_EXECUTIONS}{kind}/{tool_id}"),
-                            tool_id, execution_kind=kind,
-                            execution=component["executionDetail"]["execution"],
-                        )
-                    except LOCAL_COST_RESPONSE_ERRORS as error:
-                        # Do not retry a failed lookup or hide the remaining receipts.
-                        tool_cache[key] = None
-                        failure = failure or type(error).__name__
-                if tool_cache[key] is not None:
-                    component.setdefault("toolBillings", []).append({"billing": tool_cache[key]})
-            pending.extend((depth + 1, CostEdge(child, detail)) for child in children)
-        if failure is None:
-            validate_cost_observation(evidence, execution_id)
+        failure = _traverse_execution_cost(client, execution_id, execution_detail, components, evidence)
     except OrdinaryAttestationError:
         raise
     except Exception as error:  # noqa: BLE001 - cost observability must not discard the answer
@@ -3497,19 +3643,34 @@ def http_turn_in_session(
     )
 
 
+def _verify_cost_root_matches_case(
+    case: dict[str, Any], turns: Any, root_detail: dict[str, Any]
+) -> None:
+    if is_http_turn(case):
+        session_id = case.get("querySessionId")
+        for turn in ([case, turns[-1]] if turns else [case]):
+            if not http_turn_in_session(turn, session_id, cost_detail=root_detail):
+                raise ValueError("cost root differs from submitted turn")
+        return
+    evaluated_detail = case.get("rawEvaluationEvidence", {}).get("executionDetail")
+    if evaluated_detail is not None and not same_json_evidence(
+        root_detail["execution"], evaluated_detail["execution"]
+    ):
+        raise ValueError("cost root differs from evaluated execution")
+
+
 def classify_cost_case(case: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     """Return the case cost status and its validated components, when measured."""
     observation = case.get("executionCost")
     turns = case.get("turnExecutions")
-    if "turnExecutions" in case:
-        if (
-            not isinstance(turns, list)
-            or not turns
-            or not isinstance(turns[-1], dict)
-            or turns[-1].get("executionId") != case.get("executionId")
-            or not same_json_evidence(turns[-1].get("executionCost"), observation)
-        ):
-            raise ValueError("final turn cost disagrees with conversation history")
+    if "turnExecutions" in case and (
+        not isinstance(turns, list)
+        or not turns
+        or not isinstance(turns[-1], dict)
+        or turns[-1].get("executionId") != case.get("executionId")
+        or not same_json_evidence(turns[-1].get("executionCost"), observation)
+    ):
+        raise ValueError("final turn cost disagrees with conversation history")
     if observation is None:
         return "not_measured", None
     if not isinstance(observation, dict):
@@ -3522,19 +3683,7 @@ def classify_cost_case(case: dict[str, Any]) -> tuple[str, dict[str, Any] | None
     components = validate_cost_observation(
         observation.get("evidence"), case.get("executionId")
     )
-    root = case["executionId"]
-    root_detail = components[root]["executionDetail"]
-    if is_http_turn(case):
-        session_id = case.get("querySessionId")
-        for turn in ([case, turns[-1]] if turns else [case]):
-            if not http_turn_in_session(turn, session_id, cost_detail=root_detail):
-                raise ValueError("cost root differs from submitted turn")
-    else:
-        evaluated_detail = case.get("rawEvaluationEvidence", {}).get("executionDetail")
-        if evaluated_detail is not None and not same_json_evidence(
-            root_detail["execution"], evaluated_detail["execution"]
-        ):
-            raise ValueError("cost root differs from evaluated execution")
+    _verify_cost_root_matches_case(case, turns, components[case["executionId"]]["executionDetail"])
     return status, components
 
 
@@ -3654,6 +3803,18 @@ def build_cost_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _normalize_history_turn_cost(case: dict[str, Any], turn: Any) -> dict[str, Any]:
+    if not isinstance(turn, dict):
+        return {"executionCost": {"status": "unavailable"}}
+    if turn.get("executionId") and turn.get("querySessionId") != case.get("querySessionId"):
+        return {
+            "caseId": turn.get("caseId"),
+            "executionId": turn["executionId"],
+            "executionCost": {"status": "unavailable"},
+        }
+    return turn
+
+
 def conversation_cost_records(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Flatten explicit history only; historical final-query cost is not conversation cost."""
     records = []
@@ -3663,17 +3824,10 @@ def conversation_cost_records(cases: list[dict[str, Any]]) -> list[dict[str, Any
             records.append({"caseId": case.get("caseId"), "executionId": case.get("executionId")})
             continue
         has_final = history_ends_with_final_turn(case, turns[-1])
-        for turn in (turns[:-1] if has_final else turns):
-            if not isinstance(turn, dict):
-                records.append({"executionCost": {"status": "unavailable"}})
-            elif turn.get("executionId") and turn.get("querySessionId") != case.get("querySessionId"):
-                records.append({
-                    "caseId": turn.get("caseId"),
-                    "executionId": turn["executionId"],
-                    "executionCost": {"status": "unavailable"},
-                })
-            else:
-                records.append(turn)
+        records.extend(
+            _normalize_history_turn_cost(case, turn)
+            for turn in (turns[:-1] if has_final else turns)
+        )
         if has_final:
             # Use the same final observation and consistency check for both scopes.
             records.append(case)
@@ -4154,6 +4308,73 @@ def terminal_answer(detail: Mapping[str, Any]) -> bool:
     return bool(answer) and detail.get("answerDisposition") == "factual_ready"
 
 
+def _top_search_document_matches(
+    case: BenchmarkCase,
+    search_payload: Mapping[str, Any] | None,
+    search_documents: list[tuple[Any, str]],
+    ambiguous: Any,
+    ambiguous_names: Any,
+) -> bool:
+    if search_payload is None:
+        return False
+    if not case.expected_documents_contains:
+        return True
+    if not search_documents:
+        return False
+    expected_ids, _ = relevant_document_matchers(case.expected_documents_contains)
+    exact_expected = [
+        value for value in case.expected_documents_contains
+        if Path(value).suffix or normalize_match_text(value) in expected_ids
+    ]
+    partial_expected = [
+        value for value in case.expected_documents_contains if value not in exact_expected
+    ]
+    expected_matchers = relevant_document_matchers(exact_expected)
+    return document_matches(
+        *search_documents[0], expected_matchers, ambiguous, ambiguous_names
+    ) or any(lower_text(value) in lower_text(search_documents[0][1]) for value in partial_expected)
+
+
+def _turn_answer_matches_execution(
+    execution_detail: Mapping[str, Any], turn_payload: Mapping[str, Any] | None
+) -> bool:
+    if not terminal_answer(execution_detail):
+        return False
+    if turn_payload is None:
+        return True
+    return terminal_answer(turn_payload) and all(
+        same_json_evidence(turn_payload.get(key), execution_detail.get(key))
+        for key in ("answerDisposition", "verificationState", "clarification")
+    )
+
+
+def _build_search_rank_metrics(
+    case: BenchmarkCase,
+    search_payload: Mapping[str, Any] | None,
+    search_documents: Sequence[tuple[str | None, str | None]],
+    ranked_chunk_texts: Sequence[str],
+    ambiguous: set[str],
+    ambiguous_names: set[str],
+) -> dict[str, Any]:
+    if search_payload is None:
+        return {}
+    matchers = relevant_document_matchers(case.relevant_documents)
+    document_rank_metrics = compute_match_rank_metrics(
+        [document_matches(identity, name, matchers, ambiguous, ambiguous_names)
+         for identity, name in search_documents],
+        len(matchers[0]) + len(matchers[1]),
+    )
+    chunk_rank_metrics = compute_marker_rank_metrics(ranked_chunk_texts, case.relevant_chunks)
+    return {
+        key: value
+        for key, value in {
+            "documents": document_rank_metrics,
+            "chunks": chunk_rank_metrics,
+        }.items()
+        if value is not None
+    }
+
+
 def evaluate_execution_detail(
     case: BenchmarkCase,
     execution_detail: Mapping[str, Any],
@@ -4166,49 +4387,22 @@ def evaluate_execution_detail(
     """Score genuine complete execution evidence independently of transport."""
     canonical = canonical_turn_payload(execution_detail, expected_question=case.question)
     answer_text = canonical["answerText"]
-    search_summaries, aggregated_chunk_text, ranked_chunk_texts = (
-        summarize_search_hits(
-            search_payload if search_payload is not None else {"documentHits": []}
-        )
+    search_summaries, aggregated_chunk_text, ranked_chunk_texts = summarize_search_hits(
+        search_payload if search_payload is not None else {"documentHits": []}
     )
-    search_documents, ambiguous, ambiguous_names = search_document_identities(search_summaries, verified_catalog)
+    search_documents, ambiguous, ambiguous_names = search_document_identities(
+        search_summaries, verified_catalog
+    )
     top_document_title = search_summaries[0]["title"] if search_summaries else None
-    expected_ids, _ = relevant_document_matchers(case.expected_documents_contains)
-    exact_expected = [
-        value for value in case.expected_documents_contains
-        if Path(value).suffix or normalize_match_text(value) in expected_ids
-    ]
-    partial_expected = [
-        value for value in case.expected_documents_contains if value not in exact_expected
-    ]
-    expected_matchers = relevant_document_matchers(exact_expected)
-    top_document_ok = search_payload is not None and (
-        not case.expected_documents_contains
-        or bool(search_documents and (
-            document_matches(*search_documents[0], expected_matchers, ambiguous, ambiguous_names)
-            or any(lower_text(value) in lower_text(search_documents[0][1]) for value in partial_expected)
-        ))
+    top_document_ok = _top_search_document_matches(
+        case, search_payload, search_documents, ambiguous, ambiguous_names
     )
     retrieval_contains_required = search_payload is not None and contains_all(
         aggregated_chunk_text, case.search_required_all
     )
-    matchers = relevant_document_matchers(case.relevant_documents)
-    document_rank_metrics = compute_match_rank_metrics(
-        [document_matches(identity, name, matchers, ambiguous, ambiguous_names)
-         for identity, name in search_documents],
-        len(matchers[0]) + len(matchers[1]),
+    rank_metrics = _build_search_rank_metrics(
+        case, search_payload, search_documents, ranked_chunk_texts, ambiguous, ambiguous_names
     )
-    chunk_rank_metrics = compute_marker_rank_metrics(ranked_chunk_texts, case.relevant_chunks)
-    rank_metrics = {
-        key: value
-        for key, value in {
-            "documents": document_rank_metrics,
-            "chunks": chunk_rank_metrics,
-        }.items()
-        if value is not None
-    }
-    if search_payload is None:
-        rank_metrics = {}
 
     evidence = evaluate_answer_evidence(
         case,
@@ -4233,15 +4427,7 @@ def evaluate_execution_detail(
         append_failure_if(search_payload is None, failed_checks, "auxiliary_search_unavailable")
         append_failure_if(not top_document_ok, failed_checks, "top_document")
         append_failure_if(not retrieval_contains_required, failed_checks, "retrieval_contains_required")
-    if not terminal_answer(execution_detail) or (
-        turn_payload is not None and (
-            not terminal_answer(turn_payload)
-            or any(
-                not same_json_evidence(turn_payload.get(key), execution_detail.get(key))
-                for key in ("answerDisposition", "verificationState", "clarification")
-            )
-        )
-    ):
+    if not _turn_answer_matches_execution(execution_detail, turn_payload):
         evidence["answerPass"] = False
         failed_checks.append("answer_terminal")
     failed_checks.extend(evidence["failedChecks"])
@@ -4498,11 +4684,39 @@ def existing_file_id(path: Path) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
+def _validate_distinct_output_paths(outputs: list[Path]) -> tuple[set[Path], set[tuple[int, int]]]:
+    names = set(outputs)
+    if len(names) != len(outputs):
+        raise ValueError("benchmark outputs must have distinct paths")
+    files: set[tuple[int, int]] = set()
+    for path in outputs:
+        for parent in path.parents:
+            if parent in names:
+                raise ValueError(f"benchmark output also used as a directory: {parent}")
+        identity = existing_file_id(path)
+        if identity is None:
+            continue
+        if identity in files:
+            raise ValueError("benchmark outputs refer to the same file")
+        files.add(identity)
+    return names, files
+
+
+def _reject_input_overwrite(
+    inputs: set[Path | None], names: set[Path], files: set[tuple[int, int]]
+) -> None:
+    for source in inputs:
+        if source is None:
+            continue
+        if source.resolve() in names or (files and existing_file_id(source) in files):
+            raise ValueError("benchmark output would overwrite an input")
+
+
 def plan_results(
     args: argparse.Namespace, suite_paths: Sequence[Path], documents: Sequence[Path]
 ) -> ResultPaths:
     reports = [Path(args.output).resolve()] if args.output else []
-    suites = []
+    suites: list[Path] = []
     rank_trend = None
     if args.output_dir:
         directory = Path(args.output_dir)
@@ -4517,21 +4731,7 @@ def plan_results(
     outputs = reports + suites + ([rank_trend] if rank_trend else [])
     if not outputs:
         return ResultPaths(reports, suites, rank_trend)
-    names = set(outputs)
-    if len(names) != len(outputs):
-        raise ValueError("benchmark outputs must have distinct paths")
-    files = set()
-    for path in outputs:
-        for parent in path.parents:
-            if parent in names:
-                raise ValueError(f"benchmark output also used as a directory: {parent}")
-        identity = existing_file_id(path)
-        if identity is None:
-            continue
-        if identity in files:
-            raise ValueError("benchmark outputs refer to the same file")
-        files.add(identity)
-
+    names, files = _validate_distinct_output_paths(outputs)
     inputs = {
         *suite_paths,
         *documents,
@@ -4541,11 +4741,7 @@ def plan_results(
         args.data_state_file,
         session_cookie_path(os.environ),
     }
-    for source in inputs:
-        if source is None:
-            continue
-        if source.resolve() in names or (files and existing_file_id(source) in files):
-            raise ValueError("benchmark output would overwrite an input")
+    _reject_input_overwrite(inputs, names, files)
     return ResultPaths(reports, suites, rank_trend)
 
 
@@ -4851,7 +5047,7 @@ def main() -> int:
             print(f"ordinary preflight failed: {error}", file=sys.stderr)
             return 2
     else:
-        runtime_version = client.get_json("/version")
+        runtime_version = client.get_json(VERSION_ENDPOINT_PATH)
     if not isinstance(runtime_version, dict) or any(
         not isinstance(runtime_version.get(key), str)
         or not runtime_version[key].strip()

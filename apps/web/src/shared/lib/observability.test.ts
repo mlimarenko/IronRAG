@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { TELEMETRY_CONSENT_STORAGE_KEY } from './telemetry/consent'
-
 type Handler = (metric: { value: number; rating: string }) => void
 
 const otelModules = [
@@ -193,11 +191,8 @@ function mockSdk() {
 }
 
 async function grantConsent() {
-  localStorage.setItem(TELEMETRY_CONSENT_STORAGE_KEY, 'granted')
-  // The bridge resolves an anonymous visitor before the stored pre-sign-in
-  // choice becomes active; a cold store is not anonymous yet.
   const consent = await import('./telemetry/consent')
-  consent.clearAccountTelemetryConsent()
+  consent.setTelemetryEnabled(true)
   vi.stubEnv('VITE_OTEL_EXPORTER_OTLP_ENDPOINT', '/otlp')
   vi.stubEnv('VITE_OTEL_SERVICE_NAME', 'ironrag-web-test')
   vi.stubEnv('VITE_OTEL_SERVICE_VERSION', '1.2.3')
@@ -229,8 +224,9 @@ describe('observability', () => {
     expect(sdk.setGlobalTracerProvider).not.toHaveBeenCalled()
   })
 
-  it('does not load exporters after an explicit denial', async () => {
-    localStorage.setItem(TELEMETRY_CONSENT_STORAGE_KEY, 'denied')
+  it('does not load exporters when disabled by deployment config', async () => {
+    const consent = await import('./telemetry/consent')
+    consent.setTelemetryEnabled(false)
     vi.stubEnv('VITE_OTEL_EXPORTER_OTLP_ENDPOINT', '/otlp')
     const sdk = mockSdk()
     const { initObservability } = await import('./observability')
@@ -242,9 +238,8 @@ describe('observability', () => {
   })
 
   it('stays a no-op when no OTLP endpoint was baked into the image', async () => {
-    localStorage.setItem(TELEMETRY_CONSENT_STORAGE_KEY, 'granted')
     const consent = await import('./telemetry/consent')
-    consent.clearAccountTelemetryConsent()
+    consent.setTelemetryEnabled(true)
     vi.stubEnv('VITE_OTEL_EXPORTER_OTLP_ENDPOINT', '')
     const sdk = mockSdk()
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined)
@@ -413,17 +408,13 @@ describe('observability', () => {
     expect(sdk.disableLogs).toHaveBeenCalled()
   })
 
-  it('does not start while an account preference is loading or failed', async () => {
+  it('does not start before deployment telemetry flag is resolved', async () => {
     vi.stubEnv('VITE_OTEL_EXPORTER_OTLP_ENDPOINT', '/otlp')
     const sdk = mockSdk()
     const consent = await import('./telemetry/consent')
-    consent.beginAccountTelemetryConsent('principal-a')
+    consent.resetTelemetryConsentForTests()
     const { initObservability } = await import('./observability')
 
-    await initObservability()
-    expect(sdk.otlpTraceExporter).not.toHaveBeenCalled()
-
-    consent.failAccountTelemetryConsent('principal-a')
     await initObservability()
     expect(sdk.otlpTraceExporter).not.toHaveBeenCalled()
     expect(sdk.registerInstrumentations).not.toHaveBeenCalled()

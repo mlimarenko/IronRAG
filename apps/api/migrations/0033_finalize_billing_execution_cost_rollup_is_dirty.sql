@@ -1,0 +1,8 @@
+ALTER INDEX IF EXISTS public.idx_billing_execution_cost_rollup_state_due_is_dirty
+    RENAME TO idx_billing_execution_cost_rollup_state_due;
+ALTER INDEX IF EXISTS public.idx_billing_execution_cost_rollup_state_library_is_dirty
+    RENAME TO idx_billing_execution_cost_rollup_state_library_dirty;
+ALTER INDEX IF EXISTS public.idx_billing_execution_cost_rollup_state_workspace_is_dirty
+    RENAME TO idx_billing_execution_cost_rollup_state_workspace_dirty;
+
+ANALYZE public.billing_execution_cost_rollup_state;

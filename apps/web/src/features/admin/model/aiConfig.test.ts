@@ -342,7 +342,12 @@ describe('required binding purposes', () => {
   it('offers a decision-only provider only for the decision purposes', () => {
     const decisionProvider = provider({
       id: 'provider-typesafe',
-      capabilities: { decision: 'supported' },
+      capabilities: {
+        chat: 'unsupported',
+        embeddings: 'unsupported',
+        decision: 'supported',
+      },
+      runtime: { kind: 'typesafe_system_one' },
     })
     expect(isDecisionBindingPurpose('query_rerank')).toBe(true)
     expect(isDecisionBindingPurpose('graph_entity_type')).toBe(true)
@@ -351,6 +356,21 @@ describe('required binding purposes', () => {
     expect(providerServesPurpose(decisionProvider, 'graph_entity_type')).toBe(true)
     expect(providerServesPurpose(decisionProvider, 'extract_graph')).toBe(false)
     expect(providerServesPurpose(account().provider, 'extract_graph')).toBe(true)
+
+    const multiCapabilityProvider = provider({
+      id: 'provider-nvidia',
+      kind: 'nvidia',
+      capabilities: {
+        chat: 'supported',
+        embeddings: 'supported',
+        decision: 'supported',
+      },
+      runtime: { kind: 'openai_compatible' },
+    })
+    expect(providerServesPurpose(multiCapabilityProvider, 'extract_graph')).toBe(true)
+    expect(providerServesPurpose(multiCapabilityProvider, 'embed_chunk')).toBe(true)
+    expect(providerServesPurpose(multiCapabilityProvider, 'query_rerank')).toBe(true)
+    expect(providerServesPurpose(multiCapabilityProvider, 'graph_entity_type')).toBe(true)
   })
 
   it('uses typed allowed purposes as the only model eligibility authority', () => {

@@ -105,29 +105,6 @@ pub(super) fn runtime_graph_evidence_document_filter(
     (!document_ids.is_empty()).then_some(" and (evidence.document_id = any($6::uuid[])) is true")
 }
 
-pub async fn list_runtime_graph_evidence_by_target_with_executor<'e, E>(
-    executor: E,
-    library_id: Uuid,
-    target_kind: &str,
-    target_id: Uuid,
-) -> Result<Vec<RuntimeGraphEvidenceRow>, sqlx::Error>
-where
-    E: Executor<'e, Database = Postgres>,
-{
-    sqlx::query_as::<_, RuntimeGraphEvidenceRow>(
-        "select id, library_id, target_kind, target_id, document_id, revision_id, chunk_id, source_file_name,
-            page_ref, evidence_text, confidence_score, created_at
-         from runtime_graph_evidence
-         where library_id = $1 and target_kind = $2 and target_id = $3
-         order by created_at desc, id desc",
-    )
-    .bind(library_id)
-    .bind(target_kind)
-    .bind(target_id)
-    .fetch_all(executor)
-    .await
-}
-
 /// Streams only evidence text for summary composition, without limiting the
 /// evidence considered by the independent current-source admission query.
 pub fn stream_runtime_graph_evidence_text_by_target_with_executor<'e, E>(

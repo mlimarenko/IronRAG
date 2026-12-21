@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    agent_runtime::task::{RuntimeTask, RuntimeTaskSpec, TextRuntimeTask},
+    agent_runtime::task::{RuntimeTask, RuntimeTaskSpec},
     domains::{
         agent_runtime::{
             RuntimeOutputMode, RuntimeRecoveryPolicy, RuntimeStageKind, RuntimeSurfaceKind,
@@ -273,8 +273,6 @@ impl RuntimeTask for QueryAnswerTask {
         QueryAnswerTaskFailure::new(reason_code, reason_summary_redacted)
     }
 }
-
-impl TextRuntimeTask for QueryAnswerTask {}
 
 #[cfg(test)]
 mod tests {

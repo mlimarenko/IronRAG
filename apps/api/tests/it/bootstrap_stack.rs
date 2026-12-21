@@ -24,12 +24,13 @@ use ironrag_backend::{
     },
 };
 
-// Twelve providers and seventy models since IRG-182 added the TypeSafe Jev
-// decision provider with its single `jev-latest` model. The numbers are pinned
-// rather than derived because a bootstrap that silently seeds fewer rows than
-// the release intended is exactly the state this test exists to catch.
-const SEEDED_PROVIDER_COUNT: i64 = 12;
-const SEEDED_MODEL_COUNT: i64 = 80;
+// Thirteen providers and 109 models since IRG-776 added NVIDIA NIM (29 models
+// covering multimodal/text chat, asymmetric embeddings and SystemOne decision
+// models). The numbers are pinned rather than derived because a bootstrap that
+// silently seeds fewer rows than the release intended is exactly the state
+// this test exists to catch.
+const SEEDED_PROVIDER_COUNT: i64 = 13;
+const SEEDED_MODEL_COUNT: i64 = 109;
 
 struct BootstrapStackFixture {
     state: AppState,
@@ -112,11 +113,11 @@ async fn fresh_startup_bootstraps_postgres_catalog_and_knowledge_plane() -> Resu
         let extended_providers = sqlx::query_scalar::<_, i64>(
             "select count(*)::bigint
              from ai_provider_catalog
-             where provider_kind in ('qwen', 'litellm')",
+             where provider_kind in ('qwen', 'nvidia', 'litellm')",
         )
         .fetch_one(&fixture.state.persistence.postgres)
         .await?;
-        assert_eq!(extended_providers, 2, "Qwen and LiteLLM provider rows must be seeded");
+        assert_eq!(extended_providers, 3, "Qwen, NVIDIA and LiteLLM provider rows must be seeded");
 
         // A rouble router row read as dollars multiplies every reported cost.
         // The row carries the listing's currency, not a hardcoded one.

@@ -16,7 +16,7 @@ use super::{
     EmbeddingRequest, EmbeddingResponse, LlmGateway, ToolUseRequest, ToolUseResponse,
     UnifiedGateway, VisionRequest, VisionResponse,
     chat::{NativeChatCall, chat_span},
-    embeddings::{EmbeddingsCall, validate_embedding_inputs},
+    embeddings::{EmbeddingInputRole, EmbeddingsCall, validate_embedding_inputs},
     openai_compatible::{
         OpenAiCompatibleContentPart, OpenAiCompatibleImageUrl, OpenAiCompatibleMessage,
         OpenAiCompatibleMessageContent,
@@ -410,6 +410,7 @@ impl LlmGateway for UnifiedGateway {
                 provider_kind: &request.provider_kind,
                 model_name: &request.model_name,
                 input: serde_json::Value::String(request.input.clone()),
+                input_role: EmbeddingInputRole::Query,
                 extra_parameters_json: &request.extra_parameters_json,
                 resolved: &resolved,
                 endpoint_url: &endpoint_url,
@@ -458,27 +459,6 @@ impl LlmGateway for UnifiedGateway {
             &serde_json::json!(&request.inputs),
         )?;
 
-        if request.inputs.len() == 1 {
-            let response = self
-                .embed(EmbeddingRequest {
-                    provider_kind: request.provider_kind.clone(),
-                    model_name: request.model_name.clone(),
-                    input: request.inputs[0].clone(),
-                    api_key_override: request.api_key_override.clone(),
-                    base_url_override: request.base_url_override.clone(),
-                    extra_parameters_json: request.extra_parameters_json.clone(),
-                    dispatch: request.dispatch.clone(),
-                })
-                .await?;
-            return Ok(EmbeddingBatchResponse {
-                provider_kind: response.provider_kind,
-                model_name: response.model_name,
-                dimensions: response.dimensions,
-                embeddings: vec![response.embedding],
-                usage_json: response.usage_json,
-            });
-        }
-
         let resolved = Self::resolve_provider_attested(
             &request.provider_kind,
             request.api_key_override.as_deref(),
@@ -495,6 +475,7 @@ impl LlmGateway for UnifiedGateway {
                 provider_kind: &request.provider_kind,
                 model_name: &request.model_name,
                 input: serde_json::json!(request.inputs.clone()),
+                input_role: EmbeddingInputRole::Passage,
                 extra_parameters_json: &request.extra_parameters_json,
                 resolved: &resolved,
                 endpoint_url: &endpoint_url,

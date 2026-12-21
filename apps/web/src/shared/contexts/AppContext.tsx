@@ -22,7 +22,7 @@ import {
   type Locale,
 } from '@/shared/types'
 import { mapCatalogLibrary, mapShellLibrary } from '@/shared/lib/library'
-import { markTelemetryConsentPending } from '@/shared/lib/telemetry/consent'
+import { setTelemetryEnabled } from '@/shared/lib/telemetry/consent'
 import {
   readScopePreference,
   writeScopePreference,
@@ -130,6 +130,8 @@ function mapSessionToState(session: SessionResolveResponse, locale: Locale) {
 
   const isBootstrapRequired =
     session.mode === 'bootstrap_required' || (session.bootstrapStatus?.setupRequired ?? false)
+
+  setTelemetryEnabled(session.bootstrapStatus.telemetryEnabled ?? true)
 
   return {
     user,
@@ -585,7 +587,6 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
     // an ordinary failure, not a "your session expired" banner on top of a
     // sign-out the user asked for.
     markSessionSignedOut()
-    markTelemetryConsentPending()
     // The response clears the browser cookie; a later sign-in must not race it.
     const logoutRequest = pendingSignOut.current ?? authApi.logout().catch(() => undefined)
     pendingSignOut.current = logoutRequest

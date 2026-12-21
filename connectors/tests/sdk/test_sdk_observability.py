@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import structlog
@@ -18,6 +19,8 @@ from ironrag_connector.version import connector_version
 
 def test_redaction_processor_and_service_binding() -> None:
     configure_logging("info")
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
     context = structlog.contextvars.get_contextvars()
     assert context["service"] == "ironrag-connector"
     assert context["release"] == connector_version()

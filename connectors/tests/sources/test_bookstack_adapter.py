@@ -96,6 +96,9 @@ class FakeBookStack:
         for page in self.pages:
             yield page
 
+    async def get_page_metadata(self, page_id: int) -> dict[str, Any]:
+        return {**self.pages[0], "id": page_id, "created_by": {"name": "Ada Example"}}
+
     async def export_page(self, page_id: int, fmt: str) -> tuple[bytes, str]:
         return self.page_export
 
@@ -163,7 +166,7 @@ async def test_iter_items_yields_page_ref(adapter: BookStackAdapter) -> None:
     assert ref.kind == KIND_PAGE
     assert ref.item_id == "1"
     assert ref.external_key == "bookstack:page:1"
-    assert ref.change_token == "2026-01-01T00:00:00Z"
+    assert ref.change_token == "markdown:creator:2026-01-01T00:00:00Z"
     assert ref.routing_facts["name"] == "Hello"
     assert ref.routing_facts["book"] == "the-book"
     assert ref.routing_facts["tag"] == ["docs"]
@@ -198,6 +201,7 @@ async def test_fetch_returns_page_with_dependents(adapter: BookStackAdapter) -> 
     assert item.ref.kind == KIND_PAGE
     assert item.mime_type == "text/markdown"
     assert item.file_name == "hello.md"
+    assert item.payload.endswith(b"BookStack page created by: Ada Example\n")
     assert item.document_hint == "http://wiki.example.com/books/the-book/page/hello"
     kinds = [d.ref.kind for d in item.dependents]
     assert KIND_ATTACHMENT in kinds
@@ -213,6 +217,26 @@ async def test_fetch_returns_page_with_dependents(adapter: BookStackAdapter) -> 
     assert att_dep.ref.external_key == "bookstack:attachment:99"
     assert att_dep.title == "Hello: spec.pdf"
     assert att_dep.document_hint == "http://wiki.example.com/attachments/99"
+
+
+@pytest.mark.asyncio
+async def test_page_creator_is_not_inferred_from_editor_or_owner() -> None:
+    class NoCreator(FakeBookStack):
+        async def get_page_metadata(self, page_id: int) -> dict[str, Any]:
+            return {
+                **self.pages[0],
+                "updated_by": {"name": "Editor"},
+                "owned_by": {"name": "Owner"},
+            }
+
+    client = NoCreator()
+    adapter = _adapter_with(client)
+    ref = await anext(adapter.iter_items())
+    result = await adapter.fetch(ref)
+    assert isinstance(result, SourceFetchMaterialized)
+    assert result.item.payload == client.page_export[0]
+    client.pages[0] = {**client.pages[0], "updated_at": "2026-02-01T00:00:00Z"}
+    assert isinstance(await adapter.fetch(ref), SourceFetchDeferred)
 
 
 @pytest.mark.asyncio

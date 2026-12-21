@@ -379,6 +379,9 @@ pub struct Settings {
     /// to `true` so the worker container picks up garbage automatically
     /// once a deployment is healthy enough to run it.
     pub maintenance_enabled: bool,
+    /// Enables browser telemetry export to the configured OTLP endpoint.
+    /// Defaults to `true`; set `IRONRAG_TELEMETRY_ENABLED=false` to disable.
+    pub telemetry_enabled: bool,
     /// Wall-clock interval between scheduler ticks. Each tick reaps
     /// stale leases and picks at most one due (class, scope) pair per
     /// configured class.

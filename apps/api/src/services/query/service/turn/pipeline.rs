@@ -454,7 +454,7 @@ impl QueryService {
         )
         .await;
 
-        let terminal_execution = finalize_agent_runtime_execution(
+        let terminal_execution = finalize_runtime_execution(
             QueryFinalization {
                 state,
                 command: &command,
@@ -687,7 +687,7 @@ impl QueryService {
             Err(failure) => make_query_terminal_failure_outcome(failure),
         };
 
-        let terminal_execution = finalize_grounded_runtime_execution(
+        let terminal_execution = finalize_runtime_execution(
             QueryFinalization {
                 state,
                 command: &command,

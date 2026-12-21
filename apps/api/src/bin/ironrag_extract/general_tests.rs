@@ -226,6 +226,19 @@ async fn pdf_count_uses_public_counter_above_pilot_limit_without_models() -> any
 }
 
 #[tokio::test]
+async fn visual_mime_describes_the_decoded_payload_not_the_upload_name() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut cursor = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(4, 3).write_to(&mut cursor, image::ImageFormat::Jpeg)?;
+    let bytes = cursor.into_inner();
+    let path = directory.path().join("image.png");
+    std::fs::write(&path, &bytes)?;
+    let output = super::runner::extract_native(request(path, "image/png", &bytes)).await?;
+    assert_eq!(output.visual_inputs[0].mime, "image/jpeg");
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_image_preserves_vision_payload() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let mut cursor = Cursor::new(Vec::new());
@@ -261,6 +274,9 @@ async fn native_two_frame_tiff_passes_real_parent_validation() -> anyhow::Result
     let bytes = two_frame_tiff()?;
     let path = directory.path().join("two-frames.tiff");
     std::fs::write(&path, &bytes)?;
+    let mislabelled =
+        super::runner::extract_native(request(path.clone(), "image/png", &bytes)).await?;
+    assert_eq!(mislabelled.visual_inputs.len(), 2);
     let input = request(path, "image/tiff", &bytes);
     let child_request = serde_json::from_slice(&serde_json::to_vec(&input)?)?;
     let output = super::runner::extract_native(child_request).await?;
@@ -307,6 +323,54 @@ async fn picture_only_tiff_join_counts_toward_text_budget() -> anyhow::Result<()
             .to_string()
             .contains("aggregate_content_limit")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn odt_is_read_as_a_text_document_not_a_workbook() -> anyhow::Result<()> {
+    use ironrag_backend::shared::extraction::file_extract::detect_upload_file_kind;
+    let mime = "application/vnd.oasis.opendocument.text";
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("mimetype", options)?;
+    zip.write_all(mime.as_bytes())?;
+    zip.start_file("content.xml", options)?;
+    zip.write_all(br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink"><office:body><office:text><text:p>Maintenance window</text:p>
+    <text:p><draw:frame><draw:image xlink:href="Pictures/chart.png"/></draw:frame></text:p>
+    <text:p><draw:frame><draw:image xlink:href="Pictures/chart.png"/></draw:frame></text:p>
+    </office:text></office:body></office:document-content>"#)?;
+    zip.start_file("Pictures/chart.png", options)?;
+    zip.write_all(&super::input::png(&image::DynamicImage::new_rgb8(32, 32))?)?;
+    zip.start_file("Pictures/unused.png", options)?;
+    zip.write_all(&super::input::png(&image::DynamicImage::new_rgb8(32, 32))?)?;
+    let bytes = zip.finish()?.into_inner();
+    assert_eq!(
+        detect_upload_file_kind(Some("notes.odt"), Some("application/octet-stream"), &bytes)
+            .as_str(),
+        "odt"
+    );
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("notes.odt");
+    std::fs::write(&path, &bytes)?;
+    let input = request(path, mime, &bytes);
+    let child_request = serde_json::from_slice(&serde_json::to_vec(&input)?)?;
+    let output = super::runner::extract_native(child_request).await?;
+    let output = ironrag_backend::integrations::xberg::validate_response(
+        ironrag_backend::integrations::extraction_protocol::Response::new(
+            Ok(output),
+            std::time::Duration::ZERO,
+            None,
+        ),
+        &input,
+    )?;
+    assert_eq!(output.unit_kind, "document");
+    assert!(output.content.contains("Maintenance window"));
+    assert_eq!(output.visual_inputs.len(), 2);
+    for (index, visual) in output.visual_inputs.iter().enumerate() {
+        assert_eq!(visual.native_index, index as u32);
+        assert_eq!(visual.source_path.as_deref(), Some("Pictures/chart.png"));
+    }
     Ok(())
 }
 

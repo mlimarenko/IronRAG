@@ -2,6 +2,7 @@
 //! `binding_eligibility::validate_binding_target`.
 
 use super::*;
+use crate::domains::provider_profiles::TYPESAFE_SYSTEM_ONE_RUNTIME_KIND;
 
 const GENERATIVE_PURPOSES: [AiBindingPurpose; 6] = [
     AiBindingPurpose::ExtractText,
@@ -15,11 +16,26 @@ const GENERATIVE_PURPOSES: [AiBindingPurpose; 6] = [
 const DECISION_PURPOSES: [AiBindingPurpose; 2] =
     [AiBindingPurpose::QueryRerank, AiBindingPurpose::GraphEntityType];
 
-/// A provider that declares the typed decision capability — the TypeSafe
-/// System One shape the seed ships.
+/// A decision-only provider — the `TypeSafe` System One shape the seed ships.
 fn decision_provider() -> ProviderCatalogEntry {
     let mut provider = sample_provider("provider-alpha");
+    provider.profile.runtime.kind = TYPESAFE_SYSTEM_ONE_RUNTIME_KIND.to_string();
+    provider.runtime.kind = TYPESAFE_SYSTEM_ONE_RUNTIME_KIND.to_string();
+    provider.capabilities.chat = ProviderCapabilityState::Unsupported;
+    provider.capabilities.embeddings = ProviderCapabilityState::Unsupported;
     provider.capabilities.decision = ProviderCapabilityState::Supported;
+    provider.profile.capabilities = provider.capabilities.clone();
+    provider
+}
+
+/// A multi-capability provider (such as `NVIDIA NIM` or `LiteLLM`) that serves
+/// chat, embeddings and `SystemOne` decision models under one endpoint.
+fn multi_capability_decision_provider() -> ProviderCatalogEntry {
+    let mut provider = sample_provider("nvidia");
+    provider.capabilities.decision = ProviderCapabilityState::Supported;
+    provider.profile.capabilities = provider.capabilities.clone();
+    provider.runtime.decision_path = Some("/systemone".to_string());
+    provider.profile.runtime.decision_path = Some("/systemone".to_string());
     provider
 }
 
@@ -182,4 +198,55 @@ fn a_binding_state_outside_the_enum_is_a_bad_request() {
     for state in ["bogus", "inactive", "", "Active"] {
         assert!(matches!(validated_binding_state(state), Err(ApiError::BadRequest(_))));
     }
+}
+
+#[test]
+fn multi_capability_provider_allows_generative_models_and_confines_decision_models() {
+    let provider = multi_capability_decision_provider();
+    let chat_model = model_allowing(&provider, GENERATIVE_PURPOSES.to_vec());
+    for purpose in GENERATIVE_PURPOSES {
+        assert!(
+            validate_binding_target(BindingTarget {
+                purpose,
+                provider: &provider,
+                model: &chat_model,
+                account_credential_state: "active",
+            })
+            .is_ok(),
+            "multi-capability provider must allow generative model for {}",
+            purpose.as_str()
+        );
+    }
+
+    let mut decision_model = model_allowing(&provider, DECISION_PURPOSES.to_vec());
+    decision_model.metadata_json = serde_json::json!({"runtimeKind": "typesafe_system_one"});
+    for purpose in DECISION_PURPOSES {
+        assert!(
+            validate_binding_target(BindingTarget {
+                purpose,
+                provider: &provider,
+                model: &decision_model,
+                account_credential_state: "active",
+            })
+            .is_ok()
+        );
+    }
+    assert!(matches!(
+        validate_model_purposes_for_provider_and_metadata(
+            &provider,
+            &[AiBindingPurpose::QueryAnswer],
+            &decision_model.metadata_json,
+        ),
+        Err(ApiError::BadRequest(_))
+    ));
+
+    let non_decision_provider = sample_provider("provider-alpha");
+    assert!(matches!(
+        validate_model_purposes_for_provider_and_metadata(
+            &non_decision_provider,
+            &[AiBindingPurpose::QueryRerank],
+            &decision_model.metadata_json,
+        ),
+        Err(ApiError::BadRequest(_))
+    ));
 }

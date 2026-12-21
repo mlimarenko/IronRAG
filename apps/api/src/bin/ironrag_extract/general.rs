@@ -16,6 +16,7 @@ pub(super) fn mime(request: &Request, extension: &str) -> anyhow::Result<&'stati
     let essence = request.mime.split(';').next().unwrap_or_default().trim();
     Ok(match essence {
         "application/pdf" => "application/pdf",
+        "application/vnd.oasis.opendocument.text" => "application/vnd.oasis.opendocument.text",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         }

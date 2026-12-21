@@ -342,7 +342,7 @@ const ORPHAN_CONTENT_MUTATION_BATCH_LIMIT: i64 = 100;
 
 /// Settles accepted/running `content_mutation` rows stranded after their
 /// document was deleted, mirroring passes 3 and 4 of
-/// `scripts/ops/reconcile-nonterminal-owners.sql`.
+/// `apps/api/ops/reconcile-nonterminal-owners.sql`.
 async fn reconcile_orphan_content_mutations(state: &AppState) {
     let stale_before = chrono::Utc::now()
         - chrono::Duration::from_std(ORPHAN_CONTENT_MUTATION_STALE_AFTER)

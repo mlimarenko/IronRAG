@@ -237,7 +237,7 @@ impl VectorKind {
 }
 
 /// Canonical chunk-vector lifecycle category. The four values mirror
-/// `scripts/ops/collect_vector_lifecycle_state.py` and the contract's
+/// `apps/api/ops/collect_vector_lifecycle_state.py` and the contract's
 /// `LIFECYCLE_CATEGORIES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LifecycleCategory {
@@ -266,7 +266,7 @@ impl LifecycleCategory {
     }
 
     /// The integer tag the bounded probe SQL classifies a chunk vector with.
-    /// It mirrors `scripts/ops/collect_vector_lifecycle_state.py`'s
+    /// It mirrors `apps/api/ops/collect_vector_lifecycle_state.py`'s
     /// `CATEGORY_NAMES` order and the tags in
     /// `infra::postgres::pg_search_store::vector_inventory`.
     #[must_use]
@@ -408,6 +408,9 @@ impl VectorLifecycleInstruments {
                 .f64_histogram(METRIC_GC_DURATION_SECONDS)
                 .with_description("Wall time of one GC dispatch")
                 .with_unit("s")
+                .with_boundaries(
+                    crate::observability::metrics::DURATION_SECONDS_HISTOGRAM_BUCKETS.to_vec(),
+                )
                 .build(),
             gc_backlog_vectors: meter
                 .u64_gauge(METRIC_GC_BACKLOG_VECTORS)

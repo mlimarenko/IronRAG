@@ -56,6 +56,7 @@ pub fn router() -> Router<AppState> {
             get(library::list_context_bundles),
         )
         .route("/knowledge/libraries/{library_id}/summary", get(library::get_library_summary))
+        .route("/knowledge/libraries/{library_id}/graph/preview", get(get_graph_preview))
         .route(
             "/knowledge/libraries/{library_id}/graph/preparations",
             post(create_graph_preparation),
@@ -505,6 +506,83 @@ impl From<KnowledgeChunkRow> for KnowledgeMentionedChunkRow {
             occurred_until: row.occurred_until,
         }
     }
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphPreviewNode {
+    id: Uuid,
+    label: String,
+    node_type: String,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphPreviewEdge {
+    from_node_id: Uuid,
+    to_node_id: Uuid,
+    relation_type: String,
+    support_count: i32,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct GraphPreviewResponse {
+    nodes: Vec<GraphPreviewNode>,
+    edges: Vec<GraphPreviewEdge>,
+}
+
+/// Return a bounded preview of the current published graph.
+///
+/// While the full graph is being prepared, show up to 200 relations with
+/// current evidence for both endpoints and the relation itself. An empty
+/// preview does not imply that the library has no documents.
+#[utoipa::path(
+    get,
+    path = "/v1/knowledge/libraries/{libraryId}/graph/preview",
+    tag = "knowledge",
+    operation_id = "getKnowledgeGraphPreview",
+    params(("libraryId" = uuid::Uuid, Path, description = "Library identifier")),
+    responses(
+        (status = 200, description = "Up to 200 visible non-document relations", body = GraphPreviewResponse),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Library not found"),
+    ),
+)]
+pub async fn get_graph_preview(
+    auth: AuthContext,
+    State(state): State<AppState>,
+    Path(library_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let _ = load_library_and_authorize(&auth, &state, library_id, POLICY_KNOWLEDGE_READ).await?;
+    let rows = repositories::graph_preview(&state.persistence.postgres, library_id)
+        .await
+        .map_err(|error| ApiError::internal_with_log(error, "graph preview unavailable"))?;
+    let mut nodes = BTreeMap::new();
+    let mut edges = Vec::with_capacity(rows.len());
+    for row in rows {
+        nodes.entry(row.from_node_id).or_insert(GraphPreviewNode {
+            id: row.from_node_id,
+            label: row.from_label,
+            node_type: row.from_node_type,
+        });
+        nodes.entry(row.to_node_id).or_insert(GraphPreviewNode {
+            id: row.to_node_id,
+            label: row.to_label,
+            node_type: row.to_node_type,
+        });
+        edges.push(GraphPreviewEdge {
+            from_node_id: row.from_node_id,
+            to_node_id: row.to_node_id,
+            relation_type: row.relation_type,
+            support_count: row.support_count,
+        });
+    }
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(GraphPreviewResponse { nodes: nodes.into_values().collect(), edges }),
+    )
+        .into_response())
 }
 
 /// Prepare the published graph for download.

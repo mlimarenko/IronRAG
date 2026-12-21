@@ -431,6 +431,33 @@ def validate_links(value: Any, label: str) -> dict:
     }
 
 
+def _reference_identity(item: dict[str, Any], window: bool, label: str) -> dict[str, Any]:
+    if window:
+        start, end = document_window_bounds(item, label)
+        return {
+            "documentId": require_uuid(item["documentId"], f"{label}.documentId"),
+            "sliceStartOffset": start,
+            "sliceEndOffset": end,
+        }
+    return {
+        "id": require_uuid(item["id"], f"{label}.id"),
+        "documentId": optional_uuid(item.get("documentId"), f"{label}.documentId"),
+    }
+
+
+def _validate_reference_byte_range(item: dict[str, Any], label: str) -> tuple[Any, Any]:
+    byte_start = item.get("byteStart")
+    byte_end = item.get("byteEnd")
+    if (byte_start is None) != (byte_end is None):
+        raise ValueError(f"{label} byte range requires both bounds")
+    if byte_start is not None:
+        require_nonnegative_int(byte_start, f"{label}.byteStart")
+        require_nonnegative_int(byte_end, f"{label}.byteEnd")
+        if byte_start >= byte_end:
+            raise ValueError(f"invalid {label} byte range")
+    return byte_start, byte_end
+
+
 def validate_reference_item(raw_item: Any, catalog: benchmark.VerifiedCatalog, label: str) -> dict:
     window = isinstance(raw_item, dict) and raw_item.get("kind") == "document_window"
     locator = {"documentId", "sliceStartOffset", "sliceEndOffset"} if window else {"id"}
@@ -451,32 +478,13 @@ def validate_reference_item(raw_item: Any, catalog: benchmark.VerifiedCatalog, l
     document = catalog.by_revision.get(revision_id)
     if document is None:
         raise ValueError(f"{label} contains a foreign or stale revision")
-    if window:
-        start, end = document_window_bounds(item, label)
-        identity = {
-            "documentId": require_uuid(item["documentId"], f"{label}.documentId"),
-            "sliceStartOffset": start,
-            "sliceEndOffset": end,
-        }
-    else:
-        identity = {
-            "id": require_uuid(item["id"], f"{label}.id"),
-            "documentId": optional_uuid(item.get("documentId"), f"{label}.documentId"),
-        }
+    identity = _reference_identity(item, window, label)
     document_id = identity["documentId"]
     if kind == "chunk" and document_id is None:
         raise ValueError(f"{label} chunk requires documentId")
     if document_id is not None and document.document_id != document_id:
         raise ValueError(f"{label} contains a foreign or stale document revision pair")
-    byte_start = item.get("byteStart")
-    byte_end = item.get("byteEnd")
-    if (byte_start is None) != (byte_end is None):
-        raise ValueError(f"{label} byte range requires both bounds")
-    if byte_start is not None:
-        require_nonnegative_int(byte_start, f"{label}.byteStart")
-        require_nonnegative_int(byte_end, f"{label}.byteEnd")
-        if byte_start >= byte_end:
-            raise ValueError(f"invalid {label} byte range")
+    byte_start, byte_end = _validate_reference_byte_range(item, label)
     text_sha256 = item.get("textSha256")
     if text_sha256 is not None and not benchmark.valid_sha256(text_sha256):
         raise ValueError(f"invalid {label}.textSha256")
@@ -499,6 +507,18 @@ def validate_reference_item(raw_item: Any, catalog: benchmark.VerifiedCatalog, l
     }
 
 
+def _validate_reference_ranges_status(
+    items: list[dict[str, Any]], ranges_status: Any, label: str
+) -> None:
+    ranges = [item for item in items if item["byteStart"] is not None]
+    if ranges_status == STATUS_PRESENT and len(ranges) != len(items):
+        raise ValueError(f"{label} declared present ranges but some items lack them")
+    if ranges_status in (STATUS_ABSENT, STATUS_NOT_APPLICABLE) and ranges:
+        raise ValueError(f"{label} declared missing ranges but some items carry them")
+    if not items and ranges_status == STATUS_PRESENT:
+        raise ValueError(f"{label} without items cannot declare present ranges")
+
+
 def validate_references(value: Any, catalog: benchmark.VerifiedCatalog, label: str) -> dict:
     value = object_fields(
         value, {"status", "rangesStatus", "items"}, {"status", "rangesStatus", "items"}, label
@@ -512,10 +532,13 @@ def validate_references(value: Any, catalog: benchmark.VerifiedCatalog, label: s
     raw_items = value["items"]
     if not isinstance(raw_items, list) or len(raw_items) > MAX_REFERENCES:
         raise ValueError(f"invalid {label}.items")
-    if status == STATUS_PRESENT and not raw_items:
-        raise ValueError(f"{label} present status requires items")
-    if status != STATUS_PRESENT and raw_items:
-        raise ValueError(f"{label} items require present status")
+    if (status == STATUS_PRESENT) != bool(raw_items):
+        message = (
+            f"{label} present status requires items"
+            if status == STATUS_PRESENT
+            else f"{label} items require present status"
+        )
+        raise ValueError(message)
 
     items = []
     owners = {}
@@ -527,13 +550,7 @@ def validate_references(value: Any, catalog: benchmark.VerifiedCatalog, label: s
             )
         items.append(item)
 
-    ranges = [item for item in items if item["byteStart"] is not None]
-    if ranges_status == STATUS_PRESENT and len(ranges) != len(items):
-        raise ValueError(f"{label} declared present ranges but some items lack them")
-    if ranges_status in (STATUS_ABSENT, STATUS_NOT_APPLICABLE) and ranges:
-        raise ValueError(f"{label} declared missing ranges but some items carry them")
-    if not items and ranges_status == STATUS_PRESENT:
-        raise ValueError(f"{label} without items cannot declare present ranges")
+    _validate_reference_ranges_status(items, ranges_status, label)
     # Every reference has a unique catalog revision, even when it omits documentId.
     revisions = dict.fromkeys(item["revisionId"] for item in items)
     if list(revisions) != list(catalog.by_revision):

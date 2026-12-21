@@ -1,31 +1,6 @@
 use super::*;
 
 impl PgGraphStore {
-    pub(super) async fn active_projection_version(&self, library_id: Uuid) -> anyhow::Result<i64> {
-        sqlx::query_scalar::<_, i64>(
-            "select coalesce(
-                (
-                    select projection_version
-                    from runtime_graph_snapshot
-                    where library_id = $1
-                      and projection_version > 0
-                      and graph_status <> 'empty'
-                    limit 1
-                ),
-                (
-                    select max(projection_version)
-                    from runtime_graph_node
-                    where library_id = $1
-                ),
-                1
-            )",
-        )
-        .bind(library_id)
-        .fetch_one(&self.pool)
-        .await
-        .context("failed to load active runtime graph projection version")
-    }
-
     pub(super) async fn traverse_runtime_graph(
         &self,
         start_kind: &str,
@@ -222,80 +197,6 @@ impl PgGraphStore {
 }
 
 impl PgGraphStore {
-    pub(super) async fn list_relation_topology_by_library_impl(
-        &self,
-        library_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeRelationTopologyRow>> {
-        let projection_version = self.active_projection_version(library_id).await?;
-        let rows = sqlx::query_scalar::<_, serde_json::Value>(
-            "select jsonb_build_object(
-                'relation_id', edge.id,
-                'workspace_id', library.workspace_id,
-                'library_id', edge.library_id,
-                'predicate', edge.relation_type,
-                'normalized_assertion', edge.\u{63}anonical_key,
-                'confidence', edge.weight,
-                'support_count', edge.support_count::bigint,
-                'contradiction_state', coalesce(edge.metadata_json->>'contradiction_state', ''),
-                'freshness_generation', edge.projection_version,
-                'relation_state', coalesce(edge.metadata_json->>'relation_state', 'active'),
-                'created_at', edge.created_at,
-                'updated_at', edge.updated_at,
-                'subject_entity_id', edge.from_node_id,
-                'object_entity_id', edge.to_node_id
-            )
-            from runtime_graph_edge edge
-            join catalog_library library on library.id = edge.library_id
-            where edge.library_id = $1
-              and edge.projection_version = $2
-              and btrim(edge.relation_type) <> ''
-              and edge.from_node_id <> edge.to_node_id
-            order by edge.support_count desc, edge.updated_at desc, edge.id desc
-            limit 10000",
-        )
-        .bind(library_id)
-        .bind(projection_version)
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to list runtime relation topology by library")?;
-        decode_json_rows(rows, "failed to decode relation topology rows")
-    }
-
-    pub(super) async fn get_relation_topology_by_id_impl(
-        &self,
-        relation_id: Uuid,
-    ) -> anyhow::Result<Option<KnowledgeRelationTopologyRow>> {
-        let row = sqlx::query_scalar::<_, serde_json::Value>(
-            "select jsonb_build_object(
-                'relation_id', edge.id,
-                'workspace_id', library.workspace_id,
-                'library_id', edge.library_id,
-                'predicate', edge.relation_type,
-                'normalized_assertion', edge.\u{63}anonical_key,
-                'confidence', edge.weight,
-                'support_count', edge.support_count::bigint,
-                'contradiction_state', coalesce(edge.metadata_json->>'contradiction_state', ''),
-                'freshness_generation', edge.projection_version,
-                'relation_state', coalesce(edge.metadata_json->>'relation_state', 'active'),
-                'created_at', edge.created_at,
-                'updated_at', edge.updated_at,
-                'subject_entity_id', edge.from_node_id,
-                'object_entity_id', edge.to_node_id
-            )
-            from runtime_graph_edge edge
-            join catalog_library library on library.id = edge.library_id
-            where edge.id = $1
-              and btrim(edge.relation_type) <> ''
-              and edge.from_node_id <> edge.to_node_id
-            limit 1",
-        )
-        .bind(relation_id)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to get runtime relation topology by id")?;
-        row.map(|value| decode_json(value, "failed to decode relation topology row")).transpose()
-    }
-
     pub(super) async fn list_entity_neighborhood_impl(
         &self,
         entity_id: Uuid,

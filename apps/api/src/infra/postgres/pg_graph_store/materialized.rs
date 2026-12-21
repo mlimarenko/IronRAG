@@ -91,28 +91,6 @@ impl PgGraphStore {
         row.map(|value| decode_json(value, "failed to decode knowledge entity row")).transpose()
     }
 
-    pub(super) async fn get_entity_by_library_and_label_impl(
-        &self,
-        library_id: Uuid,
-        primary_label: &str,
-    ) -> anyhow::Result<Option<KnowledgeEntityRow>> {
-        let sql = format!(
-            "select to_jsonb(row)
-             from ({ENTITY_ROW_SQL}
-                   from knowledge_entity
-                   where library_id = $1 and \u{63}anonical_label = $2
-                   order by updated_at desc, entity_id desc
-                   limit 1) row"
-        );
-        let row = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(&*sql))
-            .bind(library_id)
-            .bind(primary_label)
-            .fetch_optional(&self.pool)
-            .await
-            .context("failed to lookup knowledge entity by label")?;
-        row.map(|value| decode_json(value, "failed to decode knowledge entity row")).transpose()
-    }
-
     pub(super) async fn list_entities_by_library_impl(
         &self,
         library_id: Uuid,
@@ -228,47 +206,6 @@ impl PgGraphStore {
             .await
             .context("failed to get knowledge relation")?;
         row.map(|value| decode_json(value, "failed to decode knowledge relation row")).transpose()
-    }
-
-    pub(super) async fn get_relation_by_library_and_assertion_impl(
-        &self,
-        library_id: Uuid,
-        normalized_assertion: &str,
-    ) -> anyhow::Result<Option<KnowledgeRelationRow>> {
-        let sql = format!(
-            "select to_jsonb(row)
-             from ({RELATION_ROW_SQL}
-                   from knowledge_relation
-                   where library_id = $1 and normalized_assertion = $2
-                   order by updated_at desc, relation_id desc
-                   limit 1) row"
-        );
-        let row = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(&*sql))
-            .bind(library_id)
-            .bind(normalized_assertion)
-            .fetch_optional(&self.pool)
-            .await
-            .context("failed to lookup knowledge relation by assertion")?;
-        row.map(|value| decode_json(value, "failed to decode knowledge relation row")).transpose()
-    }
-
-    pub(super) async fn list_relations_by_library_impl(
-        &self,
-        library_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeRelationRow>> {
-        let sql = format!(
-            "select to_jsonb(row)
-             from ({RELATION_ROW_SQL}
-                   from knowledge_relation
-                   where library_id = $1
-                   order by support_count desc, updated_at desc, relation_id desc) row"
-        );
-        let rows = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(&*sql))
-            .bind(library_id)
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to list knowledge relations by library")?;
-        decode_json_rows(rows, "failed to decode knowledge relation rows")
     }
 
     pub(super) async fn delete_entities_by_identity_keys_impl(
@@ -390,14 +327,6 @@ impl PgGraphStore {
             .await
             .context("failed to upsert knowledge evidence")?;
         decode_json(row, "failed to decode knowledge evidence row")
-    }
-
-    pub(super) async fn get_evidence_by_id_impl(
-        &self,
-        evidence_id: Uuid,
-    ) -> anyhow::Result<Option<KnowledgeEvidenceRow>> {
-        let mut rows = self.list_evidence_by_ids(&[evidence_id]).await?;
-        Ok(rows.pop())
     }
 
     pub(super) async fn list_evidence_by_ids_impl(

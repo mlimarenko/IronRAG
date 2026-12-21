@@ -60,7 +60,9 @@
 | MiniMax, DeepSeek | Для `embed_chunk` выберите другого провайдера |
 | Qwen | Модель для `embed_chunk` выбирает администратор |
 | OpenRouter, RouterAI | У встроенных моделей тарифы в USD и RUB соответственно |
-| GPTunneL, LiteLLM | Выберите модели учетной записи. Для LiteLLM укажите адрес сервера |
+| GPTunneL | Выберите модели учетной записи |
+| LiteLLM | Укажите адрес сервера и выберите модели учетной записи; чат, эмбеддинги и решения `/v1/systemone` берутся из `/models` |
+| NVIDIA NIM | Укажите ключ `integrate.api.nvidia.com`; асимметричные эмбеддинги (`nvidia/nemotron-3.5-embed-*`, `embedqa`, `arctic-embed`) получают `input_type: passage` при индексации и `query` в поиске. Для `nvidia/nemotron-3.5-embed-8b` по умолчанию передается `dimensions: 3072` (нативная ширина 4096 выше предела pgvector 4000); модели решений `nvidia/nemotron-3.5-decision-8b` и `perplexity-ai/pplx-decider-v1.3` вызываются через `/v1/systemone` |
 | [Ollama](./OLLAMA.md) | Укажите адрес сервера. В каталог включены только векторные модели |
 | TypeSafe Jev | `jev-latest` поддерживает только `query_rerank` (`Score`) и `graph_entity_type` (`Choice`) |
 
@@ -75,7 +77,16 @@
 Для документов и вопросов действует одна привязка `embed_chunk`.
 `extraParametersJson.dimensions` имеет приоритет над `metadataJson.dimensions`.
 Размерность из каталога учитывается в профиле, но сама по себе не передается
-провайдеру. Оба значения должны быть допустимыми положительными целыми числами.
+провайдеру: чтобы отправить значение по умолчанию (например, `dimensions: 3072`
+для `nvidia/nemotron-3.5-embed-8b` из-за предела pgvector 4000), запись модели
+задает `metadataJson.embeddingRequestDefaults` с тем же `dimensions`. Явное
+`extraParametersJson.dimensions` привязки имеет приоритет над этим значением.
+Оба значения должны быть допустимыми положительными целыми числами.
+
+Для асимметричных векторных моделей (`embeddingInputTypeMode: asymmetric_passage_query`
+в `metadataJson` или `extraParametersJson`) IronRAG сам добавляет
+`input_type: passage` при индексации и `input_type: query` для поискового
+запроса. Без этого параметра NVIDIA NIM отклоняет асимметричные модели.
 
 Если изменился ключ `embedding-profile:v1:<sha256>`, перестройте векторы
 затронутой библиотеки, **даже если размерность осталась прежней**. Ключ зависит

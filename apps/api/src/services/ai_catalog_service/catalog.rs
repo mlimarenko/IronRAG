@@ -1,3 +1,4 @@
+use super::runtime::parse_embedding_dimensions;
 use super::*;
 use std::collections::{BTreeSet, HashMap};
 
@@ -190,13 +191,17 @@ impl AiCatalogService {
         command: CreateModelCatalogCommand,
     ) -> Result<ModelCatalogEntry, ApiError> {
         let provider = self.get_provider_catalog(state, command.provider_catalog_id).await?;
-        validate_model_purposes_for_provider(&provider, &command.allowed_binding_purposes)?;
         let normalized = normalize_model_catalog_spec(
             &command.model_name,
             &command.lifecycle_state,
             &command.allowed_binding_purposes,
         )?;
         let metadata_json = validate_model_metadata(command.metadata_json)?;
+        validate_model_purposes_for_provider_and_metadata(
+            &provider,
+            &command.allowed_binding_purposes,
+            &metadata_json,
+        )?;
         if let Some(pricing) = &command.pricing {
             pricing.validate().map_err(ApiError::BadRequest)?;
         }
@@ -229,7 +234,6 @@ impl AiCatalogService {
                 .map_err(map_ai_write_error)?
                 .ok_or_else(|| ApiError::resource_not_found("model_catalog", command.model_id))?;
         let provider = self.get_provider_catalog(state, existing.provider_catalog_id).await?;
-        validate_model_purposes_for_provider(&provider, &command.allowed_binding_purposes)?;
         let normalized = normalize_model_catalog_spec(
             &existing.model_name,
             &command.lifecycle_state,
@@ -237,6 +241,11 @@ impl AiCatalogService {
         )?;
         let metadata_json =
             validate_model_metadata(command.metadata_json.unwrap_or(existing.metadata_json))?;
+        validate_model_purposes_for_provider_and_metadata(
+            &provider,
+            &command.allowed_binding_purposes,
+            &metadata_json,
+        )?;
         if let Some(pricing) = &command.pricing {
             pricing.validate().map_err(ApiError::BadRequest)?;
         }
@@ -444,19 +453,63 @@ pub(super) fn validate_model_metadata(
     if let Some(value) = object.get("requestPolicy") {
         parse_request_policy(value, "metadataJson.requestPolicy")?;
     }
+    let metadata_value = serde_json::Value::Object(object.clone());
     // The pair reasoning capability is owned by this exact model row. Validate
     // it here so an unattributed or malformed confirmation never persists; a
     // provider profile cannot carry it.
-    crate::domains::provider_profiles::model_reasoning_capability(&serde_json::Value::Object(
-        object.clone(),
-    ))
+    crate::domains::provider_profiles::model_reasoning_capability(&metadata_value)
+        .map_err(ApiError::BadRequest)?;
+    crate::domains::provider_profiles::model_runtime_kind(&metadata_value)
+        .map_err(ApiError::BadRequest)?;
+    crate::domains::provider_profiles::parse_embedding_input_type_mode(
+        &metadata_value,
+        "metadataJson",
+    )
     .map_err(ApiError::BadRequest)?;
+    crate::domains::provider_profiles::model_embedding_request_defaults(&metadata_value)
+        .map_err(ApiError::BadRequest)?;
+    validate_model_embedding_contract(&metadata_value)?;
     if object.contains_key("defaultRoles") {
         return Err(ApiError::BadRequest(
             "metadataJson.defaultRoles is reserved; use allowedBindingPurposes".to_string(),
         ));
     }
     Ok(serde_json::Value::Object(object))
+}
+
+fn validate_model_embedding_contract(metadata_json: &serde_json::Value) -> Result<(), ApiError> {
+    let metadata_dimensions = parse_embedding_dimensions(metadata_json, "metadataJson.dimensions")?;
+    let Some(defaults) =
+        crate::domains::provider_profiles::model_embedding_request_defaults(metadata_json)
+            .map_err(ApiError::BadRequest)?
+    else {
+        return Ok(());
+    };
+    let Some(value) = defaults.get("dimensions") else {
+        return Ok(());
+    };
+    let dimensions = value.as_u64().ok_or_else(|| {
+        ApiError::BadRequest(
+            "metadataJson.embeddingRequestDefaults.dimensions must be a positive integer"
+                .to_string(),
+        )
+    })?;
+    let dimensions = EmbeddingDimensions::try_from(dimensions).map_err(|error| {
+        ApiError::BadRequest(format!("metadataJson.embeddingRequestDefaults.dimensions {error}"))
+    })?;
+    let Some(metadata_dimensions) = metadata_dimensions else {
+        return Err(ApiError::BadRequest(
+            "metadataJson.embeddingRequestDefaults.dimensions requires metadataJson.dimensions"
+                .to_string(),
+        ));
+    };
+    if metadata_dimensions != dimensions {
+        return Err(ApiError::BadRequest(
+            "metadataJson.embeddingRequestDefaults.dimensions must equal metadataJson.dimensions"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn binding_purpose_values(purposes: &[AiBindingPurpose]) -> Vec<String> {
@@ -517,25 +570,28 @@ pub(super) fn parse_provider_profile(
     Ok(profile)
 }
 
-/// The canonical decision-capability invariant (IRG-182): `decision` is
-/// supported if and only if the runtime kind is the TypeSafe System One
-/// decision endpoint, and a decision provider declares no generative
-/// capability and only `decision` discovery paths. Enforced on every parse —
-/// create, update and read — so a hand-edited or drifted row fails closed
-/// instead of silently letting a decision provider serve a generative purpose
-/// or a generative provider claim the decision capability.
+/// The canonical decision-capability invariant (IRG-182, extended by IRG-776):
+/// - A decision-only provider (`runtime.kind == typesafe_system_one`) must
+///   declare `capabilities.decision == supported`, a valid `scoreCriteria`
+///   rubric, all generative capabilities `unsupported`, and only `decision`
+///   discovery paths.
+/// - A multi-capability provider (such as `NVIDIA NIM` or `LiteLLM`) that also
+///   declares `capabilities.decision == supported` must declare a valid
+///   `scoreCriteria` rubric and a non-empty `runtime.decisionPath`.
+/// - Enforced on every parse — create, update and read — so a hand-edited or
+///   drifted row fails closed.
 fn validate_decision_capability_invariant(
     provider_kind: &str,
     profile: &ProviderProfile,
 ) -> Result<(), ApiError> {
-    let is_decision_runtime = profile.runtime.kind == TYPESAFE_SYSTEM_ONE_RUNTIME_KIND;
+    let is_decision_only_runtime = profile.runtime.kind == TYPESAFE_SYSTEM_ONE_RUNTIME_KIND;
     let declares_decision = profile.capabilities.decision == ProviderCapabilityState::Supported;
-    if is_decision_runtime != declares_decision {
+    if is_decision_only_runtime && !declares_decision {
         return Err(ApiError::BadRequest(format!(
-            "provider {provider_kind} must declare capabilities.decision supported if and only if runtime.kind is {TYPESAFE_SYSTEM_ONE_RUNTIME_KIND}"
+            "provider {provider_kind} must declare capabilities.decision supported when runtime.kind is {TYPESAFE_SYSTEM_ONE_RUNTIME_KIND}"
         )));
     }
-    if !is_decision_runtime {
+    if !declares_decision {
         return Ok(());
     }
     let levels = &profile.runtime.score_criteria;
@@ -543,8 +599,23 @@ fn validate_decision_capability_invariant(
         || levels.iter().any(|level| level.trim().is_empty())
     {
         return Err(ApiError::BadRequest(format!(
-            "provider {provider_kind} is a decision provider ({TYPESAFE_SYSTEM_ONE_RUNTIME_KIND}) and must declare {MIN_SCORE_LEVELS}..={MAX_SCORE_LEVELS} non-empty runtime.scoreCriteria levels"
+            "provider {provider_kind} declares capabilities.decision supported and must declare {MIN_SCORE_LEVELS}..={MAX_SCORE_LEVELS} non-empty runtime.scoreCriteria levels"
         )));
+    }
+    if !is_decision_only_runtime {
+        let has_decision_path = profile
+            .runtime
+            .decision_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|path| !path.is_empty());
+        if !has_decision_path {
+            return Err(ApiError::BadRequest(format!(
+                "provider {provider_kind} declares capabilities.decision supported on runtime {} and must declare a non-empty runtime.decisionPath",
+                profile.runtime.kind
+            )));
+        }
+        return Ok(());
     }
     let caps = &profile.capabilities;
     let generative_capability_declared =
@@ -703,6 +774,41 @@ mod tests {
         ] {
             assert!(matches!(validate_model_metadata(metadata), Err(ApiError::BadRequest(_))));
         }
+    }
+
+    #[test]
+    fn model_metadata_accepts_consistent_embedding_contract_and_rejects_drift() {
+        let valid = serde_json::json!({
+            "dimensions": 3072,
+            "embeddingInputTypeMode": "asymmetric_passage_query",
+            "embeddingRequestDefaults": {"dimensions": 3072, "truncate": "END"}
+        });
+        assert!(validate_model_metadata(valid).is_ok());
+
+        let dimension_drift = serde_json::json!({
+            "dimensions": 2048,
+            "embeddingRequestDefaults": {"dimensions": 3072}
+        });
+        assert!(matches!(validate_model_metadata(dimension_drift), Err(ApiError::BadRequest(_))));
+
+        let over_limit = serde_json::json!({
+            "dimensions": 4000,
+            "embeddingRequestDefaults": {"dimensions": 4001}
+        });
+        assert!(matches!(validate_model_metadata(over_limit), Err(ApiError::BadRequest(_))));
+
+        let missing_catalog_dimensions = serde_json::json!({
+            "embeddingRequestDefaults": {"dimensions": 3072}
+        });
+        assert!(matches!(
+            validate_model_metadata(missing_catalog_dimensions),
+            Err(ApiError::BadRequest(_))
+        ));
+
+        let reserved_default = serde_json::json!({
+            "embeddingRequestDefaults": {"input_type": "passage"}
+        });
+        assert!(matches!(validate_model_metadata(reserved_default), Err(ApiError::BadRequest(_))));
     }
 
     /// The TypeSafe System One decision provider shape the seed publishes:

@@ -514,6 +514,12 @@ fn read_document_result_text(payload: &McpReadDocumentResponse) -> String {
     if let Some(access) = payload.source_access.as_ref() {
         lines.push(format!("sourceAccess: {} {}", access.kind, access.href));
     }
+    if let Some(hint) = &payload.document_hint {
+        lines.push(format!(
+            "documentHint (navigation only): {}",
+            compact_tool_result_inline(hint, TOOL_RESULT_TEXT_INLINE_CHARS)
+        ));
+    }
     if payload.content.is_none() && payload.visual_description.is_none() {
         lines.push("No readable text content was returned in this window.".to_string());
     }
@@ -953,6 +959,7 @@ mod tests {
     fn read_result_text_exposes_content_and_continuation() {
         let token = "c".repeat(512);
         let payload = McpReadDocumentResponse {
+            document_hint: Some("https://wiki.example.test/pages/42".into()),
             document_id: test_uuid(10),
             document_title: "Beta Module Reference".to_string(),
             library_id: test_uuid(11),
@@ -985,6 +992,9 @@ mod tests {
 
         assert!(text.contains("Document read returned this source window"));
         assert!(text.contains("Beta Module Reference"));
+        assert!(
+            text.contains("documentHint (navigation only): https://wiki.example.test/pages/42")
+        );
         assert!(text.contains(&format!("latestRevisionId: {}", test_uuid(13))));
         assert!(text.contains("sliceOffsets: 200..260"));
         assert!(text.lines().any(|line| line == format!("continuationToken: {token}")));

@@ -58,7 +58,9 @@ capabilities, not its name.
 | MiniMax, DeepSeek | Use a different provider for `embed_chunk` |
 | Qwen | Select the embedding model yourself |
 | OpenRouter, RouterAI | Built-in prices are in USD and RUB respectively |
-| GPTunneL, LiteLLM | Choose models from the account. Set the server URL for LiteLLM |
+| GPTunneL | Choose models from the account |
+| LiteLLM | Set the server URL and choose models from the account; chat, embeddings and `/v1/systemone` decisions are listed by `/models` |
+| NVIDIA NIM | Set the `integrate.api.nvidia.com` key; asymmetric embeddings (`nvidia/nemotron-3.5-embed-*`, `embedqa`, `arctic-embed`) receive `input_type: passage` for indexing and `query` for search. `nvidia/nemotron-3.5-embed-8b` sends `dimensions: 3072` by default (native width 4096 exceeds pgvector's 4000 limit); decision models `nvidia/nemotron-3.5-decision-8b` and `perplexity-ai/pplx-decider-v1.3` call `/v1/systemone` |
 | [Ollama](./OLLAMA.md) | Set the server URL. Only embedding models are preconfigured |
 | TypeSafe Jev | `jev-latest` supports only `query_rerank` (`Score`) and `graph_entity_type` (`Choice`) |
 
@@ -72,7 +74,16 @@ billed separately. A failed check does not disprove a claim.
 
 Documents and queries use one `embed_chunk` binding. `extraParametersJson.dimensions`
 overrides `metadataJson.dimensions`. A catalog-only dimension affects the profile
-but is not sent to the provider. Both values must be supported positive integers.
+but is not sent to the provider: to send a default (for example `dimensions: 3072`
+for `nvidia/nemotron-3.5-embed-8b` because of pgvector's 4000 limit), the model
+record carries `metadataJson.embeddingRequestDefaults` with the same `dimensions`.
+An explicit `extraParametersJson.dimensions` on the binding overrides that value.
+Both values must be supported positive integers.
+
+For asymmetric embedding models (`embeddingInputTypeMode: asymmetric_passage_query`
+in `metadataJson` or `extraParametersJson`), IronRAG adds `input_type: passage`
+during indexing and `input_type: query` for a search query. NVIDIA NIM rejects
+asymmetric models without this parameter.
 
 When `embedding-profile:v1:<sha256>` changes, rebuild the affected library's
 vectors **even if the dimension is unchanged**. The key depends on the provider,

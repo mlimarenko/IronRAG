@@ -158,6 +158,8 @@ fn log_completed_response(
         log_expected_lookup_miss(status, latency_ms, request_id, matched_path);
     } else if status.is_client_error() {
         log_response_client_error(status, latency_ms, request_id, matched_path, error_kind);
+    } else if matches!(matched_path, "/v1/health" | "/v1/ready" | "/health" | "/ready") {
+        log_probe_success(status, latency_ms, request_id, matched_path);
     } else {
         log_response_success(status, latency_ms, request_id, matched_path);
     }
@@ -222,6 +224,15 @@ fn log_expected_lookup_miss(
     matched_path: &str,
 ) {
     debug!(%status, latency_ms, request_id, matched_path, "http request completed with expected miss");
+}
+
+fn log_probe_success(
+    status: StatusCode,
+    latency_ms: u128,
+    request_id: &str,
+    matched_path: &str,
+) {
+    debug!(%status, latency_ms, request_id, matched_path, "http probe completed");
 }
 
 fn log_response_success(

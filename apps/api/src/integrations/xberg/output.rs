@@ -99,7 +99,7 @@ pub fn validate_response(response: Response, request: &Request) -> Result<Extrac
         "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
             Some("slide")
         }
-        "image/svg+xml" => Some("document"),
+        "image/svg+xml" | "application/vnd.oasis.opendocument.text" => Some("document"),
         mime if mime.starts_with("image/") => Some("frame"),
         _ => None,
     };

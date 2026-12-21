@@ -319,7 +319,11 @@ impl DeploymentDiagnosticsService {
             startup_authority: &startup_authority,
             worker: &worker_snapshot,
         });
-        tracing::info!(stage = "readiness", overall = ?readiness.overall_status, "readiness probe completed");
+        if readiness.is_ready {
+            tracing::debug!(stage = "readiness", overall = ?readiness.overall_status, "readiness probe completed");
+        } else {
+            tracing::warn!(stage = "readiness", overall = ?readiness.overall_status, "readiness probe completed");
+        }
 
         (
             readiness.is_ready,

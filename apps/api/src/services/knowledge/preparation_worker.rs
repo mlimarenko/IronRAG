@@ -118,8 +118,14 @@ async fn finish_claim(
     let finish = match (result, failure_code) {
         (Ok(manifest), None) => finish_success(state, claim, manifest).await,
         (result, code) => {
-            log_attempt_failure(claim, result);
-            preparation::finish_error(state, claim, code.unwrap_or("preparation_failed")).await
+            let reason = match code {
+                Some(reason) => reason,
+                None => source_fence_failure(state, claim).await.unwrap_or("preparation_failed"),
+            };
+            if reason != "superseded" {
+                log_attempt_failure(claim, result);
+            }
+            preparation::finish_error(state, claim, reason).await
         }
     };
     if let Err(error) = finish {

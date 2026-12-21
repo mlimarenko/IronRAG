@@ -230,6 +230,297 @@ export function GridCount({
       })
 }
 
+function buildRowActivation<Row>(
+  onOpenRow: ((row: Row) => void) | undefined,
+  selection: GridSelection<Row> | undefined,
+) {
+  if (onOpenRow) return { onActivate: onOpenRow }
+  if (!selection) return undefined
+  return {
+    onActivate: selection.mode === 'multiple' ? selection.onToggle : selection.onActivate,
+    ...(selection.isSelectable ? { canActivate: selection.isSelectable } : {}),
+  }
+}
+
+function buildLocalPagination(
+  resolved: {
+    shown: { from: number; to: number } | null
+    page: number
+    pageCount: number
+  },
+  dispatch: (action: GridAction) => void,
+) {
+  return {
+    shown: resolved.shown,
+    canPrevious: resolved.page > 1,
+    canNext: resolved.page < resolved.pageCount,
+    onPrevious: () => dispatch({ type: 'page', page: resolved.page - 1 }),
+    onNext: () => dispatch({ type: 'page', page: resolved.page + 1 }),
+    // A local collection knows every page, so the whole set can be named.
+    page: resolved.page,
+    ...(resolved.pageCount > 1
+      ? {
+          pageTargets: Array.from({ length: resolved.pageCount }, (_, index) => index + 1),
+          onPage: (next: number) => dispatch({ type: 'page', page: next }),
+        }
+      : {}),
+  }
+}
+
+function buildServerColumnFilter({
+  columnId,
+  selected,
+  serverFacets,
+  serverPage,
+  localOptions,
+  onChange,
+  t,
+}: Readonly<{
+  columnId: string
+  selected: string[]
+  serverFacets: GridServerFacets
+  serverPage: GridFacetPage | undefined
+  localOptions: GridFacetOption[]
+  onChange: TableColumnFilter['onChange']
+  t: (key: string) => string
+}>): TableColumnFilter {
+  const filter: TableColumnFilter = {
+    selected,
+    options: filterOptions(serverPage?.options ?? localOptions, selected, (key) => {
+      const value = gridFacetValue(key)
+      if (value === null) return t('dataGrid.nullValue')
+      return localOptions.find((option) => option.key === key)?.label
+    }),
+    onChange,
+    searchable: true,
+    onSearch: (query) => serverFacets.onSearch(columnId, query),
+    onOpenChange: (open) => {
+      if (open) serverFacets.onOpen(columnId)
+    },
+  }
+  if (serverPage?.hasMore) {
+    filter.loadMore = {
+      label: t('dataGrid.loadMoreValues'),
+      onClick: () => serverFacets.onLoadMore(columnId),
+      pending: serverPage.pending,
+    }
+  }
+  if (!serverPage || serverPage.pending) {
+    filter.state = { kind: 'loading', message: t('dataGrid.valuesLoading') }
+  } else if (serverPage.error && serverPage.options.length === 0) {
+    filter.state = { kind: 'error', message: t('dataGrid.valuesFailed') }
+  }
+  return filter
+}
+
+function buildDataGridLabels(
+  ariaLabel: string,
+  multipleHeaderLabel: string | undefined,
+  rowLabels: Map<string, string>,
+  t: ReturnType<typeof useTranslation>['t'],
+): DataTableLabels {
+  return {
+    sort: (column, next) =>
+      next === 'ascending'
+        ? `${column}: ${t('dataGrid.sortAscending')}`
+        : next === 'descending'
+          ? `${column}: ${t('dataGrid.sortDescending')}`
+          : `${column}: ${t('dataGrid.clearSort')}`,
+    filter: (column, count) =>
+      count > 0
+        ? `${t('dataGrid.filterValues', { column })} (${count})`
+        : t('dataGrid.filterValues', { column }),
+    clear: (column) => `${t('dataGrid.clearColumn')}: ${column}`,
+    search: t('dataGrid.filterSearch'),
+    noOptions: t('dataGrid.noValues'),
+    columns: t('dataGrid.columns'),
+    clearAll: t('dataGrid.clearFilters'),
+    selectPage: multipleHeaderLabel ?? ariaLabel,
+    selectRow: (key) => rowLabels.get(key) ?? key,
+    showColumn: (column) => t('dataGrid.showColumn', { column }),
+    columnWidth: (column) => t('dataGrid.columnWidth', { column }),
+    pinColumn: (column) => t('dataGrid.pinColumn', { column }),
+    pinUnavailable: t('dataGrid.pinUnavailable'),
+    unpinColumn: (column) => t('dataGrid.unpinColumn', { column }),
+    moveColumnEarlier: (column) => t('dataGrid.moveColumnEarlier', { column }),
+    moveColumnLater: (column) => t('dataGrid.moveColumnLater', { column }),
+    resetColumns: t('dataGrid.resetColumns'),
+  }
+}
+
+function buildDataGridTableState(
+  phase: 'ready' | 'pending' | 'error',
+  errorText: string | undefined,
+  pending: boolean,
+  onRetry: (() => void) | undefined,
+  loadingLabel: string,
+) {
+  if (phase === 'error') {
+    return {
+      kind: 'error' as const,
+      content: (
+        <GridErrorNotice description={errorText ?? ''} retrying={pending} retry={onRetry} />
+      ),
+    }
+  }
+  if (phase === 'pending') {
+    return { kind: 'loading' as const, content: <GridLoadingNotice label={loadingLabel} /> }
+  }
+  return undefined
+}
+
+function applySelectionChange<Row>(
+  next: ReadonlySet<string>,
+  multiple: ReturnType<typeof multipleSelection<Row>>,
+  tableRows: Row[],
+  rowId: (row: Row) => string,
+) {
+  if (!multiple) return
+  const selectable = tableRows.filter((row) => multiple.isSelectable?.(row) ?? true)
+  if (selectable.length === 0) return
+  const keys = selectable.map((row) => rowId(row))
+  const allSelected = keys.length > 0 && keys.every((key) => next.has(key))
+  const noneSelected = keys.every((key) => !next.has(key))
+  if (allSelected || noneSelected) {
+    multiple.onToggleAll(allSelected, selectable)
+    return
+  }
+  for (const row of selectable) {
+    if (next.has(rowId(row)) !== multiple.selectedIds.has(rowId(row))) multiple.onToggle(row)
+  }
+}
+
+function buildSelectionProp<Row>(
+  multiple: ReturnType<typeof multipleSelection<Row>>,
+  tableRows: Row[],
+  rowId: (row: Row) => string,
+) {
+  if (multiple === null) return {}
+  return {
+    selection: {
+      selected: multiple.selectedIds,
+      onChange: (next: ReadonlySet<string>) => applySelectionChange(next, multiple, tableRows, rowId),
+      ...(multiple.isSelectable === undefined
+        ? {}
+        : { canSelect: (row: Row) => multiple.isSelectable?.(row) ?? true }),
+    },
+  }
+}
+
+function buildColumnFilter<Row>({
+  column,
+  filters,
+  facetsByColumn,
+  serverFacets,
+  changeFilter,
+  t,
+}: Readonly<{
+  column: GridColumn<Row>
+  filters: Record<string, string[]>
+  facetsByColumn: Record<string, GridFacetOption[]>
+  serverFacets: GridServerFacets | undefined
+  changeFilter: (columnId: string) => TableColumnFilter['onChange']
+  t: (key: string) => string
+}>): TableColumnFilter {
+  const selected = filters[column.id] ?? []
+  const localOptions = facetsByColumn[column.id] ?? []
+  if (serverFacets) {
+    return buildServerColumnFilter({
+      columnId: column.id,
+      selected,
+      serverFacets,
+      serverPage: serverFacets.page(column.id),
+      localOptions,
+      onChange: changeFilter(column.id),
+      t,
+    })
+  }
+  return {
+    selected,
+    options: filterOptions(localOptions, selected, (key) => {
+      const value = gridFacetValue(key)
+      return value === null ? t('dataGrid.nullValue') : undefined
+    }),
+    onChange: changeFilter(column.id),
+    searchable: true,
+  }
+}
+
+function buildDataGridColumns<Row>({
+  columns,
+  service,
+  single,
+  rowId,
+  filterFor,
+}: Readonly<{
+  columns: readonly GridColumn<Row>[]
+  service: NonNullable<DataGridProps<Row>['serviceColumns']>
+  single: ReturnType<typeof singleSelection<Row>>
+  rowId: (row: Row) => string
+  filterFor: (column: GridColumn<Row>) => TableColumnFilter
+}>): DataTableColumn<Row>[] {
+  const tableColumns: DataTableColumn<Row>[] = [
+    ...columns.map((column): DataTableColumn<Row> => ({
+      id: column.id,
+      header: column.label,
+      ...(column.align === undefined ? {} : { align: column.align }),
+      ...(column.width === undefined ? {} : { width: column.width }),
+      sortable: true,
+      cell: (row) => cellContent(column, row),
+      filter: filterFor(column),
+    })),
+    ...service.map((column): DataTableColumn<Row> => ({
+      id: column.id,
+      header: column.label,
+      ...(column.align === undefined ? {} : { align: column.align }),
+      ...(column.width === undefined ? {} : { width: column.width }),
+      required: true,
+      cell: (row) => <span className="data-grid__service-cell">{column.cell(row)}</span>,
+    })),
+  ]
+  if (single) {
+    tableColumns.unshift({
+      id: SELECT_COLUMN_ID,
+      header: single.headerLabel,
+      align: 'start',
+      cell: (row) => <GridSingleSelectCell row={row} rowId={rowId(row)} selection={single} />,
+    })
+  }
+  return tableColumns
+}
+
+function buildTableSort(sort: DataGridProps<unknown>['state']['sort']): TableSort | undefined {
+  if (!sort) return undefined
+  return {
+    column: sort.columnId,
+    direction: sort.direction === 'asc' ? 'ascending' : 'descending',
+  }
+}
+
+function applyTableSortChange(
+  next: TableSort | undefined,
+  currentSort: DataGridProps<unknown>['state']['sort'],
+  dispatch: (action: GridAction) => void,
+) {
+  if (!next) {
+    if (currentSort) dispatch({ type: 'clearSort', columnId: currentSort.columnId })
+    return
+  }
+  dispatch({
+    type: 'sort',
+    columnId: next.column,
+    direction: next.direction === 'ascending' ? 'asc' : 'desc',
+  })
+}
+
+function buildColumnPreferencesProp(
+  columnPreferences: DataGridProps<unknown>['columnPreferences'],
+  onColumnPreferencesChange: DataGridProps<unknown>['onColumnPreferencesChange'],
+) {
+  if (columnPreferences === undefined || onColumnPreferencesChange === undefined) return {}
+  return { columnPreferences, onColumnPreferencesChange }
+}
+
 export function DataGrid<Row>(props: DataGridProps<Row>) {
   const { t } = useTranslation()
   const {
@@ -277,23 +568,7 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
 
   const { rows: pageRows, total } = resolved
   const pagination =
-    resolved.kind === 'local'
-      ? {
-          shown: resolved.shown,
-          canPrevious: resolved.page > 1,
-          canNext: resolved.page < resolved.pageCount,
-          onPrevious: () => dispatch({ type: 'page', page: resolved.page - 1 }),
-          onNext: () => dispatch({ type: 'page', page: resolved.page + 1 }),
-          // A local collection knows every page, so the whole set can be named.
-          page: resolved.page,
-          ...(resolved.pageCount > 1
-            ? {
-                pageTargets: Array.from({ length: resolved.pageCount }, (_, index) => index + 1),
-                onPage: (next: number) => dispatch({ type: 'page', page: next }),
-              }
-            : {}),
-        }
-      : remote?.pagination
+    resolved.kind === 'local' ? buildLocalPagination(resolved, dispatch) : remote?.pagination
   // The page in view, not the rows array, decides when the reader starts over.
   // A cursor chain without proven page numbers still names the first row it shows.
   const pageKey = pagination
@@ -301,7 +576,7 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
     : undefined
   const filteredColumns = Object.values(state.filters).filter((values) => values.length > 0).length
   const hasQuery = state.search.trim() !== '' || filteredColumns > 0
-  const canPage = pagination?.canPrevious || pagination?.canNext
+  const canPage = Boolean(pagination?.canPrevious || pagination?.canNext)
   const trulyEmpty = total === 0 && pageRows.length === 0 && !hasQuery && !canPage
   const service = useMemo(() => serviceColumns ?? [], [serviceColumns])
   const facetsByColumn = resolved.facets
@@ -312,36 +587,15 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
 
   const single = selection ? singleSelection(selection) : null
   const multiple = multipleSelection(selection)
-  const rowActivation = onOpenRow
-    ? { onActivate: onOpenRow }
-    : selection && {
-        onActivate: selection.mode === 'multiple' ? selection.onToggle : selection.onActivate,
-        ...(selection.isSelectable ? { canActivate: selection.isSelectable } : {}),
-      }
+  const rowActivation = buildRowActivation(onOpenRow, selection)
 
   const rowLabels = useMemo(() => {
     if (!multiple) return new Map<string, string>()
     return new Map(tableRows.map((row) => [rowId(row), multiple.rowLabel(row)]))
   }, [multiple, rowId, tableRows])
 
-  const tableSort: TableSort | undefined = state.sort
-    ? {
-        column: state.sort.columnId,
-        direction: state.sort.direction === 'asc' ? 'ascending' : 'descending',
-      }
-    : undefined
-
-  const setSort = (next: TableSort | undefined) => {
-    if (!next) {
-      if (state.sort) dispatch({ type: 'clearSort', columnId: state.sort.columnId })
-      return
-    }
-    dispatch({
-      type: 'sort',
-      columnId: next.column,
-      direction: next.direction === 'ascending' ? 'asc' : 'desc',
-    })
-  }
+  const tableSort = buildTableSort(state.sort)
+  const setSort = (next: TableSort | undefined) => applyTableSortChange(next, state.sort, dispatch)
 
   const changeFilter =
     (columnId: string): TableColumnFilter['onChange'] =>
@@ -353,123 +607,19 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
       )
     }
 
-  const filterFor = (column: GridColumn<Row>): TableColumnFilter => {
-    const selected = state.filters[column.id] ?? []
-    const serverPage: GridFacetPage | undefined = serverFacets?.page(column.id)
-    const localOptions = facetsByColumn[column.id] ?? []
-
-    if (serverFacets) {
-      const filter: TableColumnFilter = {
-        selected,
-        options: filterOptions(serverPage?.options ?? localOptions, selected, (key) => {
-          const value = gridFacetValue(key)
-          if (value === null) return t('dataGrid.nullValue')
-          return facetsByColumn[column.id]?.find((option) => option.key === key)?.label
-        }),
-        onChange: changeFilter(column.id),
-        searchable: true,
-        onSearch: (query) => serverFacets.onSearch(column.id, query),
-        onOpenChange: (open) => {
-          if (open) serverFacets.onOpen(column.id)
-        },
-      }
-      if (serverPage?.hasMore) {
-        filter.loadMore = {
-          label: t('dataGrid.loadMoreValues'),
-          onClick: () => serverFacets.onLoadMore(column.id),
-          pending: serverPage.pending,
-        }
-      }
-      if (!serverPage || serverPage.pending) {
-        filter.state = { kind: 'loading', message: t('dataGrid.valuesLoading') }
-      } else if (serverPage.error && serverPage.options.length === 0) {
-        filter.state = { kind: 'error', message: t('dataGrid.valuesFailed') }
-      }
-      return filter
-    }
-
-    return {
-      selected,
-      options: filterOptions(localOptions, selected, (key) => {
-        const value = gridFacetValue(key)
-        return value === null ? t('dataGrid.nullValue') : undefined
-      }),
-      onChange: changeFilter(column.id),
-      searchable: true,
-    }
-  }
-
-  const tableColumns: DataTableColumn<Row>[] = [
-    ...columns.map((column): DataTableColumn<Row> => ({
-      id: column.id,
-      header: column.label,
-      ...(column.align === undefined ? {} : { align: column.align }),
-      ...(column.width === undefined ? {} : { width: column.width }),
-      sortable: true,
-      cell: (row) => cellContent(column, row),
-      filter: filterFor(column),
-    })),
-    ...service.map((column): DataTableColumn<Row> => ({
-      id: column.id,
-      header: column.label,
-      ...(column.align === undefined ? {} : { align: column.align }),
-      ...(column.width === undefined ? {} : { width: column.width }),
-      required: true,
-      cell: (row) => <span className="data-grid__service-cell">{column.cell(row)}</span>,
-    })),
-  ]
-  if (single) {
-    tableColumns.unshift({
-      id: SELECT_COLUMN_ID,
-      header: single.headerLabel,
-      align: 'start',
-      cell: (row) => <GridSingleSelectCell row={row} rowId={rowId(row)} selection={single} />,
+  const filterFor = (column: GridColumn<Row>) =>
+    buildColumnFilter({
+      column,
+      filters: state.filters,
+      facetsByColumn,
+      serverFacets,
+      changeFilter,
+      t,
     })
-  }
 
-  const labels: DataTableLabels = {
-    sort: (column, next) =>
-      next === 'ascending'
-        ? `${column}: ${t('dataGrid.sortAscending')}`
-        : next === 'descending'
-          ? `${column}: ${t('dataGrid.sortDescending')}`
-          : `${column}: ${t('dataGrid.clearSort')}`,
-    filter: (column, count) =>
-      count > 0
-        ? `${t('dataGrid.filterValues', { column })} (${count})`
-        : t('dataGrid.filterValues', { column }),
-    clear: (column) => `${t('dataGrid.clearColumn')}: ${column}`,
-    search: t('dataGrid.filterSearch'),
-    noOptions: t('dataGrid.noValues'),
-    columns: t('dataGrid.columns'),
-    clearAll: t('dataGrid.clearFilters'),
-    selectPage: multiple?.headerLabel ?? ariaLabel,
-    selectRow: (key) => rowLabels.get(key) ?? key,
-    showColumn: (column) => t('dataGrid.showColumn', { column }),
-    columnWidth: (column) => t('dataGrid.columnWidth', { column }),
-    pinColumn: (column) => t('dataGrid.pinColumn', { column }),
-    pinUnavailable: t('dataGrid.pinUnavailable'),
-    unpinColumn: (column) => t('dataGrid.unpinColumn', { column }),
-    moveColumnEarlier: (column) => t('dataGrid.moveColumnEarlier', { column }),
-    moveColumnLater: (column) => t('dataGrid.moveColumnLater', { column }),
-    resetColumns: t('dataGrid.resetColumns'),
-  }
+  const tableColumns = buildDataGridColumns({ columns, service, single, rowId, filterFor })
 
-  const changeSelection = (next: ReadonlySet<string>) => {
-    if (!multiple) return
-    const selectable = tableRows.filter((row) => multiple.isSelectable?.(row) ?? true)
-    if (selectable.length === 0) return
-    const keys = selectable.map((row) => rowId(row))
-    const allSelected = keys.length > 0 && keys.every((key) => next.has(key))
-    const noneSelected = keys.every((key) => !next.has(key))
-    if (allSelected || noneSelected) {
-      multiple.onToggleAll(allSelected, selectable)
-      return
-    }
-    for (const row of selectable) {
-      if (next.has(rowId(row)) !== multiple.selectedIds.has(rowId(row))) multiple.onToggle(row)
-    }
-  }
+  const labels = buildDataGridLabels(ariaLabel, multiple?.headerLabel, rowLabels, t)
 
   if (phase === 'ready' && trulyEmpty && toolbarExtras == null) {
     return (
@@ -483,17 +633,7 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
     )
   }
 
-  const tableState =
-    phase === 'error'
-      ? {
-          kind: 'error' as const,
-          content: (
-            <GridErrorNotice description={errorText ?? ''} retrying={pending} retry={onRetry} />
-          ),
-        }
-      : phase === 'pending'
-        ? { kind: 'loading' as const, content: <GridLoadingNotice label={t('common.loading')} /> }
-        : undefined
+  const tableState = buildDataGridTableState(phase, errorText, pending, onRetry, t('common.loading'))
 
   return (
     <div className={`data-grid ${className ?? ''}`} aria-busy={pending || undefined}>
@@ -506,22 +646,10 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
         {...(pageKey === undefined ? {} : { pageKey })}
         {...(tableSort === undefined ? {} : { sort: tableSort })}
         onSortChange={setSort}
-        {...(columnPreferences === undefined || onColumnPreferencesChange === undefined
-          ? {}
-          : { columnPreferences, onColumnPreferencesChange })}
+        {...buildColumnPreferencesProp(columnPreferences, onColumnPreferencesChange)}
         {...(filteredColumns > 1 ? { onClearAll: () => dispatch({ type: 'clearFilters' }) } : {})}
         {...(rowActivation ? { rowActivation } : {})}
-        {...(multiple === null
-          ? {}
-          : {
-              selection: {
-                selected: multiple.selectedIds,
-                onChange: changeSelection,
-                ...(multiple.isSelectable === undefined
-                  ? {}
-                  : { canSelect: (row: Row) => multiple.isSelectable?.(row) ?? true }),
-              },
-            })}
+        {...buildSelectionProp(multiple, tableRows, rowId)}
         {...(tableState === undefined ? {} : { state: tableState })}
         empty={
           <GridEmptyNotice

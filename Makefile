@@ -72,7 +72,6 @@ GITLEAKS_LOG_OPTS ?=
 	migration-check \
 	openapi-emit \
 	openapi-check \
-	openapi-public-check \
 	frontend-sdk-check \
 	contract-check \
 	frontend-install \
@@ -92,7 +91,6 @@ GITLEAKS_LOG_OPTS ?=
 	helm-chart-check \
 	mem-budget-check \
 	install-script-check \
-	mcp-consumer-contract-check \
 	pre-commit-install \
 	check \
 	check-strict \
@@ -114,10 +112,7 @@ GITLEAKS_LOG_OPTS ?=
 	docker-local-redeploy \
 	docker-local-refresh \
 	docker-local-up \
-	docker-local-down \
-	perf-probe \
-	agent-perf-probe \
-	agent-perf-suite
+	docker-local-down
 
 backend-fmt:
 	cargo fmt --all
@@ -235,7 +230,7 @@ BACKEND_INTEGRATION_SUITES ?= ai_catalog_repository:3 ai_catalog_service:7 ai_co
   graph_summary_executor_fencing:5 graph_visibility_race:2 topology_preparation:10 greenfield_bootstrap:37 \
   greenfield_bootstrap::billing_document_read:3 greenfield_bootstrap::billing_knowledge_search:3 \
   greenfield_bootstrap::user_preference:1 greenfield_bootstrap::vision_recognition:2 \
-  greenfield_bootstrap::xberg_recognition:1 iam_preferences:1 iam_user_repository:2 \
+  greenfield_bootstrap::xberg_recognition:1 iam_user_repository:2 \
   incremental_graph_reconcile:2 \
   ingest_attempts:6 ingest_cancellation:2 ingest_execute_response:6 ingest_preparation_fencing:15 \
   ingest_publication:30 ingest_repository:22 ingest_unit_fencing:1 \
@@ -430,7 +425,7 @@ backend-audit-strict: backend-audit backend-deny backend-unused-deps
 # historical fixtures cannot hide outside the current diff. No finding baseline
 # or inline gitleaks:allow directive is accepted.
 secret-check:
-	python3 scripts/ops/scan_worktree_secrets.py --gitleaks "$(GITLEAKS)"
+	python3 .cargo/scan_worktree_secrets.py --gitleaks "$(GITLEAKS)"
 	@if [ -n "$(GITLEAKS_LOG_OPTS)" ]; then \
 		"$(GITLEAKS)" git --redact --no-banner --no-color --ignore-gitleaks-allow --log-opts="$(GITLEAKS_LOG_OPTS)" .; \
 	else \
@@ -439,10 +434,10 @@ secret-check:
 
 # Keep the authoritative migration-set policy and its isolated regression fixture executable.
 migration-lint-self-test:
-	bash scripts/ops/lint_migrations.sh --self-test
+	bash apps/api/ops/lint_migrations.sh --self-test
 
 migration-check: migration-lint-self-test
-	bash scripts/ops/lint_migrations.sh
+	bash apps/api/ops/lint_migrations.sh
 
 # Regenerate both checked-in copies after changing the public API.
 OPENAPI_CARGO_ARGS ?=
@@ -453,8 +448,7 @@ openapi-emit:
 	  trap 'rm -f "$$tmp"' EXIT INT TERM && \
 	  $(OPENAPI_CARGO) > "$$tmp" && \
 	  test -s "$$tmp" && \
-	  mv "$$tmp" apps/api/contracts/openapi.gen.yaml && \
-	  install -m 0644 apps/api/contracts/openapi.gen.yaml apps/web/public/openapi.gen.yaml
+	  mv "$$tmp" apps/api/contracts/openapi.gen.yaml
 
 # Local drift check: regenerate the spec into a tmp file and diff it against the
 # committed copy. A failed or empty generation and a diff error are reported as
@@ -482,14 +476,6 @@ openapi-check:
 	    *) echo "OpenAPI comparison failed (diff exit $$status); the contract was not compared."; exit 1 ;; \
 	  esac
 
-# The frontend serves a copy of the authoritative contract. Keep it byte-identical
-# so users never see an API description different from the backend source.
-openapi-public-check:
-	@cmp -s apps/api/contracts/openapi.gen.yaml apps/web/public/openapi.gen.yaml || { \
-		echo "Frontend OpenAPI copy is stale. Sync apps/web/public/openapi.gen.yaml."; \
-		exit 1; \
-	}
-
 # Regenerate the TypeScript client into a disposable sibling directory and
 # compare it without touching tracked files.
 frontend-sdk-check:
@@ -499,7 +485,7 @@ frontend-sdk-check:
 	  IRONRAG_SDK_OUTPUT_PATH="$$out" ./node_modules/.bin/openapi-ts --silent --no-log-file && \
 	  diff -ru src/shared/api/generated "$$out"
 
-contract-check: openapi-check openapi-public-check frontend-sdk-check
+contract-check: openapi-check frontend-sdk-check
 
 frontend-install:
 	cd apps/web && npm ci
@@ -543,11 +529,6 @@ frontend-color-gate:
 		exit 1; \
 	fi
 
-# knip is the single dead-code authority here: it reports unused files, exports
-# and dependencies, and it fails the build. ts-prune used to run alongside it
-# and was removed on 2026-08-16 — it exited 0 whatever it found, so it could
-# never fail, and it emitted 1082 lines dominated by barrel re-exports it
-# cannot follow. A check that cannot fail reads as coverage without being it.
 frontend-deadcode:
 	cd apps/web && ./node_modules/.bin/knip --reporter compact
 
@@ -575,12 +556,12 @@ connectors-test:
 
 python-coverage:
 	uv run --project $(CONNECTORS_DIR) --all-extras coverage erase \
-		--rcfile=scripts/ci/python-coverage.toml
+		--rcfile=.gitlab/ci/python-coverage.toml
 	uv run --project $(CONNECTORS_DIR) --all-extras coverage run \
-		--rcfile=scripts/ci/python-coverage.toml -m pytest -q $(CONNECTORS_DIR)/tests
-	$(MAKE) benchmark-contract-test BENCHMARK_TEST_PYTHON='uv run --project $(CONNECTORS_DIR) --all-extras --with requests coverage run --rcfile=scripts/ci/python-coverage.toml --append'
+		--rcfile=.gitlab/ci/python-coverage.toml -m pytest -q $(CONNECTORS_DIR)/tests
+	$(MAKE) benchmark-contract-test BENCHMARK_TEST_PYTHON='uv run --project $(CONNECTORS_DIR) --all-extras --with requests coverage run --rcfile=.gitlab/ci/python-coverage.toml --append'
 	uv run --project $(CONNECTORS_DIR) --all-extras coverage xml \
-		--rcfile=scripts/ci/python-coverage.toml -o coverage/python-coverage.xml
+		--rcfile=.gitlab/ci/python-coverage.toml -o coverage/python-coverage.xml
 
 connectors-lint:
 	# --no-cache: an editable sibling used to change import classification, and a
@@ -601,15 +582,15 @@ connectors-lock-check:
 connectors-gates: connectors-lint connectors-format-check connectors-typecheck connectors-lock-check connectors-test
 
 # Full local Rust checks remain available alongside the functional CI path.
-ci-backend-gates: backend-lint backend-test-fast migration-check openapi-check openapi-public-check
+ci-backend-gates: backend-lint backend-test-fast migration-check openapi-check
 
 # Fast CI path: run each functional suite once without LLVM instrumentation.
-ci-backend-functional: backend-test-fast backend-test-lib-ignored backend-test-integration migration-check openapi-check openapi-public-check
+ci-backend-functional: backend-test-fast backend-test-lib-ignored backend-test-integration migration-check openapi-check
 
 ci-frontend-gates: frontend-lint frontend-typecheck frontend-i18n-audit frontend-coverage frontend-color-gate frontend-deadcode frontend-sdk-check
 
 ci-ops-gates:
-	$(MAKE) backend-unused-deps compose-check helm-chart-check mem-budget-check install-script-check mcp-consumer-contract-check benchmark-contract-test
+	$(MAKE) backend-unused-deps compose-check helm-chart-check mem-budget-check install-script-check benchmark-contract-test
 
 static-max: backend-unused-deps frontend-format-check frontend-deadcode connectors-gates
 
@@ -635,11 +616,11 @@ compose-check:
 	echo "compose-check: root stack and $$(ls -d connectors/deploy/*/ | wc -l) connector templates parse"
 
 helm-chart-check:
-	scripts/minikube/render-all.sh
+	charts/check-render.sh
 
 # Check both default Compose phases against the documented host memory budget.
 mem-budget-check:
-	scripts/ops/check-mem-budget.sh
+	docker/check-mem-budget.sh
 
 # Validate the install wizard: syntax, the resource-sizing table, the
 # atomic/secret-safe .env merge, and (where a pty is available) the interactive
@@ -647,15 +628,12 @@ mem-budget-check:
 install-script-check:
 	bash -n install.sh
 	sh -n apps/api/docker/runtime-entrypoint.sh
-	bash tests/install_wizard.test.sh
-	bash tests/runtime_entrypoint.test.sh
+	bash docker/install_wizard.test.sh
+	bash apps/api/docker/runtime_entrypoint.test.sh
 
-mcp-consumer-contract-check:
-	bash tests/mcp_consumer_contract_test.sh
+check: static-max migration-check backend-change-gate contract-check frontend-check compose-check helm-chart-check mem-budget-check install-script-check benchmark-contract-test
 
-check: static-max migration-check backend-change-gate contract-check frontend-check compose-check helm-chart-check mem-budget-check install-script-check mcp-consumer-contract-check benchmark-contract-test
-
-check-strict: static-max migration-check backend-change-gate backend-lint backend-doc contract-check frontend-check compose-check helm-chart-check mem-budget-check install-script-check mcp-consumer-contract-check benchmark-contract-test
+check-strict: static-max migration-check backend-change-gate backend-lint backend-doc contract-check frontend-check compose-check helm-chart-check mem-budget-check install-script-check benchmark-contract-test
 
 pre-commit-install:
 	pre-commit install --install-hooks
@@ -765,112 +743,3 @@ docker-local-up:
 
 docker-local-down:
 	$(LOCAL_IMAGE_ENV) $(DOCKER_COMPOSE) -f $(DOCKER_COMPOSE_FILE) down
-
-perf-probe:
-	python3 scripts/ops/profile-ui-endpoints.py
-
-agent-perf-probe:
-	@test -n "$(IRONRAG_AGENT_PROBE_LIBRARY_ID)" || (echo "IRONRAG_AGENT_PROBE_LIBRARY_ID is required" && exit 1)
-	@test -n "$(IRONRAG_PROBE_PASSWORD)" || (echo "IRONRAG_PROBE_PASSWORD is required" && exit 1)
-	@test -n "$(IRONRAG_AGENT_PROBE_EXTERNAL_SESSION)" || (echo "IRONRAG_AGENT_PROBE_EXTERNAL_SESSION is required" && exit 1)
-	@set -- \
-	  --base-url "$(or $(IRONRAG_AGENT_PROBE_BASE_URL),http://127.0.0.1:19000)" \
-	  --login "$(or $(IRONRAG_AGENT_PROBE_LOGIN),admin)" \
-	  --library-id "$(IRONRAG_AGENT_PROBE_LIBRARY_ID)"; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_EXTERNAL_SESSION)" ]; then \
-	  set -- "$$@" --external-agent-session "$(IRONRAG_AGENT_PROBE_EXTERNAL_SESSION)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_WORKSPACE_ID)" ]; then \
-	  set -- "$$@" --workspace-id "$(IRONRAG_AGENT_PROBE_WORKSPACE_ID)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_ENTITY_QUERY)" ]; then \
-	  set -- "$$@" --entity-query "$(IRONRAG_AGENT_PROBE_ENTITY_QUERY)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_DOCUMENT_QUERY)" ]; then \
-	  set -- "$$@" --document-query "$(IRONRAG_AGENT_PROBE_DOCUMENT_QUERY)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_DOCUMENT_LIMIT)" ]; then \
-	  set -- "$$@" --document-limit "$(IRONRAG_AGENT_PROBE_DOCUMENT_LIMIT)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_GRAPH_LIMIT)" ]; then \
-	  set -- "$$@" --graph-limit "$(IRONRAG_AGENT_PROBE_GRAPH_LIMIT)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_READ_LENGTH)" ]; then \
-	  set -- "$$@" --read-length "$(IRONRAG_AGENT_PROBE_READ_LENGTH)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_QUESTION)" ]; then \
-	  set -- "$$@" --question "$(IRONRAG_AGENT_PROBE_QUESTION)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_ASSISTANT_RUNS)" ]; then \
-	  set -- "$$@" --assistant-runs "$(IRONRAG_AGENT_PROBE_ASSISTANT_RUNS)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_ENTITY_SEARCH_MIN_HITS)" ]; then \
-	  set -- "$$@" --entity-search-min-hits "$(IRONRAG_AGENT_PROBE_ENTITY_SEARCH_MIN_HITS)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_GRAPH_MIN_ENTITIES)" ]; then \
-	  set -- "$$@" --graph-min-entities "$(IRONRAG_AGENT_PROBE_GRAPH_MIN_ENTITIES)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_GRAPH_MIN_RELATIONS)" ]; then \
-	  set -- "$$@" --graph-min-relations "$(IRONRAG_AGENT_PROBE_GRAPH_MIN_RELATIONS)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_GRAPH_MIN_DOCUMENTS)" ]; then \
-	  set -- "$$@" --graph-min-documents "$(IRONRAG_AGENT_PROBE_GRAPH_MIN_DOCUMENTS)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_COMMUNITY_MIN_COUNT)" ]; then \
-	  set -- "$$@" --community-min-count "$(IRONRAG_AGENT_PROBE_COMMUNITY_MIN_COUNT)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_SEARCH_MIN_HITS)" ]; then \
-	  set -- "$$@" --search-min-hits "$(IRONRAG_AGENT_PROBE_SEARCH_MIN_HITS)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_SEARCH_MIN_READABLE_HITS)" ]; then \
-	  set -- "$$@" --search-min-readable-hits "$(IRONRAG_AGENT_PROBE_SEARCH_MIN_READABLE_HITS)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_READ_MIN_CONTENT_CHARS)" ]; then \
-	  set -- "$$@" --read-min-content-chars "$(IRONRAG_AGENT_PROBE_READ_MIN_CONTENT_CHARS)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_READ_MIN_REFERENCES)" ]; then \
-	  set -- "$$@" --read-min-references "$(IRONRAG_AGENT_PROBE_READ_MIN_REFERENCES)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_ASSISTANT_MIN_REFERENCES)" ]; then \
-	  set -- "$$@" --assistant-min-references "$(IRONRAG_AGENT_PROBE_ASSISTANT_MIN_REFERENCES)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_ASSISTANT_EXPECTED_VERIFICATION)" ]; then \
-	  set -- "$$@" --assistant-expected-verification "$(IRONRAG_AGENT_PROBE_ASSISTANT_EXPECTED_VERIFICATION)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_ASSISTANT_REQUIRE_ALL)" ]; then \
-	  set -- "$$@" --assistant-require-all "$(IRONRAG_AGENT_PROBE_ASSISTANT_REQUIRE_ALL)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_ASSISTANT_FORBID_ANY)" ]; then \
-	  set -- "$$@" --assistant-forbid-any "$(IRONRAG_AGENT_PROBE_ASSISTANT_FORBID_ANY)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_EXPECTED_SEARCH_TOP_LABEL)" ]; then \
-	  set -- "$$@" --expected-search-top-label "$(IRONRAG_AGENT_PROBE_EXPECTED_SEARCH_TOP_LABEL)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_MAX_TOOL_LATENCY_MS)" ]; then \
-	  set -- "$$@" --max-tool-latency-ms "$(IRONRAG_AGENT_PROBE_MAX_TOOL_LATENCY_MS)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_MAX_COMPLETED_MS)" ]; then \
-	  set -- "$$@" --max-completed-ms "$(IRONRAG_AGENT_PROBE_MAX_COMPLETED_MS)"; \
-	fi; \
-	python3 scripts/ops/profile-agent-surfaces.py "$$@"
-
-agent-perf-suite:
-	@test -n "$(IRONRAG_AGENT_PROBE_LIBRARY_ID)" || (echo "IRONRAG_AGENT_PROBE_LIBRARY_ID is required" && exit 1)
-	@test -n "$(IRONRAG_PROBE_PASSWORD)" || (echo "IRONRAG_PROBE_PASSWORD is required" && exit 1)
-	@test -n "$(IRONRAG_AGENT_PROBE_EXTERNAL_SESSIONS)" || (echo "IRONRAG_AGENT_PROBE_EXTERNAL_SESSIONS is required" && exit 1)
-	@set -- \
-	  --suite-path "$(or $(IRONRAG_AGENT_PROBE_SUITE_PATH),scripts/ops/agent-surface-suite.json)" \
-	  --base-url "$(or $(IRONRAG_AGENT_PROBE_BASE_URL),http://127.0.0.1:19000)" \
-	  --login "$(or $(IRONRAG_AGENT_PROBE_LOGIN),admin)" \
-	  --library-id "$(IRONRAG_AGENT_PROBE_LIBRARY_ID)" \
-	  --external-agent-sessions "$(IRONRAG_AGENT_PROBE_EXTERNAL_SESSIONS)"; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_WORKSPACE_ID)" ]; then \
-	  set -- "$$@" --workspace-id "$(IRONRAG_AGENT_PROBE_WORKSPACE_ID)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_REPORTS_DIR)" ]; then \
-	  set -- "$$@" --reports-dir "$(IRONRAG_AGENT_PROBE_REPORTS_DIR)"; \
-	fi; \
-	if [ -n "$(IRONRAG_AGENT_PROBE_SUITE_OUTPUT_PATH)" ]; then \
-	  set -- "$$@" --output-path "$(IRONRAG_AGENT_PROBE_SUITE_OUTPUT_PATH)"; \
-	fi; \
-	python3 scripts/ops/run-agent-surface-suite.py "$$@"

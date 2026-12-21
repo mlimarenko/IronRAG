@@ -4,12 +4,10 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::infra::knowledge_rows::{
-    GraphViewData, GraphViewEdgeWrite, GraphViewNodeWrite, GraphViewWriteError,
     KnowledgeEntityCandidateRow, KnowledgeEntityRow, KnowledgeEvidenceRow,
     KnowledgeGraphTraversalRow, KnowledgeRelationCandidateRow, KnowledgeRelationEvidenceLookupRow,
-    KnowledgeRelationRow, KnowledgeRelationTopologyRow, KnowledgeRevisionRow, NewKnowledgeEntity,
-    NewKnowledgeEntityCandidate, NewKnowledgeEvidence, NewKnowledgeRelation,
-    NewKnowledgeRelationCandidate,
+    KnowledgeRelationRow, KnowledgeRevisionRow, NewKnowledgeEntity, NewKnowledgeEntityCandidate,
+    NewKnowledgeEvidence, NewKnowledgeRelation, NewKnowledgeRelationCandidate,
 };
 
 /// Shared handle for a [`GraphStore`] adapter.
@@ -51,16 +49,6 @@ pub struct EvidenceEdgeTargets {
     pub library_id: Uuid,
 }
 
-/// Full replacement payload for one library's materialized graph projection.
-pub struct LibraryProjectionTargets<'a> {
-    pub library_id: Uuid,
-    pub projection_version: i64,
-    pub remove_node_ids: &'a [Uuid],
-    pub remove_edge_ids: &'a [Uuid],
-    pub nodes: &'a [GraphViewNodeWrite],
-    pub edges: &'a [GraphViewEdgeWrite],
-}
-
 /// Materialized graph: entities, relations, evidence, their
 /// candidates, the structural edges, and the depth-capped traversal reads.
 #[async_trait]
@@ -75,10 +63,6 @@ pub trait GraphStore: Send + Sync {
     async fn upsert_entity_candidates(
         &self,
         inputs: &[NewKnowledgeEntityCandidate],
-    ) -> anyhow::Result<Vec<KnowledgeEntityCandidateRow>>;
-    async fn list_entity_candidates_by_revision(
-        &self,
-        revision_id: Uuid,
     ) -> anyhow::Result<Vec<KnowledgeEntityCandidateRow>>;
     async fn list_entity_candidates_by_library(
         &self,
@@ -99,10 +83,6 @@ pub trait GraphStore: Send + Sync {
     async fn upsert_relation_candidates(
         &self,
         inputs: &[NewKnowledgeRelationCandidate],
-    ) -> anyhow::Result<Vec<KnowledgeRelationCandidateRow>>;
-    async fn list_relation_candidates_by_revision(
-        &self,
-        revision_id: Uuid,
     ) -> anyhow::Result<Vec<KnowledgeRelationCandidateRow>>;
     async fn list_relation_candidates_by_library(
         &self,
@@ -179,23 +159,6 @@ pub trait GraphStore: Send + Sync {
         evidence_id: Uuid,
         library_id: Uuid,
     ) -> anyhow::Result<()>;
-    async fn replace_library_projection(
-        &self,
-        library_id: Uuid,
-        projection_version: i64,
-        nodes: &[GraphViewNodeWrite],
-        edges: &[GraphViewEdgeWrite],
-    ) -> Result<(), GraphViewWriteError>;
-    async fn refresh_library_projection_targets(
-        &self,
-        targets: LibraryProjectionTargets<'_>,
-    ) -> Result<(), GraphViewWriteError>;
-    async fn load_library_projection(
-        &self,
-        library_id: Uuid,
-        projection_version: i64,
-    ) -> anyhow::Result<GraphViewData>;
-
     // --- materialized entities / relations / evidence ---
     async fn upsert_evidence_with_edges(
         &self,
@@ -210,11 +173,6 @@ pub trait GraphStore: Send + Sync {
     ) -> anyhow::Result<Vec<KnowledgeEntityRow>>;
     async fn get_entity_by_id(&self, entity_id: Uuid)
     -> anyhow::Result<Option<KnowledgeEntityRow>>;
-    async fn get_entity_by_library_and_label(
-        &self,
-        library_id: Uuid,
-        primary_label: &str,
-    ) -> anyhow::Result<Option<KnowledgeEntityRow>>;
     async fn list_entities_by_library(
         &self,
         library_id: Uuid,
@@ -238,15 +196,6 @@ pub trait GraphStore: Send + Sync {
         &self,
         relation_id: Uuid,
     ) -> anyhow::Result<Option<KnowledgeRelationRow>>;
-    async fn get_relation_by_library_and_assertion(
-        &self,
-        library_id: Uuid,
-        normalized_assertion: &str,
-    ) -> anyhow::Result<Option<KnowledgeRelationRow>>;
-    async fn list_relations_by_library(
-        &self,
-        library_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeRelationRow>>;
     /// Returns the number of entities removed (§14.4(b)).
     async fn delete_entities_by_identity_keys(
         &self,
@@ -263,10 +212,6 @@ pub trait GraphStore: Send + Sync {
         &self,
         input: &NewKnowledgeEvidence,
     ) -> anyhow::Result<KnowledgeEvidenceRow>;
-    async fn get_evidence_by_id(
-        &self,
-        evidence_id: Uuid,
-    ) -> anyhow::Result<Option<KnowledgeEvidenceRow>>;
     async fn list_evidence_by_ids(
         &self,
         evidence_ids: &[Uuid],
@@ -284,14 +229,6 @@ pub trait GraphStore: Send + Sync {
     ) -> anyhow::Result<Vec<KnowledgeEvidenceRow>>;
 
     // --- traversal reads (depth-capped) ---
-    async fn list_relation_topology_by_library(
-        &self,
-        library_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeRelationTopologyRow>>;
-    async fn get_relation_topology_by_id(
-        &self,
-        relation_id: Uuid,
-    ) -> anyhow::Result<Option<KnowledgeRelationTopologyRow>>;
     async fn list_entity_neighborhood(
         &self,
         entity_id: Uuid,

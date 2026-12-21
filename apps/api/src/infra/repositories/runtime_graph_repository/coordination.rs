@@ -571,6 +571,11 @@ impl RuntimeGraphRebuildGuard {
         &mut self.connection
     }
 
+    #[must_use]
+    pub(crate) fn is_scheduled(&self) -> bool {
+        matches!(self.policy, RuntimeGraphRebuildCoordination::Scheduled { .. })
+    }
+
     /// In `REPEATABLE READ` an intervening update rejects the lock with `40001`.
     /// `NOWAIT` also yields to a writer that has not committed yet.
     pub(crate) async fn advance_source_truth(&mut self) -> Result<(), sqlx::Error> {
@@ -824,7 +829,13 @@ pub(crate) struct RuntimeGraphGcSelection {
 
 impl RuntimeGraphGcSelection {
     pub(crate) async fn begin(pool: &PgPool, library_id: Uuid) -> Result<Self, sqlx::Error> {
-        let transaction = acquire_runtime_library_graph_lock(pool, library_id).await?;
+        let mut transaction = acquire_runtime_library_graph_lock(pool, library_id).await?;
+        sqlx::query("select set_config('work_mem', '64MB', true)")
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("select set_config('plan_cache_mode', 'force_custom_plan', true)")
+            .execute(&mut *transaction)
+            .await?;
         Ok(Self { library_id, transaction })
     }
 
@@ -972,34 +983,6 @@ pub async fn release_runtime_library_graph_merge_lock(
     _library_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     transaction.commit().await
-}
-
-/// Counts distinct filtered graph artifacts written for one ingestion attempt.
-pub async fn count_runtime_graph_filtered_artifacts_by_ingestion_run(
-    pool: &PgPool,
-    library_id: Uuid,
-    ingestion_run_id: Uuid,
-    revision_id: Option<Uuid>,
-) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar::<_, i64>(
-        "select count(distinct concat_ws(
-                ':',
-                coalesce(revision_id::text, 'none'),
-                coalesce(ingestion_run_id::text, 'none'),
-                target_kind,
-                candidate_key,
-                filter_reason
-            ))
-         from runtime_graph_filtered_artifact
-         where library_id = $1
-           and ingestion_run_id = $2
-           and ($3::uuid is null or revision_id = $3)",
-    )
-    .bind(library_id)
-    .bind(ingestion_run_id)
-    .bind(revision_id)
-    .fetch_one(pool)
-    .await
 }
 
 #[cfg(test)]

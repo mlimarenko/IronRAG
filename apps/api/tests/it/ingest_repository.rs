@@ -1124,7 +1124,7 @@ async fn delayed_worker_cannot_create_attempt_after_queue_lease_token_changes() 
         let recovered = with_busy_queue_parent(
             &fixture,
             job.id,
-            "from catalog_library",
+            "with candidate_jobs",
             ingest_repository::recover_stale_ingest_leases(&fixture.pool, Duration::seconds(30)),
         )
         .await?;

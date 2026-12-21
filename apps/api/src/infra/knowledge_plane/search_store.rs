@@ -60,11 +60,6 @@ pub struct StagedVectorRebuildPromotion<'a> {
 #[async_trait]
 pub trait SearchStore: Send + Sync {
     async fn ensure_chunk_vector_shard(&self, dim: u64) -> anyhow::Result<()>;
-    async fn ensure_chunk_vector_lane_for_library(
-        &self,
-        dim: u64,
-        library_id: Uuid,
-    ) -> anyhow::Result<()>;
     async fn ensure_entity_vector_shard(&self, dim: u64) -> anyhow::Result<()>;
     /// Unconditional adapter-level upsert used by storage fixtures and scoped
     /// repair tooling. Product graph writes must use the fenced bulk method

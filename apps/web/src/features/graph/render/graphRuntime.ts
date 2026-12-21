@@ -621,8 +621,10 @@ export class GraphRuntime {
       if (screen.x < -80 || screen.x > this.viewport.width + 20) continue
       if (screen.y < -20 || screen.y > this.viewport.height + 20) continue
       const offset = scaledNodeRadius(this.model.sizes[candidate.index]!, sizeScale) + 4
-      const labelX = screen.x + offset
       const width = context.measureText(candidate.text).width
+      const left = screen.x - offset - width
+      const labelX =
+        screen.x + offset + width > this.viewport.width && left >= 0 ? left : screen.x + offset
       const overlaps = placed.some(
         (rect) =>
           labelX < rect.x + rect.width + 6 &&

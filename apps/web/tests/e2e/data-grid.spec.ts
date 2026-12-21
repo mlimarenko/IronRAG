@@ -13,7 +13,6 @@ test('keeps focus and edits through a failed revoke, cancel and retry', async ({
   await failDeletes(page, `/v1/iam/tokens/${token.principalId}`, [1])
   await openMockedApp(page, '/admin/access', {
     authenticated: true,
-    telemetryConsent: 'denied',
     tokens: tokens.slice(0, 2),
   })
   const search = page.getByRole('searchbox')
@@ -66,7 +65,6 @@ test('returns focus to the list action after revoking the last token', async ({ 
   const token = tokens[0]!
   await openMockedApp(page, '/admin/access', {
     authenticated: true,
-    telemetryConsent: 'denied',
     tokens: [token],
   })
   const open = page.getByRole('button', { name: token.label, exact: true })
@@ -253,7 +251,6 @@ for (const theme of ['light', 'dark']) {
       }, theme)
       await openMockedApp(page, '/admin/access', {
         authenticated: true,
-        telemetryConsent: 'denied',
         tokens: [token],
       })
       if (width === 320) {

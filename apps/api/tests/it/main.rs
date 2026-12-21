@@ -38,6 +38,8 @@ mod mcp_tool_call_support;
 mod postgres_activity;
 #[path = "support/provider_listener.rs"]
 mod provider_listener;
+#[path = "support/schema_fixture.rs"]
+mod schema_fixture;
 #[path = "support/structured_document_fixtures.rs"]
 mod structured_document_fixtures;
 #[path = "support/temp_postgres_database.rs"]
@@ -83,7 +85,6 @@ mod greenfield_bootstrap;
 mod greenfield_contracts;
 mod greenfield_support;
 mod grounded_benchmark_technical_suite;
-mod iam_preferences;
 mod iam_user_repository;
 mod incremental_graph_reconcile;
 mod ingest_attempts;

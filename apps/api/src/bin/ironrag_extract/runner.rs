@@ -1,6 +1,7 @@
 //! Native structure and bounded visual bytes. Recognition belongs to parent Vision.
 use std::io::{Cursor, Read};
 
+use anyhow::Context as _;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use xberg::core::config::{ConcurrencyConfig, ImageExtractionConfig, PageConfig, PdfConfig};
@@ -23,7 +24,8 @@ pub(super) fn extract_native(
 fn unit_kind_for(mime: &str) -> Option<&'static str> {
     match mime {
         "application/pdf" => Some("page"),
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
+        "application/vnd.oasis.opendocument.text"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
             Some("document")
         }
         "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
@@ -62,7 +64,12 @@ async fn extract_units(request: Request) -> anyhow::Result<Extraction> {
     );
     let extension =
         request.path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-    let mime = super::general::mime(&request, &extension)?;
+    let declared = super::general::mime(&request, &extension)?;
+    let mime = if declared.starts_with("image/") {
+        image::guess_format(&bytes)?.to_mime_type()
+    } else {
+        declared
+    };
     let Some(unit_kind) = unit_kind_for(mime) else {
         return Box::pin(super::general::extract(&request, &bytes, mime)).await;
     };
@@ -194,7 +201,27 @@ async fn extract_units(request: Request) -> anyhow::Result<Extraction> {
         } else {
             None
         };
-        for image in document.images.take().unwrap_or_default() {
+        let mut pictures = if mime == "application/vnd.oasis.opendocument.text" {
+            Some(odt_picture_paths(
+                office_package.as_mut().context("missing ODT archive")?,
+                request.limits.output_bytes,
+            )?)
+        } else {
+            None
+        };
+        for (index, image) in document.images.take().unwrap_or_default().into_iter().enumerate() {
+            // Xberg also emits empty drawing placeholders for non-image DOCX shapes.
+            if pictures.is_none()
+                && office_package.is_some()
+                && image.source_path.is_none()
+                && image.data.is_empty()
+            {
+                output.warnings.push(serde_json::json!({
+                    "warning": "drawing_without_embedded_image",
+                    "native_index": image.image_index,
+                }));
+                continue;
+            }
             let source_unit = if unit_kind == "slide" {
                 image
                     .page_number
@@ -203,14 +230,20 @@ async fn extract_units(request: Request) -> anyhow::Result<Extraction> {
             } else {
                 ordinal
             };
-            let source_path = match office_package.as_mut() {
-                Some(package) => Some(docx_source_path(
+            let source_path = match (office_package.as_mut(), pictures.as_mut()) {
+                (_, Some(paths)) => Some(
+                    paths
+                        .get_mut(Sha256::digest(&image.data).as_slice())
+                        .and_then(std::collections::VecDeque::pop_front)
+                        .context("ODT picture member missing")?,
+                ),
+                (Some(package), None) => Some(docx_source_path(
                     package,
                     image.source_path.as_deref(),
                     image.data.as_ref(),
                     request.limits.output_bytes,
                 )?),
-                None => image.source_path,
+                (None, None) => image.source_path,
             };
             let extent = (unit_kind != "page")
                 .then_some(image.width.zip(image.height))
@@ -221,13 +254,14 @@ async fn extract_units(request: Request) -> anyhow::Result<Extraction> {
                 image.data,
                 NativeVisual {
                     kind: VisualInputKind::EmbeddedPicture,
-                    native_index: image.image_index,
+                    // Xberg assigns zero to every ODT image, including repeated references.
+                    native_index: if pictures.is_some() {
+                        u32::try_from(index)?
+                    } else {
+                        image.image_index
+                    },
                     source_unit,
                     source_path,
-                    mime: format!(
-                        "image/{}",
-                        image.format.to_ascii_lowercase().replace("jpg", "jpeg")
-                    ),
                     display_extent_96_dpi: extent,
                 },
                 &request,
@@ -296,7 +330,6 @@ fn append_page_visual(
             native_index: ordinal - 1,
             source_unit: ordinal,
             source_path: None,
-            mime: "image/png".into(),
             display_extent_96_dpi: None,
         },
         request,
@@ -455,13 +488,57 @@ fn source_unit_count(
         _ => {
             let archive = zip::ZipArchive::new(Cursor::new(bytes))?;
             anyhow::ensure!(archive.len() <= 4096, "office_entry_limit");
+            let main = if mime == "application/vnd.oasis.opendocument.text" {
+                "content.xml"
+            } else {
+                "word/document.xml"
+            };
             anyhow::ensure!(
-                archive.file_names().any(|name| name.is_ok_and(|name| name == "word/document.xml")),
+                archive.file_names().any(|name| name.is_ok_and(|name| name == main)),
                 "office_document_missing"
             );
             Ok(1)
         }
     }
+}
+
+// Xberg returns bytes without paths. Preserve reference order for identical images.
+fn odt_picture_paths(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    mut remaining: usize,
+) -> anyhow::Result<std::collections::HashMap<Vec<u8>, std::collections::VecDeque<String>>> {
+    let mut xml = String::new();
+    archive.by_name("content.xml")?.take(remaining as u64 + 1).read_to_string(&mut xml)?;
+    anyhow::ensure!(xml.len() <= remaining, "ODT content budget exceeded");
+    let document = roxmltree::Document::parse(&xml)?;
+    let mut paths = std::collections::HashMap::new();
+    let references = document
+        .descendants()
+        .filter(|node| {
+            node.has_tag_name(("urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", "image"))
+        })
+        .filter_map(|node| node.attribute(("http://www.w3.org/1999/xlink", "href")))
+        .filter(|name| name.starts_with("Pictures/"));
+    for (index, name) in references.enumerate() {
+        anyhow::ensure!(index < 128, "visual_count_limit");
+        let entry = archive.by_name(name)?;
+        let mut hash = Sha256::new();
+        let mut reader = entry.take(remaining as u64 + 1);
+        let mut buffer = [0; 8192];
+        loop {
+            let size = reader.read(&mut buffer)?;
+            if size == 0 {
+                break;
+            }
+            remaining = remaining.checked_sub(size).context("ODT picture budget exceeded")?;
+            hash.update(&buffer[..size]);
+        }
+        paths
+            .entry(hash.finalize().to_vec())
+            .or_insert_with(std::collections::VecDeque::new)
+            .push_back(name.to_owned());
+    }
+    Ok(paths)
 }
 
 fn extract_frames(
@@ -486,7 +563,6 @@ fn extract_frames(
                 native_index: ordinal - 1,
                 source_unit: ordinal,
                 source_path: None,
-                mime: if mime == "image/tiff" { "image/png" } else { mime }.into(),
                 display_extent_96_dpi: None,
             },
             request,
@@ -527,7 +603,6 @@ struct NativeVisual {
     native_index: u32,
     source_unit: u32,
     source_path: Option<String>,
-    mime: String,
     display_extent_96_dpi: Option<DisplayExtent>,
 }
 
@@ -538,7 +613,7 @@ fn append_visual(
     visual_bytes: &mut usize,
     output: &mut Extraction,
 ) -> anyhow::Result<()> {
-    let NativeVisual { kind, native_index, source_unit, source_path, mime, display_extent_96_dpi } =
+    let NativeVisual { kind, native_index, source_unit, source_path, display_extent_96_dpi } =
         source;
     let data = data.as_ref();
     anyhow::ensure!(output.visual_inputs.len() < 128, "visual_count_limit");
@@ -553,7 +628,7 @@ fn append_visual(
         native_index,
         source_unit,
         source_path,
-        mime,
+        mime: image::guess_format(data)?.to_mime_type().into(),
         width: raster.width(),
         height: raster.height(),
         display_extent_96_dpi,

@@ -514,6 +514,7 @@ async fn native_anthropic_chat_executes_the_bounded_http_path() {
         structured_output: ProviderStructuredOutputMode::Unsupported,
         chat_path: "/messages".to_string(),
         embeddings_path: None,
+        decision_path: None,
         models_path: Some("/models".to_string()),
         score_criteria: Vec::new(),
         tool_protocol: None,

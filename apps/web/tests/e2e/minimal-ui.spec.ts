@@ -14,7 +14,7 @@ import {
 } from './mock-app'
 
 async function graphFixture() {
-  const fixtureModule = '../../scripts/graph-bench-lib.mjs'
+  const fixtureModule = './graph-fixture.mjs'
   const { buildFixtureTopology, topologyToNdjsonFrames } = await import(fixtureModule)
   const topology = buildFixtureTopology({ nodeCount: 30, edgeCount: 20 })
   const concepts = topology.entities.filter((node: { type: string }) => node.type === 'concept')
@@ -29,6 +29,33 @@ async function graphFixture() {
 }
 
 for (const theme of ['light', 'dark'] as const) {
+  test(`keeps the graph usable during processing in ${theme}`, async ({ page }, testInfo) => {
+    const issues = watchBrowserIssues(page)
+    await page.setViewportSize({ width: theme === 'dark' ? 1440 : 390, height: 860 })
+    await page.addInitScript((value) => {
+      localStorage.setItem('ironrag.v1.theme', JSON.stringify(value))
+      localStorage.setItem('ironrag.v1.locale', 'ru')
+    }, theme)
+    await openMockedApp(page, '/graph', {
+      authenticated: true,
+      graphNdjson: await graphFixture(),
+      graphUpdating: true,
+      dashboard: opsLibraryDashboard({
+        graph: { ...opsLibraryDashboard().graph, status: 'stale' },
+      }),
+    })
+    await expect(page.getByText(/Показана часть графа/)).toBeVisible()
+    await expect(page.locator('.graph-canvas__gl')).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Вписать граф' }).click()
+    await page.getByRole('searchbox').fill('Handbook')
+    await expect(page.locator('.graph-counts')).toContainText('скрыто')
+    await page.getByRole('searchbox').clear()
+    await expect(page.locator('.graph-counts')).not.toContainText('скрыто')
+    await page.screenshot({ path: testInfo.outputPath(`preview-${theme}.png`) })
+    await issues.assertClean()
+  })
+
   for (const width of [1440, 820, 320]) {
     test(`selects graph nodes by keyboard at ${width}px in ${theme}`, async ({
       page,
@@ -52,7 +79,6 @@ for (const theme of ['light', 'dark'] as const) {
       const timestamp = '2026-01-01T00:00:00Z'
       await openMockedApp(page, '/graph', {
         authenticated: true,
-        telemetryConsent: 'denied',
         graphNdjson,
         graphEntity: {
           entity: {
@@ -186,7 +212,6 @@ for (const width of [1440, 820, 390, 320]) {
     await page.emulateMedia({ colorScheme: mobile ? 'dark' : 'light', reducedMotion: 'reduce' })
     await openMockedApp(page, '/graph', {
       authenticated: true,
-      telemetryConsent: 'denied',
       graphNdjson: await graphFixture(),
       dashboard: opsLibraryDashboard({
         graph: { ...graph, status: 'partial', nodeCount: 30, edgeCount: 20 },
@@ -284,7 +309,6 @@ for (const theme of ['light', 'dark'] as const) {
         )
         await openMockedApp(page, '/graph', {
           authenticated: true,
-          telemetryConsent: 'denied',
           graphNdjson: await graphFixture(),
           dashboard: opsLibraryDashboard({
             graph: { ...opsLibraryDashboard().graph, nodeCount: 30, edgeCount: 20 },
@@ -481,7 +505,6 @@ test('opens the library picker directly from the assistant and restores focus', 
   const issues = watchBrowserIssues(page, { readOnly: true })
   await openMockedApp(page, '/assistant', {
     authenticated: true,
-    telemetryConsent: 'denied',
     libraries: [catalogLibrary()],
     workspaces: [
       { id: 'empty', name: 'Empty', slug: 'empty' },
@@ -505,7 +528,6 @@ test('explains how to get access without sending a reader to administration', as
   await page.setViewportSize({ width: 320, height: 600 })
   await openMockedApp(page, '/documents', {
     authenticated: true,
-    telemetryConsent: 'denied',
     viewer: { ...shellViewerFixture, role: 'viewer', isAdmin: false, accessLabel: 'Viewer' },
     libraries: [],
   })
@@ -522,7 +544,6 @@ for (const role of ['operator', 'viewer'] as const) {
     await page.setViewportSize({ width: 320, height: 844 })
     await openMockedApp(page, '/admin/system', {
       authenticated: true,
-      telemetryConsent: 'denied',
       viewer: { ...shellViewerFixture, role, isAdmin: false, accessLabel: role },
     })
     const main = page.getByRole('main')
@@ -548,7 +569,7 @@ for (const width of [1440, 320]) {
     })
     test('keeps sign-in errors and keyboard focus together', async ({ page }, testInfo) => {
       const issues = watchBrowserIssues(page, { readOnly: true })
-      await openMockedApp(page, '/login', { authenticated: false, telemetryConsent: 'denied' })
+      await openMockedApp(page, '/login', { authenticated: false })
       const login = page.getByRole('textbox', { name: 'Login' })
       await expect(login).toBeFocused()
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
@@ -567,7 +588,6 @@ for (const width of [1440, 320]) {
       await openMockedApp(page, '/login', {
         authenticated: false,
         bootstrapRequired: true,
-        telemetryConsent: 'denied',
       })
       const provider = page.getByRole('combobox', { name: 'Provider' })
       await expect(provider).toHaveText('Hosted Router')
@@ -602,7 +622,6 @@ for (const width of [1440, 320]) {
     )
     const config = {
       authenticated: true,
-      telemetryConsent: 'denied' as const,
       libraries: [catalogLibrary()],
       documents: {
         items: [],
@@ -662,7 +681,6 @@ for (const width of [1440, 320]) {
     const items = documentGridItems()
     const config = {
       authenticated: true,
-      telemetryConsent: 'denied' as const,
       ai: { providers: [], models: [], accounts: [], bindings: [] },
       documents: {
         items,
@@ -763,7 +781,6 @@ test.describe('web ingest', () => {
       )
       await openMockedApp(page, '/documents', {
         authenticated: true,
-        telemetryConsent: 'denied',
         libraries: [catalogLibrary()],
         webIngest: { run, pages: [] },
       })
@@ -905,7 +922,6 @@ test.describe('web ingest', () => {
     await page.addInitScript(() => localStorage.setItem('ironrag.v1.locale', 'ru'))
     await openMockedApp(page, '/documents', {
       authenticated: true,
-      telemetryConsent: 'denied',
       webIngest: { run, pages: [start, skipped] },
     })
     const tab = page.getByRole('tab', { name: 'Веб-загрузка', exact: true })
@@ -1084,7 +1100,6 @@ for (const { width, theme } of [
     await page.setViewportSize({ width, height: 812 })
     await openMockedApp(page, '/dashboard', {
       authenticated: true,
-      telemetryConsent: 'denied',
       workspaces: [{ id: workspaceId, name: 'Research workspace', slug: workspaceId }],
       libraries: Array.from({ length: 21 }, (_, index) => ({
         id: `scope-library-${index + 1}`,
@@ -1236,7 +1251,6 @@ for (const [width, locale, theme, title, action, cancel, description] of [
     )
     await openMockedApp(page, '/admin/users', {
       authenticated: true,
-      telemetryConsent: 'denied',
       users: [
         {
           authProviderKind: 'local',

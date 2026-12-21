@@ -73,11 +73,17 @@ fn webhook_lifecycle_outbox_metrics() -> &'static WebhookLifecycleOutboxMetrics 
                 .f64_histogram("ironrag.webhook.lifecycle_outbox.event_age_seconds")
                 .with_description("Age of a lifecycle outbox event when relay processing starts")
                 .with_unit("s")
+                .with_boundaries(
+                    crate::observability::metrics::DURATION_SECONDS_HISTOGRAM_BUCKETS.to_vec(),
+                )
                 .build(),
             drain_duration_seconds: meter
                 .f64_histogram("ironrag.webhook.lifecycle_outbox.drain_duration_seconds")
                 .with_description("Wall-clock duration of a bounded lifecycle outbox drain")
                 .with_unit("s")
+                .with_boundaries(
+                    crate::observability::metrics::DURATION_SECONDS_HISTOGRAM_BUCKETS.to_vec(),
+                )
                 .build(),
             lease_conflicts: meter
                 .u64_counter("ironrag.webhook.lifecycle_outbox.lease_conflicts")

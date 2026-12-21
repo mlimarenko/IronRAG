@@ -99,3 +99,8 @@ while queued has no terminal outcome.
 
 For a [Grafana alert](./SLO.md#grafana-alerts), find `error.fingerprint` in
 the API and worker logs. Check `request_id`, version and time of the first error.
+
+## Browser telemetry
+
+Browser telemetry is enabled by default when an OTLP endpoint is configured. To
+disable it for a deployment, set `IRONRAG_TELEMETRY_ENABLED=false`.

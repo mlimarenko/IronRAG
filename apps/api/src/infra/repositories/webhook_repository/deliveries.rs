@@ -201,22 +201,6 @@ pub async fn list_webhook_delivery_attempts_by_subscription(
     Ok(WebhookDeliveryAttemptViewPage { rows, next_cursor })
 }
 
-/// Links a delivery attempt to its ingest job by setting the `job_id` FK.
-///
-/// Does NOT change `delivery_state` — state transitions are handled separately
-/// by `claim_attempt_for_delivery` (when the worker leases the job) and
-/// `record_webhook_delivery_result` (when the attempt completes).
-///
-/// # Errors
-/// Returns any `SQLx` error raised while updating the attempt row.
-pub async fn link_attempt_to_job(
-    postgres: &PgPool,
-    attempt_id: Uuid,
-    job_id: Uuid,
-) -> Result<Option<WebhookDeliveryAttemptRow>, sqlx::Error> {
-    link_attempt_to_job_with_executor(postgres, attempt_id, job_id).await
-}
-
 async fn link_attempt_to_job_with_executor<'e, E>(
     executor: E,
     attempt_id: Uuid,

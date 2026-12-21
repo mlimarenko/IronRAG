@@ -140,7 +140,6 @@ for (const locale of ['ru', 'en']) {
         () =>
           openMockedApp(page, '/admin/system', {
             authenticated: true,
-            telemetryConsent: 'denied',
           }),
         (url) => url.pathname === '/v1/ready',
       )

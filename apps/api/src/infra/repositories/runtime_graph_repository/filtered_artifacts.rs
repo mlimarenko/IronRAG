@@ -1,4 +1,4 @@
-use sqlx::{Executor, PgPool, Postgres};
+use sqlx::{Executor, Postgres};
 use uuid::Uuid;
 
 use super::types::RuntimeGraphFilteredArtifactRow;
@@ -19,17 +19,6 @@ pub struct RuntimeGraphFilteredArtifactInput<'a> {
     pub filter_reason: &'a str,
     pub summary: Option<&'a str>,
     pub metadata_json: serde_json::Value,
-}
-
-/// Persists one filtered graph artifact for later diagnostics.
-///
-/// # Errors
-/// Returns any `SQLx` error raised while inserting the filtered artifact row.
-pub async fn create_runtime_graph_filtered_artifact(
-    pool: &PgPool,
-    input: RuntimeGraphFilteredArtifactInput<'_>,
-) -> Result<RuntimeGraphFilteredArtifactRow, sqlx::Error> {
-    create_runtime_graph_filtered_artifact_with_executor(pool, input).await
 }
 
 pub async fn create_runtime_graph_filtered_artifact_with_executor<'e, E>(

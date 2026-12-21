@@ -38,6 +38,7 @@ vi.mock('@/app/preferences-context', () => ({
 const readyBootstrapStatus: BootstrapStatus = {
   setupRequired: true,
   ssoAvailable: false,
+  telemetryEnabled: true,
   aiSetup: {
     bindingBundles: [
       {

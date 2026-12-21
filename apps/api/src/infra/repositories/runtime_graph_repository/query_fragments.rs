@@ -224,7 +224,7 @@ fn current_targets(kind: &str) -> String {
     )
 }
 
-fn current_node_sources() -> String {
+pub(super) fn current_node_sources() -> String {
     format!(
         "current_revisions as materialized (
             select document_id, revision_id from content_current_revision current_revision
@@ -289,12 +289,13 @@ pub(super) fn admitted_runtime_graph_bulk_nodes_query(columns: &str, order_by: &
 }
 
 pub(super) fn admitted_runtime_graph_bulk_edges_query(columns: &str, order_by: &str) -> String {
+    let order_clause =
+        if order_by.trim().is_empty() { String::new() } else { format!(" order by {order_by}") };
     format!(
         "with {} select {columns} from runtime_graph_edge as edge
          where edge.library_id = $1 and edge.projection_version = $2
            and edge.id in (select target_id from admitted_e)
-           and btrim(edge.relation_type) <> '' and edge.from_node_id <> edge.to_node_id
-         order by {order_by}",
+           and btrim(edge.relation_type) <> '' and edge.from_node_id <> edge.to_node_id{order_clause}",
         current_edge_sources(),
     )
 }
@@ -325,13 +326,9 @@ pub(super) fn admitted_runtime_graph_exists_query() -> String {
 pub(super) fn runtime_graph_nodes_by_ids_or_document_type_select_query(columns: &str) -> String {
     let visibility = current_graph_target!("node", "node");
     format!(
-        "with admitted_id_set as materialized (
-            select distinct id from unnest($3::uuid[]) as id
-         )
-         select {columns} from runtime_graph_node as node
-         left join admitted_id_set aid on aid.id = node.id
+        "select {columns} from runtime_graph_node as node
          where node.library_id=$1 and node.projection_version=$2
-           and (node.node_type='document' or aid.id is not null)
+           and (node.node_type='document' or node.id in (select id from unnest($3::uuid[]) as id))
            and {visibility}
          order by node.node_type asc, node.label asc, node.created_at asc, node.id asc"
     )

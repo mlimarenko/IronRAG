@@ -23,7 +23,7 @@ use super::{
     runtime_provider_base_url, validate_binding_request_policy, validate_binding_target,
     validate_bootstrap_binding_inputs_cover_required_purposes, validate_model_binding_purpose,
     validate_model_metadata, validate_model_purposes_for_provider,
-    validate_provider_base_url_key_reuse,
+    validate_model_purposes_for_provider_and_metadata, validate_provider_base_url_key_reuse,
 };
 use crate::app::config::UiBootstrapAiBindingDefault;
 use crate::domains::ai::{
@@ -221,6 +221,7 @@ fn sample_provider(provider_kind: &str) -> ProviderCatalogEntry {
         structured_output: ProviderStructuredOutputMode::JsonSchema,
         chat_path: "/chat/completions".to_string(),
         embeddings_path: Some("/embeddings".to_string()),
+        decision_path: None,
         models_path: Some("/models".to_string()),
         score_criteria: Vec::new(),
         tool_protocol: None,
@@ -448,6 +449,7 @@ fn typesafe_test_provider(base_url: &str) -> ProviderCatalogEntry {
         structured_output: ProviderStructuredOutputMode::Unsupported,
         chat_path: "/v1/systemone".to_string(),
         embeddings_path: None,
+        decision_path: None,
         models_path: Some("/v1/models".to_string()),
         tool_protocol: None,
         score_criteria: vec![

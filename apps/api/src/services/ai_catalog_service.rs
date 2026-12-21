@@ -51,8 +51,10 @@ pub use runtime::{
     EmbeddingDimensions, EmbeddingDimensionsValidationError, ResolvedRuntimeBinding,
 };
 
+#[cfg(test)]
+use binding_eligibility::validate_model_purposes_for_provider;
 use binding_eligibility::{
-    BindingTarget, validate_binding_target, validate_model_purposes_for_provider,
+    BindingTarget, validate_binding_target, validate_model_purposes_for_provider_and_metadata,
 };
 #[cfg(test)]
 use binding_operations::{binding_affects_vector_index_dimension, validate_binding_request_policy};

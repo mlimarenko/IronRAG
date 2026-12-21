@@ -224,7 +224,15 @@ where
              source_file_name = excluded.source_file_name,
              page_ref = excluded.page_ref,
              evidence_text = excluded.evidence_text,
-             confidence_score = excluded.confidence_score",
+             confidence_score = excluded.confidence_score
+         where runtime_graph_evidence.document_id is distinct from excluded.document_id
+            or runtime_graph_evidence.revision_id is distinct from excluded.revision_id
+            or runtime_graph_evidence.activated_by_attempt_id is distinct from excluded.activated_by_attempt_id
+            or runtime_graph_evidence.chunk_id is distinct from excluded.chunk_id
+            or runtime_graph_evidence.source_file_name is distinct from excluded.source_file_name
+            or runtime_graph_evidence.page_ref is distinct from excluded.page_ref
+            or runtime_graph_evidence.evidence_text is distinct from excluded.evidence_text
+            or runtime_graph_evidence.confidence_score is distinct from excluded.confidence_score",
     )
     .bind(&ids)
     .bind(context.library_id)
@@ -356,6 +364,7 @@ where
             c.source_file_name, NULL, c.evidence_text, c.confidence_score
          from targets t
          join chunk_meta c on c.chunk_idx = t.chunk_idx
+         order by t.identity_key
          on conflict (library_id, evidence_identity_key) do update
          set document_id = excluded.document_id,
              revision_id = excluded.revision_id,
@@ -364,7 +373,15 @@ where
              source_file_name = excluded.source_file_name,
              page_ref = excluded.page_ref,
              evidence_text = excluded.evidence_text,
-             confidence_score = excluded.confidence_score",
+             confidence_score = excluded.confidence_score
+         where runtime_graph_evidence.document_id is distinct from excluded.document_id
+            or runtime_graph_evidence.revision_id is distinct from excluded.revision_id
+            or runtime_graph_evidence.activated_by_attempt_id is distinct from excluded.activated_by_attempt_id
+            or runtime_graph_evidence.chunk_id is distinct from excluded.chunk_id
+            or runtime_graph_evidence.source_file_name is distinct from excluded.source_file_name
+            or runtime_graph_evidence.page_ref is distinct from excluded.page_ref
+            or runtime_graph_evidence.evidence_text is distinct from excluded.evidence_text
+            or runtime_graph_evidence.confidence_score is distinct from excluded.confidence_score",
     )
     .bind(&chunk_indices)
     .bind(&document_ids)
@@ -420,11 +437,10 @@ pub async fn recalculate_runtime_graph_support_counts_by_ids_with_executor(
     Ok((node_rows_affected, edge_rows_affected))
 }
 
-// Probe the evidence index by one exact target id at a time. With a generic
-// plan, `evidence.target_id = any($3)` let Postgres rescan the entire batch for
-// each source document while the publication transaction held the library lock.
+// Probe the evidence index by exact target id. Without fresh statistics a
+// nested loop can otherwise repeat the whole projection's aggregate per target.
 macro_rules! recalculate_target_support_sql {
-    ($table:literal, $kind:literal) => {
+    ($table:literal, $kind:literal $(, $filter:literal)?) => {
         concat!(
             "with desired_counts as (
                  select target.id, support.support_count
@@ -446,9 +462,9 @@ macro_rules! recalculate_target_support_sql {
                        and evidence.target_id = target.id
                  ) support
                  where target.library_id = $1
-                   and target.projection_version = $2
-                   and target.id = any($3)
-              )
+                   and target.projection_version = $2",
+            $($filter,)?
+            ")
               update ",
             $table,
             " as target
@@ -461,10 +477,14 @@ macro_rules! recalculate_target_support_sql {
     };
 }
 
-const RECALCULATE_RUNTIME_GRAPH_NODE_SUPPORT_COUNTS_BY_IDS_SQL: &str =
+pub const RECALCULATE_RUNTIME_GRAPH_NODE_SUPPORT_COUNTS_SQL: &str =
     recalculate_target_support_sql!("runtime_graph_node", "node");
-const RECALCULATE_RUNTIME_GRAPH_EDGE_SUPPORT_COUNTS_BY_IDS_SQL: &str =
+pub const RECALCULATE_RUNTIME_GRAPH_EDGE_SUPPORT_COUNTS_SQL: &str =
     recalculate_target_support_sql!("runtime_graph_edge", "edge");
+const RECALCULATE_RUNTIME_GRAPH_NODE_SUPPORT_COUNTS_BY_IDS_SQL: &str =
+    recalculate_target_support_sql!("runtime_graph_node", "node", " and target.id = any($3)");
+const RECALCULATE_RUNTIME_GRAPH_EDGE_SUPPORT_COUNTS_BY_IDS_SQL: &str =
+    recalculate_target_support_sql!("runtime_graph_edge", "edge", " and target.id = any($3)");
 
 const SUPPORT_COUNT_RECALCULATION_BATCH_SIZE: usize = 1_000;
 

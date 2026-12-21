@@ -336,10 +336,18 @@ fn binding_request_policy_requires_valid_typed_metadata() {
         },
         "response_format": {"type": "json_object"}
     }));
+    let invalid_embedding_input_type = validate_binding_request_policy(&serde_json::json!({
+        "embeddingInputTypeMode": "guess"
+    }));
+    let valid_embedding_input_type = validate_binding_request_policy(&serde_json::json!({
+        "embeddingInputTypeMode": "asymmetric_passage_query"
+    }));
 
     assert!(invalid_variant.is_err());
     assert!(invalid_limit.is_err());
     assert!(valid.is_ok());
+    assert!(invalid_embedding_input_type.is_err());
+    assert!(valid_embedding_input_type.is_ok());
 }
 
 #[test]

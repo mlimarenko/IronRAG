@@ -52,6 +52,7 @@ or seasonal switch.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -92,7 +93,7 @@ from .mapping import (
 )
 from .markdown import collect_bookstack_image_urls
 from .page_context import PageContextBuilder, ShelfIndex
-from .public import PublicAttachmentLink, PublicBookToc, PublicPageLink
+from .public import PublicAttachmentLink, PublicBookLink, PublicBookToc, PublicPageLink
 
 log = get_logger(__name__)
 FULL_CONTEXT_ROUTING_KEYS = {"shelf", "shelf_ids", "tag"}
@@ -169,6 +170,9 @@ class BookStackAdapter(SourceAdapter):
                 malformed_records += 1
                 continue
             updated_at = page.get("updated_at") if isinstance(page.get("updated_at"), str) else None
+            if updated_at and self._settings.bookstack_page_format in ("markdown", "plaintext"):
+                # Revisit exports made before the creator was included, even on unchanged pages.
+                updated_at = f"{self._settings.bookstack_page_format}:creator:{updated_at}"
             facts = await self._routing_facts_for_summary(page_id, page)
             yield SourceItemRef(
                 item_id=str(page_id),
@@ -215,19 +219,7 @@ class BookStackAdapter(SourceAdapter):
             return set(self._policies.routing_match_keys)
         return _load_routing_match_keys(self._settings.routing_config_path)
 
-    async def _iter_public_items(self) -> AsyncIterator[SourceItemRef]:
-        """Enumerate pages reachable from the anonymous BookStack catalogue.
-
-        A catalogue or book that cannot be read withdraws the census proof: the
-        generator yields what it could prove and then raises
-        :class:`IncompleteCensusError`, so the framework skips the reaper for
-        this sweep instead of deleting pages that merely became unreadable.
-
-        Guest routing is validated against the active accepted policy snapshot:
-        a hot reload that removes an unsupported fact takes effect on the next
-        sweep, and a reload the framework rejected leaves the previous demand
-        in force. The authenticated mode keeps its separate monotonic demand.
-        """
+    def _require_guest_routing_support(self) -> None:
         match_keys = self._guest_routing_match_keys()
         if match_keys is None:
             raise IncompleteCensusError(
@@ -241,28 +233,47 @@ class BookStackAdapter(SourceAdapter):
                 + ", ".join(sorted(unsupported))
             )
 
+    async def _fetch_public_book_toc(self, book: PublicBookLink) -> PublicBookToc | None:
+        try:
+            return await self._client.get_public_book(book.path, book_slug=book.slug)
+        except Exception as exc:
+            log.warning(
+                "bookstack.public.book_unreadable",
+                book=book.slug,
+                path=book.path,
+                error_type=type(exc).__name__,
+                error=str(exc) or repr(exc),
+            )
+            return None
+
+    async def _iter_public_items(self) -> AsyncIterator[SourceItemRef]:
+        """Enumerate pages reachable from the anonymous BookStack catalogue.
+
+        A catalogue or book that cannot be read withdraws the census proof: the
+        generator yields what it could prove and then raises
+        :class:`IncompleteCensusError`, so the framework skips the reaper for
+        this sweep instead of deleting pages that merely became unreadable.
+
+        Guest routing is validated against the active accepted policy snapshot:
+        a hot reload that removes an unsupported fact takes effect on the next
+        sweep, and a reload the framework rejected leaves the previous demand
+        in force. The authenticated mode keeps its separate monotonic demand.
+        """
+        self._require_guest_routing_support()
+
         scopes: list[str] = []
         malformed = 0
         seen_pages: dict[int, PublicPageLink] = {}
         try:
             async for book in self._client.list_public_books():
-                try:
-                    toc = await self._client.get_public_book(book.path, book_slug=book.slug)
-                except Exception as exc:
-                    log.warning(
-                        "bookstack.public.book_unreadable",
-                        book=book.slug,
-                        path=book.path,
-                        error_type=type(exc).__name__,
-                        error=str(exc) or repr(exc),
-                    )
+                toc = await self._fetch_public_book_toc(book)
+                if toc is None:
                     scopes.append(book.path)
                     continue
                 for page in toc.pages:
                     existing = seen_pages.get(page.page_id)
                     if existing is not None:
-                        if existing.path != page.path:
-                            malformed += 1
+                        malformed += int(existing.path != page.path)
                         continue
                     seen_pages[page.page_id] = page
                     yield self._public_page_ref(page, toc, book.book_id)
@@ -356,6 +367,23 @@ class BookStackAdapter(SourceAdapter):
         if isinstance(attachments, SourceFetchDeferred):
             return attachments
         dependents.extend(attachments)
+
+        if self._settings.bookstack_page_format in ("markdown", "plaintext"):
+            try:
+                metadata = await self._client.get_page_metadata(page_id)
+            except BookStackPageNotFoundError:
+                return SourceFetchDeferred("BookStack page disappeared after export")
+            if metadata.get("id") != page_id or (
+                ref.raw.get("updated_at") and ref.raw["updated_at"] != metadata.get("updated_at")
+            ):
+                return SourceFetchDeferred("BookStack page changed during export")
+            creator = metadata.get("created_by")
+            name = creator.get("name") if isinstance(creator, dict) else None
+            if isinstance(name, str) and name.strip():
+                display = " ".join(name.split())
+                if mime_type == "text/markdown":
+                    display = re.sub(r"([\\`*_[\]<>|])", r"\\\1", display)
+                content_bytes += f"\n\nBookStack page created by: {display}\n".encode()
 
         return SourceFetchMaterialized(
             SourceItem(

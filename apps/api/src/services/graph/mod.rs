@@ -9,7 +9,6 @@ pub(crate) mod maintenance;
 pub(super) mod merge;
 pub(crate) mod normalized_projection;
 pub(super) mod projection;
-pub(crate) mod projection_guard;
 pub(crate) mod quality_guard;
 pub(super) mod rebuild;
 pub(crate) mod reconciliation_scope;

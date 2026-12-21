@@ -23,16 +23,23 @@ function isCount(value: number) {
   return Number.isSafeInteger(value) && value >= 0
 }
 
-export function cancellationResult(ids: ReadonlySet<string>, response: BatchCancelResponse) {
-  // The server returns rows in completion order. Only a unique, confirmed
-  // success can remove an ID from the submitted selection.
+function indexUniqueCancellationRows(
+  ids: ReadonlySet<string>,
+  results: BatchCancelResponse['results'],
+) {
   const rows = new Map<string, BatchCancelResponse['results'][number] | null>()
-  const results = Array.isArray(response?.results) ? response.results : []
   for (const row of results) {
     if (ids.has(row?.documentId)) {
       rows.set(row.documentId, rows.has(row.documentId) ? null : row)
     }
   }
+  return rows
+}
+
+function summarizeCancellationRows(
+  ids: ReadonlySet<string>,
+  rows: ReadonlyMap<string, BatchCancelResponse['results'][number] | null>,
+) {
   const remaining = new Set(ids)
   let jobs = 0
   let failed = 0
@@ -43,6 +50,15 @@ export function cancellationResult(ids: ReadonlySet<string>, response: BatchCanc
       jobs += row.jobsCancelled
     }
   }
+  return { remaining, jobs, failed }
+}
+
+export function cancellationResult(ids: ReadonlySet<string>, response: BatchCancelResponse) {
+  // The server returns rows in completion order. Only a unique, confirmed
+  // success can remove an ID from the submitted selection.
+  const results = Array.isArray(response?.results) ? response.results : []
+  const rows = indexUniqueCancellationRows(ids, results)
+  const { remaining, jobs, failed } = summarizeCancellationRows(ids, rows)
   const total = ids.size
   const completed = total - remaining.size
   const consistent =
@@ -92,6 +108,45 @@ type Message = {
   settled?: number
 }
 
+const SUMMARY_TITLE_KEY: Readonly<Record<DocumentBatch['kind'], string>> = {
+  cancel: 'documents.bulkCancelSummary',
+  delete: 'documents.bulkDeleteSummary',
+  reprocess: 'documents.bulkReprocessSummary',
+}
+
+const FAILED_TITLE_KEY: Readonly<Record<DocumentBatch['kind'], string>> = {
+  cancel: 'documents.bulkCancelFailed',
+  delete: 'documents.bulkDeleteFailed',
+  reprocess: 'documents.bulkReprocessFailed',
+}
+
+function settledBatchDescription(
+  batch: DocumentBatch,
+  operation: AsyncOperationDetail | undefined,
+  counts: { completed: number; failed: number; settled: number },
+  t: TFunction,
+): string | undefined {
+  const { kind, total } = batch
+  const { completed, failed, settled } = counts
+  const status = operation?.status
+  const reason = kind === 'reprocess' ? reprocessFailureReason(operation?.failureCode, t) : null
+  const parts = [
+    kind === 'cancel' && completed > 0 && t('documents.bulkJobsCanceled', { count: batch.jobs }),
+    failed > 0 && t('documents.bulkFailedCount', { count: failed }),
+    settled < total && t('documents.bulkUnconfirmedCount', { count: total - settled }),
+    status === 'canceled' && t('documents.bulkCanceled'),
+    status === 'superseded' && t('documents.bulkSuperseded'),
+    reason || (settled < total && t('documents.bulkCheckStatus')),
+  ].filter(Boolean)
+  return parts.length ? parts.join(' ') : undefined
+}
+
+function batchMessageLevel(completed: number, failed: number, total: number): Message['level'] {
+  if (completed === total) return 'success'
+  if (failed === total) return 'error'
+  return 'warning'
+}
+
 export function batchMessage(
   batch: DocumentBatch,
   operation: AsyncOperationDetail | undefined,
@@ -107,42 +162,20 @@ export function batchMessage(
   const failed = counts?.failed ?? 0
   const settled = completed + failed
   if (phase === 'pending') {
+    const pendingKey =
+      kind === 'delete' ? 'documents.bulkDeleteInFlight' : 'documents.bulkRerunInFlight'
     return {
       level: 'pending',
       settled,
-      title:
-        kind === 'delete'
-          ? t('documents.bulkDeleteInFlight', { settled, total })
-          : t('documents.bulkRerunInFlight', { settled, total }),
+      title: t(pendingKey, { settled, total }),
       description: failed ? t('documents.bulkFailedCount', { count: failed }) : undefined,
     }
   }
   const title =
-    kind === 'cancel'
-      ? t('documents.bulkCancelSummary', { completed, total })
-      : kind === 'delete'
-        ? t('documents.bulkDeleteSummary', { completed, total })
-        : t('documents.bulkReprocessSummary', { completed, total })
-  const failedTitle = {
-    cancel: t('documents.bulkCancelFailed'),
-    delete: t('documents.bulkDeleteFailed'),
-    reprocess: t('documents.bulkReprocessFailed'),
-  }[kind]
-  const status = operation?.status
-  const reason = kind === 'reprocess' && reprocessFailureReason(operation?.failureCode, t)
-  const description = [
-    kind === 'cancel' && completed > 0 && t('documents.bulkJobsCanceled', { count: batch.jobs }),
-    failed > 0 && t('documents.bulkFailedCount', { count: failed }),
-    settled < total && t('documents.bulkUnconfirmedCount', { count: total - settled }),
-    status === 'canceled' && t('documents.bulkCanceled'),
-    status === 'superseded' && t('documents.bulkSuperseded'),
-    reason || (settled < total && t('documents.bulkCheckStatus')),
-  ]
-    .filter(Boolean)
-    .join(' ')
+    failed === total ? t(FAILED_TITLE_KEY[kind]) : t(SUMMARY_TITLE_KEY[kind], { completed, total })
   return {
-    level: completed === total ? 'success' : failed === total ? 'error' : 'warning',
-    title: failed === total ? failedTitle : title,
-    description: description || undefined,
+    level: batchMessageLevel(completed, failed, total),
+    title,
+    description: settledBatchDescription(batch, operation, { completed, failed, settled }, t),
   }
 }

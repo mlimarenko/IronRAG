@@ -82,7 +82,6 @@ for (const width of [1440, 320]) {
       )
       await openMockedApp(page, '/admin/libraries', {
         authenticated: true,
-        telemetryConsent: 'denied',
         libraryQueue: libraryGrid,
       })
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
@@ -187,7 +186,6 @@ test('keeps library actions and both backup targets reachable with enlarged text
   })
   await openMockedApp(page, '/admin/libraries', {
     authenticated: true,
-    telemetryConsent: 'denied',
     libraryQueue: libraryGrid,
   })
   await page.addStyleTag({ content: 'html { font-size: 200% }' })
@@ -350,7 +348,6 @@ for (const { width, theme } of [
     const issues = watchBrowserIssues(page)
     await openMockedApp(page, '/admin/libraries', {
       authenticated: true,
-      telemetryConsent: 'denied',
       libraries,
       libraryQueue: libraryGrid,
       workspaces,
@@ -410,7 +407,6 @@ for (const { width, theme } of [
     page.on('pageerror', (error) => pageErrors.push(error.message))
     await openMockedApp(page, '/admin/libraries', {
       authenticated: true,
-      telemetryConsent: 'denied',
       libraries,
       libraryQueue: libraryGrid,
       workspaces: [{ id: workspace.id, name: workspace.displayName, slug: workspace.slug }],
@@ -486,7 +482,6 @@ test('selects a created library after refreshing a stale workspace list', async 
   const issues = watchBrowserIssues(page)
   await openMockedApp(page, '/admin/libraries', {
     authenticated: true,
-    telemetryConsent: 'denied',
     libraries,
     libraryQueue: libraryGrid,
     // The workspace was added after the initial bootstrap sample.

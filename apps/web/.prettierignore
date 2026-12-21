@@ -11,6 +11,5 @@ visual-qa/.storage/
 package-lock.json
 public/medeo/
 public/mockServiceWorker.js
-public/openapi.gen.yaml
 src/shared/api/generated/
 src/shared/api/mocks/handlers.ts

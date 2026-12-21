@@ -27,6 +27,72 @@ type AccountMode = 'existing' | 'new'
 const STEPS = ['purpose', 'scope', 'account', 'model'] as const
 const EMPTY_ACCOUNT: AccountInput = { providerId: '', label: '', apiKey: '', baseUrl: '' }
 
+function isValidWizardScope(selectedScope: AIScopeKind, scopeContext: AiScopeContext): boolean {
+  if (selectedScope === 'instance') return true
+  if (!scopeContext.workspaceId) return false
+  return selectedScope !== 'library' || Boolean(scopeContext.libraryId)
+}
+
+function isValidWizardAccount({
+  mode,
+  account,
+  provider,
+  label,
+  apiKey,
+  baseUrl,
+}: Readonly<{
+  mode: AccountMode
+  account: ReturnType<typeof useAiAdminData>['availableAccounts'][number] | undefined
+  provider: ReturnType<typeof useAiAdminData>['providers'][number] | undefined
+  label: string
+  apiKey: string
+  baseUrl: string
+}>): boolean {
+  if (mode === 'existing') return Boolean(account)
+  if (!provider || !label.trim()) return false
+  if (provider.credentialPolicy.apiKeyRequired && !apiKey.trim()) return false
+  if (
+    providerBaseUrlIsEditable(provider) &&
+    provider.credentialPolicy.baseUrlRequired &&
+    !baseUrl.trim()
+  ) {
+    return false
+  }
+  return true
+}
+
+function buildWizardModelOptions({
+  account,
+  accountId,
+  currentStep,
+  models,
+  mode,
+  provider,
+  purpose,
+}: Readonly<{
+  account: ReturnType<typeof useAiAdminData>['availableAccounts'][number] | undefined
+  accountId: string
+  currentStep: (typeof STEPS)[number]
+  models: ReturnType<typeof useAiAdminData>['models']
+  mode: AccountMode
+  provider: ReturnType<typeof useAiAdminData>['providers'][number] | undefined
+  purpose: AiBindingPurpose
+}>) {
+  const targetProviderId = mode === 'existing' ? account?.providerId : provider?.id
+  if (currentStep !== 'model' || !targetProviderId) return []
+  return buildModelPickerOptions({
+    purpose,
+    catalog: models.filter(
+      (model) =>
+        model.providerCatalogId === targetProviderId &&
+        modelSupportsBindingPurpose(model, purpose) &&
+        model.availabilityState !== 'unavailable' &&
+        (mode === 'new' || model.availableAccountIds.includes(accountId)),
+    ),
+    discovered: [],
+  })
+}
+
 export function AiWizard({
   data,
   onOpenChange,
@@ -66,37 +132,22 @@ export function AiWizard({
   )
   const provider = providers.find((entry) => entry.id === providerId)
   const account = accounts.find((entry) => entry.id === accountId)
-  const modelOptions = useMemo(() => {
-    const targetProviderId = mode === 'existing' ? account?.providerId : provider?.id
-    if (currentStep !== 'model' || !targetProviderId) return []
-    return buildModelPickerOptions({
-      purpose,
-      catalog: data.models.filter(
-        (model) =>
-          model.providerCatalogId === targetProviderId &&
-          modelSupportsBindingPurpose(model, purpose) &&
-          model.availabilityState !== 'unavailable' &&
-          (mode === 'new' || model.availableAccountIds.includes(accountId)),
-      ),
-      discovered: [],
-    })
-  }, [account, accountId, currentStep, data.models, mode, provider, purpose])
+  const modelOptions = useMemo(
+    () =>
+      buildWizardModelOptions({
+        account,
+        accountId,
+        currentStep,
+        models: data.models,
+        mode,
+        provider,
+        purpose,
+      }),
+    [account, accountId, currentStep, data.models, mode, provider, purpose],
+  )
   const pending = mutations.bindingCreate.isPending || mutations.accountCreate.isPending
-  const validScope =
-    selectedScope === 'instance' ||
-    (Boolean(scopeContext.workspaceId) &&
-      (selectedScope !== 'library' || Boolean(scopeContext.libraryId)))
-  const validAccount =
-    mode === 'existing'
-      ? Boolean(account)
-      : Boolean(
-          provider &&
-          label.trim() &&
-          (!provider.credentialPolicy.apiKeyRequired || apiKey.trim()) &&
-          (!providerBaseUrlIsEditable(provider) ||
-            !provider.credentialPolicy.baseUrlRequired ||
-            baseUrl.trim()),
-        )
+  const validScope = isValidWizardScope(selectedScope, scopeContext)
+  const validAccount = isValidWizardAccount({ mode, account, provider, label, apiKey, baseUrl })
   const canContinue =
     !pending &&
     !data.isLoading &&

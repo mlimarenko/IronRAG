@@ -409,14 +409,6 @@ impl DocumentStore for PgDocumentStore {
         Ok(IngestAttemptMutationOutcome::Applied(row))
     }
 
-    async fn update_revision_image_checksum(
-        &self,
-        revision_id: Uuid,
-        image_checksum: Option<&str>,
-    ) -> anyhow::Result<Option<KnowledgeRevisionRow>> {
-        self.update_revision_image_checksum_impl(revision_id, image_checksum).await
-    }
-
     async fn update_revision_storage_ref(
         &self,
         revision_id: Uuid,
@@ -739,10 +731,6 @@ impl DocumentStore for PgDocumentStore {
         self.list_technical_facts_by_revision_impl(revision_id).await
     }
 
-    async fn count_technical_facts_by_revision(&self, revision_id: Uuid) -> anyhow::Result<i64> {
-        self.count_technical_facts_by_revision_impl(revision_id).await
-    }
-
     async fn list_technical_facts_by_ids(
         &self,
         fact_ids: &[Uuid],
@@ -755,13 +743,6 @@ impl DocumentStore for PgDocumentStore {
         chunk_ids: &[Uuid],
     ) -> anyhow::Result<Vec<KnowledgeTechnicalFactRow>> {
         self.list_technical_facts_by_chunk_ids_impl(chunk_ids).await
-    }
-
-    async fn list_technical_facts_by_document(
-        &self,
-        document_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeTechnicalFactRow>> {
-        self.list_technical_facts_by_document_impl(document_id).await
     }
 
     async fn delete_technical_facts_by_revision(

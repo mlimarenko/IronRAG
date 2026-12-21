@@ -24,6 +24,7 @@ server {
     ssl_session_tickets off;
 
     client_max_body_size 100M;
+    client_body_buffer_size 1m;
 
     gzip on;
     gzip_comp_level 5;

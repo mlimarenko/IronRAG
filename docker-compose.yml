@@ -481,8 +481,7 @@ services:
         # Same contract as the backend image: empty here, rejected by the
         # frontend Dockerfile, so the bundle can never carry a made-up version.
         APP_VERSION: ${IRONRAG_VERSION:-}
-        # Browser telemetry is off until the viewer consents and the image is
-        # built with an operator-controlled OTLP base URL.
+        # Browser telemetry requires an operator-controlled OTLP base URL.
         VITE_OTEL_EXPORTER_OTLP_ENDPOINT: ${VITE_OTEL_EXPORTER_OTLP_ENDPOINT:-}
         VITE_OTEL_SERVICE_NAME: ${VITE_OTEL_SERVICE_NAME:-ironrag-web}
         VITE_OTEL_SERVICE_VERSION: ${VITE_OTEL_SERVICE_VERSION:-${IRONRAG_VERSION:-}}

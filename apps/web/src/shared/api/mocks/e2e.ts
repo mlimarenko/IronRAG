@@ -47,7 +47,7 @@ import { iamSession, opsLibraryDashboard, shellViewerFixture } from './fixtures'
 import { documentGridFacets, documentGridPage } from './document-grid'
 
 type SessionResolvePayload = {
-  bootstrapStatus: { setupRequired: boolean }
+  bootstrapStatus: { setupRequired: boolean; telemetryEnabled: boolean }
   locale: 'en'
   me: {
     principal: { displayLabel: string; id: string }
@@ -155,6 +155,7 @@ export type AiMockConfig = {
 
 export type BrowserMockConfig = {
   graphNdjson?: string
+  graphUpdating?: boolean
   graphEntity?: KnowledgeEntityDetailResponse
   libraries?: CatalogLibraryResponse[]
   /** Full authorized catalog when the shell should expose only a smaller sample. */
@@ -203,8 +204,8 @@ export type BrowserMockConfig = {
   session?: GetIamSessionResponse
   users?: UserResponse[]
   userAccess?: UserAccessResponse
-  /** Initial account telemetry preference for the mocked browser session. */
-  telemetryConsent?: 'granted' | 'denied' | null
+  /** Deployment-level browser telemetry flag for the mocked session. */
+  telemetryEnabled?: boolean
 }
 
 declare global {
@@ -226,10 +227,11 @@ function resolveSessionPayload(
   workspaces: BrowserMockConfig['workspaces'],
   viewer: ShellViewer = shellViewerFixture,
   pinned?: CatalogLibraryResponse,
+  telemetryEnabled = false,
 ): SessionResolvePayload {
   if (!authenticated) {
     return {
-      bootstrapStatus: { setupRequired: bootstrapRequired },
+      bootstrapStatus: { setupRequired: bootstrapRequired, telemetryEnabled },
       locale: 'en',
       me: null,
       message: null,
@@ -240,7 +242,7 @@ function resolveSessionPayload(
   }
 
   return {
-    bootstrapStatus: { setupRequired: false },
+    bootstrapStatus: { setupRequired: false, telemetryEnabled },
     locale: 'en',
     me: {
       principal: {
@@ -1185,9 +1187,10 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
   let querySessions = [...(config.querySessions ?? [])]
   let bootstrapRequired = config.bootstrapRequired ?? false
   let authenticated = config.authenticated ?? false
-  let telemetryConsent = config.telemetryConsent ?? null
+  const telemetryEnabled = config.telemetryEnabled ?? false
   const bootstrapStatus = () => ({
     setupRequired: bootstrapRequired,
+    telemetryEnabled,
     aiSetup: bootstrapRequired
       ? {
           bindingBundles: [
@@ -1409,6 +1412,22 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
             }
             return new HttpResponse(null, { status: 404 })
           }),
+          http.get('/v1/knowledge/libraries/:libraryId/graph/preview', () =>
+            HttpResponse.json({
+              nodes: [
+                { id: 'preview-a', label: 'Operations', nodeType: 'concept' },
+                { id: 'preview-b', label: 'Handbook', nodeType: 'artifact' },
+              ],
+              edges: [
+                {
+                  fromNodeId: 'preview-a',
+                  toNodeId: 'preview-b',
+                  relationType: 'uses',
+                  supportCount: 1,
+                },
+              ],
+            }),
+          ),
           http.post('/v1/knowledge/libraries/:libraryId/graph/preparations', ({ params }) =>
             HttpResponse.json({
               id: 'mock-preparation',
@@ -1417,7 +1436,7 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
               projectionVersion: 1,
               topologyGeneration: 1,
               sourceTruthVersion: 1,
-              status: 'ready',
+              status: config.graphUpdating ? 'superseded' : 'ready',
               attempts: 1,
               retryAfterMs: 100,
               expiresAt: null,
@@ -1476,33 +1495,11 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
           pinned ? config.catalogWorkspaces : config.workspaces,
           config.viewer,
           pinned,
+          telemetryEnabled,
         ),
       )
     }),
     http.get('/v1/iam/bootstrap', () => HttpResponse.json(bootstrapStatus())),
-    http.get('/v1/iam/preferences', () => HttpResponse.json({ telemetryConsent })),
-    http.put('/v1/iam/preferences', async ({ request }) => {
-      const body = (await request.json()) as {
-        expectedPrincipalId?: string
-        telemetryConsent?: 'granted' | 'denied'
-      }
-      if (!authenticated) return HttpResponse.json({}, { status: 401 })
-      if (body.expectedPrincipalId !== session.user.principalId)
-        return HttpResponse.json({}, { status: 409 })
-      telemetryConsent = body.telemetryConsent ?? telemetryConsent
-      return HttpResponse.json({ telemetryConsent })
-    }),
-    http.post('/v1/iam/preferences/seed', async ({ request }) => {
-      const body = (await request.json()) as {
-        expectedPrincipalId?: string
-        telemetryConsent?: 'granted' | 'denied'
-      }
-      if (!authenticated) return HttpResponse.json({}, { status: 401 })
-      if (body.expectedPrincipalId !== session.user.principalId)
-        return HttpResponse.json({}, { status: 409 })
-      telemetryConsent ??= body.telemetryConsent ?? null
-      return HttpResponse.json({ telemetryConsent })
-    }),
     http.get('/v1/ready', () =>
       HttpResponse.json({
         checkedAt: '2026-05-05T15:30:00.000Z',

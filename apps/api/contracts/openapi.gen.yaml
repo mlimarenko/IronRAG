@@ -3298,75 +3298,6 @@ paths:
         '503':
           description: OIDC login admission, provider discovery, or OIDC attempt storage is temporarily unavailable
       security: []
-  /v1/iam/preferences:
-    get:
-      tags:
-      - iam
-      summary: Get account preferences.
-      description: |-
-        Requires a browser session. A `null` consent value means the user has
-        not yet chosen whether to share telemetry.
-      operationId: getIamPreferences
-      responses:
-        '200':
-          description: Current account preference; null telemetryConsent means unset
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/IamPreferencesResponse'
-        '401':
-          description: Caller has no browser session
-    put:
-      tags:
-      - iam
-      summary: Update account preferences.
-      description: |-
-        Saves telemetry consent for the signed-in user. A different
-        `expectedPrincipalId` returns `409` without changing the preference.
-      operationId: updateIamPreferences
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/UpdateIamPreferencesRequest'
-        required: true
-      responses:
-        '200':
-          description: Stored account preference
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/IamPreferencesResponse'
-        '401':
-          description: Caller has no browser session
-        '409':
-          description: The authenticated account does not match the expected principal
-  /v1/iam/preferences/seed:
-    post:
-      tags:
-      - iam
-      summary: Set an initial telemetry preference.
-      description: |-
-        If the user has already chosen, returns that choice without replacing
-        it. `expectedPrincipalId` must match the signed-in account.
-      operationId: seedIamPreferences
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SeedIamPreferencesRequest'
-        required: true
-      responses:
-        '200':
-          description: Durable account preference after seeding; an existing row is never overwritten
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/IamPreferencesResponse'
-        '401':
-          description: Caller has no browser session
-        '409':
-          description: The authenticated account does not match the expected principal
   /v1/iam/service-identities:
     get:
       tags:
@@ -4489,6 +4420,37 @@ paths:
           description: Preparation is not ready or is superseded
         '410':
           description: Preparation has expired
+  /v1/knowledge/libraries/{libraryId}/graph/preview:
+    get:
+      tags:
+      - knowledge
+      summary: Return a bounded preview of the current published graph.
+      description: |-
+        While the full graph is being prepared, show up to 200 relations with
+        current evidence for both endpoints and the relation itself. An empty
+        preview does not imply that the library has no documents.
+      operationId: getKnowledgeGraphPreview
+      parameters:
+      - name: libraryId
+        in: path
+        description: Library identifier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Up to 200 visible non-document relations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphPreviewResponse'
+        '401':
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
+        '403':
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: Library not found
   /v1/knowledge/libraries/{libraryId}/graph/reextract:
     get:
       tags:
@@ -8059,6 +8021,11 @@ components:
           - $ref: '#/components/schemas/ModelPricing'
             description: Published rates. `null` means no price is available, not that usage is free.
           - type: 'null'
+        runtimeKind:
+          type:
+          - string
+          - 'null'
+          description: Optional model-level runtime protocol declared by the provider listing.
     BatchCancelRequest:
       type: object
       required:
@@ -8527,6 +8494,7 @@ components:
       required:
       - setupRequired
       - ssoAvailable
+      - telemetryEnabled
       properties:
         aiSetup:
           oneOf:
@@ -8541,6 +8509,9 @@ components:
           description: |-
             Whether OpenID Connect sign-in is configured. Identity provider groups
             can allow sign-in but do not grant application roles.
+        telemetryEnabled:
+          type: boolean
+          description: Whether browser telemetry collection is enabled for this deployment.
     BulkIngestQueueActionRequest:
       type: object
       required:
@@ -11145,6 +11116,53 @@ components:
       - process
       - concept
       - attribute
+    GraphPreviewEdge:
+      type: object
+      required:
+      - fromNodeId
+      - toNodeId
+      - relationType
+      - supportCount
+      properties:
+        fromNodeId:
+          type: string
+          format: uuid
+        relationType:
+          type: string
+        supportCount:
+          type: integer
+          format: int32
+        toNodeId:
+          type: string
+          format: uuid
+    GraphPreviewNode:
+      type: object
+      required:
+      - id
+      - label
+      - nodeType
+      properties:
+        id:
+          type: string
+          format: uuid
+        label:
+          type: string
+        nodeType:
+          type: string
+    GraphPreviewResponse:
+      type: object
+      required:
+      - nodes
+      - edges
+      properties:
+        edges:
+          type: array
+          items:
+            $ref: '#/components/schemas/GraphPreviewEdge'
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/GraphPreviewNode'
     GraphReadinessSummary:
       type: object
       description: Document coverage and generation readiness for one library graph.
@@ -11444,14 +11462,6 @@ components:
       - query_run
       - ops_read
       - audit_read
-    IamPreferencesResponse:
-      type: object
-      properties:
-        telemetryConsent:
-          oneOf:
-          - $ref: '#/components/schemas/IamTelemetryConsent'
-            description: '`null` means the account has no stored preference.'
-          - type: 'null'
     IamPrincipalKind:
       type: string
       enum:
@@ -11463,14 +11473,6 @@ components:
       type: string
       enum:
       - integration
-    IamTelemetryConsent:
-      type: string
-      description: |-
-        The only durable telemetry consent states. An absent row means unset and is
-        represented as `null` in responses, never as a third stored value.
-      enum:
-      - granted
-      - denied
     IngestActivityLibraryResponse:
       type: object
       required:
@@ -14565,6 +14567,13 @@ components:
         chatPath:
           type: string
           description: Provider-relative path for chat or response generation.
+        decisionPath:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Provider-relative `SystemOne` decision path when a multi-capability
+            provider also serves typed decision models.
         embeddingsPath:
           type:
           - string
@@ -15488,18 +15497,6 @@ components:
       - graph_extract
       - structured_prepare
       - technical_fact_extract
-    SeedIamPreferencesRequest:
-      type: object
-      required:
-      - expectedPrincipalId
-      - telemetryConsent
-      properties:
-        expectedPrincipalId:
-          type: string
-          format: uuid
-          description: The account expected by the caller; the authenticated session remains authoritative.
-        telemetryConsent:
-          $ref: '#/components/schemas/IamTelemetryConsent'
     SemanticAnswerUnit:
       type: object
       description: Exhaustive answer block assigned by the server, not by the verifier.
@@ -17038,18 +17035,6 @@ components:
           type:
           - string
           - 'null'
-    UpdateIamPreferencesRequest:
-      type: object
-      required:
-      - expectedPrincipalId
-      - telemetryConsent
-      properties:
-        expectedPrincipalId:
-          type: string
-          format: uuid
-          description: The account expected by the caller; the authenticated session remains authoritative.
-        telemetryConsent:
-          $ref: '#/components/schemas/IamTelemetryConsent'
     UpdateLibraryRecognitionPolicyRequest:
       type: object
       required:

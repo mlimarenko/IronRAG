@@ -150,6 +150,339 @@ function InspectorPanel({
   )
 }
 
+function DocumentInspectorHint({
+  documentHint,
+  editableHint,
+  commandPending,
+  onSaveHint,
+}: Readonly<{
+  documentHint: string | null | undefined
+  editableHint: DocumentHintBase | null | undefined
+  commandPending: boolean
+  onSaveHint: (draft: string, base: DocumentHintBase) => Promise<string | null>
+}>) {
+  const { t } = useTranslation()
+  const [hintEdit, setHintEdit] = useState<{ base: DocumentHintBase; draft: string } | null>(null)
+  const [hintError, setHintError] = useState<string | null>(null)
+  const [savingHint, setSavingHint] = useState(false)
+  const restoreHintFocus = useRef(false)
+
+  function closeHint() {
+    restoreHintFocus.current = true
+    setHintEdit(null)
+    setHintError(null)
+  }
+
+  function focusEditHint(button: HTMLButtonElement | null) {
+    if (!button || !restoreHintFocus.current) return
+    restoreHintFocus.current = false
+    const { activeElement, body } = button.ownerDocument
+    if (activeElement === body) button.focus()
+  }
+
+  async function saveHint() {
+    if (!hintEdit || savingHint || !editableHint) return
+    setSavingHint(true)
+    setHintError(null)
+    const error = await onSaveHint(hintEdit.draft, hintEdit.base)
+    setSavingHint(false)
+    if (error === null) closeHint()
+    else setHintError(error)
+  }
+
+  return (
+    <div className="inspector-hint">
+      {hintEdit ? (
+        <>
+          <DocumentHintField
+            value={hintEdit.draft}
+            onChange={(draft) => setHintEdit({ ...hintEdit, draft })}
+            error={hintError}
+            disabled={savingHint}
+            autoFocus
+          />
+          <ActionGroup align="end">
+            <Button size="sm" disabled={savingHint} onClick={closeHint}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              size="sm"
+              variant="default"
+              disabled={savingHint || !editableHint || commandPending}
+              onClick={() => void saveHint()}
+            >
+              {t('common.save')}
+            </Button>
+          </ActionGroup>
+        </>
+      ) : (
+        <>
+          <div className="inspector-hint__label">
+            <span>{t('documents.documentHint')}</span>
+            {editableHint && (
+              <IconButton
+                ref={focusEditHint}
+                label={t('documents.documentHintEditAria')}
+                onClick={() => {
+                  setHintError(null)
+                  setHintEdit({ base: editableHint, draft: editableHint.documentHint ?? '' })
+                }}
+              >
+                <Pencil size={13} />
+              </IconButton>
+            )}
+          </div>
+          {documentHint && <p>{documentHint}</p>}
+        </>
+      )}
+    </div>
+  )
+}
+
+function DocumentInspectorActions({
+  canDelete,
+  canEdit,
+  commandPending,
+  detailPending,
+  document,
+  downloadError,
+  editorEnabled,
+  graphReady,
+  onDelete,
+  onDownload,
+  onOpenEditor,
+  onOpenGraph,
+  onOpenReplace,
+  onRetry,
+  replaceAvailable,
+  reprocessAvailable,
+  reprocessLabel,
+  savingHint,
+}: Readonly<{
+  canDelete: boolean
+  canEdit: boolean
+  commandPending: boolean
+  detailPending: boolean | undefined
+  document: InspectedDocument
+  downloadError: string | undefined
+  editorEnabled: boolean
+  graphReady: boolean
+  onDelete: () => void
+  onDownload: () => void
+  onOpenEditor: () => void
+  onOpenGraph: () => void
+  onOpenReplace: () => void
+  onRetry: () => void
+  replaceAvailable: boolean
+  reprocessAvailable: boolean
+  reprocessLabel: string
+  savingHint: boolean
+}>) {
+  const { t } = useTranslation()
+  return (
+    <div className="inspector-actions">
+      {replaceAvailable && (
+        <Button
+          size="sm"
+          variant={document.status === 'failed' ? 'default' : 'outline'}
+          disabled={commandPending}
+          onClick={onOpenReplace}
+        >
+          <Upload size={14} />
+          {t('documents.replaceFile')}
+        </Button>
+      )}
+      {canEdit && reprocessAvailable && (
+        <Button
+          size="sm"
+          aria-disabled={commandPending}
+          onClick={commandPending ? undefined : onRetry}
+        >
+          <RefreshCw size={14} />
+          {reprocessLabel}
+        </Button>
+      )}
+      {replaceAvailable && (
+        <Button
+          size="sm"
+          disabled={!editorEnabled || detailPending || savingHint || commandPending}
+          onClick={onOpenEditor}
+        >
+          <FilePenLine size={14} />
+          {document.editorSource ? t('common.edit') : t('documents.viewDocument')}
+        </Button>
+      )}
+      <div>
+        <Button
+          size="sm"
+          aria-describedby={downloadError ? 'document-download-error' : undefined}
+          onClick={onDownload}
+        >
+          <Download size={14} />
+          {t('documents.downloadDocument')}
+        </Button>
+        {downloadError && (
+          <p id="document-download-error" className="pui-field__error" role="alert">
+            {downloadError}
+          </p>
+        )}
+      </div>
+      {(graphReady || canDelete) && (
+        <details className="inspector-more">
+          <IconButton
+            asChild
+            size="icon-sm"
+            variant="outline"
+            label={t('documents.moreActions')}
+          >
+            <summary>
+              <MoreHorizontal aria-hidden="true" />
+            </summary>
+          </IconButton>
+          <div>
+            {graphReady && (
+              <Button size="sm" variant="ghost" onClick={onOpenGraph}>
+                <Network size={14} />
+                {t('documents.viewInGraph')}
+              </Button>
+            )}
+            {canDelete && (
+              <Button
+                size="sm"
+                variant="destructive"
+                disabled={commandPending}
+                onClick={onDelete}
+              >
+                <Trash2 size={14} />
+                {t('documents.delete')}
+              </Button>
+            )}
+          </div>
+        </details>
+      )}
+    </div>
+  )
+}
+
+function DocumentFailureCard({
+  canEdit,
+  documentStatus,
+  failure,
+  reprocessAvailable,
+  reprocessLabel,
+}: Readonly<{
+  canEdit: boolean
+  documentStatus: InspectedDocument['status']
+  failure: NonNullable<ReturnType<typeof documentProcessingNotice>>
+  reprocessAvailable: boolean
+  reprocessLabel: string
+}>) {
+  const { t } = useTranslation()
+  const actionText =
+    canEdit && reprocessAvailable && documentStatus === 'ready'
+      ? t('documents.graphRefreshReprocess', { action: reprocessLabel })
+      : failure.action
+  return (
+    <div className="failure-card" data-tone={documentStatus === 'ready' ? 'warning' : 'failed'}>
+      <strong>{failure.title}</strong>
+      <p>{failure.summary}</p>
+      <dl>
+        <div>
+          <dt>{t('documents.impact')}</dt>
+          <dd>{failure.impact}</dd>
+        </div>
+        <div>
+          <dt>{t('documents.failureActionLabel')}</dt>
+          <dd>{actionText}</dd>
+        </div>
+      </dl>
+      {failure.diagnosticCode && (
+        <CopyButton value={failure.diagnosticCode} label={failure.diagnosticCode} />
+      )}
+    </div>
+  )
+}
+
+function DocumentReplaceModal({
+  commandPending,
+  fileName,
+  onClose,
+  onReplace,
+  onSelectFile,
+  open,
+  replaceError,
+  replacement,
+}: Readonly<{
+  commandPending: boolean
+  fileName: string | null | undefined
+  onClose: () => void
+  onReplace: () => void
+  onSelectFile: (file: File) => void
+  open: boolean
+  replaceError: string | undefined
+  replacement: { file: File; key: string } | null
+}>) {
+  const { t } = useTranslation()
+  const replaceInput = useRef<HTMLInputElement>(null)
+  return (
+    <Modal
+      open={open}
+      onOpenChange={onClose}
+      dismissible={!commandPending}
+      title={t('documents.replaceFileTitle')}
+      description={t('documents.replaceFileDesc', {
+        name: fileName ?? t('common.notAvailable'),
+      })}
+      footer={
+        <>
+          <Button disabled={commandPending} onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            variant="default"
+            disabled={!replacement}
+            aria-describedby={replaceError ? 'document-replace-error' : undefined}
+            aria-disabled={commandPending}
+            aria-busy={commandPending}
+            onClick={onReplace}
+          >
+            {t('documents.replace')}
+          </Button>
+        </>
+      }
+    >
+      {replaceError && (
+        <p id="document-replace-error" className="pui-field__error" role="alert">
+          {replaceError}
+        </p>
+      )}
+      <button
+        type="button"
+        className="replace-dropzone"
+        disabled={commandPending}
+        onClick={() => replaceInput.current?.click()}
+      >
+        <Upload size={24} />
+        <strong>{replacement?.file.name ?? t('documents.selectFile')}</strong>
+        <span>
+          {replacement ? formatBytes(replacement.file.size) : t('documents.selectFileHint')}
+        </span>
+      </button>
+      <input
+        ref={replaceInput}
+        className="visually-hidden"
+        type="file"
+        disabled={commandPending}
+        accept={DOCUMENT_FILE_INPUT_ACCEPT}
+        onChange={(event) => {
+          const file = event.target.files?.[0]
+          if (file) onSelectFile(file)
+        }}
+      />
+    </Modal>
+  )
+}
+
 function DocumentInspectorContent(
   props: Props & { closeButton: RefObject<HTMLButtonElement | null>; document: InspectedDocument },
 ) {
@@ -157,14 +490,10 @@ function DocumentInspectorContent(
   const navigate = useNavigate()
   const { closeButton } = props
   const [section, setSection] = useState<Section>('pipeline')
-  const [hintEdit, setHintEdit] = useState<{ base: DocumentHintBase; draft: string } | null>(null)
-  const [hintError, setHintError] = useState<string | null>(null)
   const [savingHint, setSavingHint] = useState(false)
-  const restoreHintFocus = useRef(false)
   const [deleteKey, setDeleteKey] = useState<string | null>(null)
   const [replaceOpen, setReplaceOpen] = useState(false)
   const [replacement, setReplacement] = useState<{ file: File; key: string } | null>(null)
-  const replaceInput = useRef<HTMLInputElement>(null)
   const inspector = useDocumentInspectorController({
     activateListPollGrace: props.activateListPollGrace,
     document: props.document,
@@ -187,25 +516,11 @@ function DocumentInspectorContent(
     if (!replacement || commandPending) return
     if (await inspector.replace(replacement.file, replacement.key)) closeReplacement()
   }
-  function closeHint() {
-    restoreHintFocus.current = true
-    setHintEdit(null)
-    setHintError(null)
-  }
-  function focusEditHint(button: HTMLButtonElement | null) {
-    if (!button || !restoreHintFocus.current) return
-    restoreHintFocus.current = false
-    const { activeElement, body } = button.ownerDocument
-    if (activeElement === body) button.focus()
-  }
-  async function saveHint() {
-    if (!hintEdit || savingHint || !editableHint) return
+  async function handleSaveHint(draft: string, base: DocumentHintBase) {
     setSavingHint(true)
-    setHintError(null)
-    const error = await inspector.saveHint(hintEdit.draft, hintEdit.base)
+    const error = await inspector.saveHint(draft, base)
     setSavingHint(false)
-    if (error === null) closeHint()
-    else setHintError(error)
+    return error
   }
   const editor = useDocumentEditor({
     document,
@@ -253,121 +568,37 @@ function DocumentInspectorContent(
               <Progress value={document.progressPercent ?? 0} label={progressLabel} />
             </div>
           )}
-          <div className="inspector-actions">
-            {replaceAvailable && (
-              <Button
-                size="sm"
-                variant={document.status === 'failed' ? 'default' : 'outline'}
-                disabled={commandPending}
-                onClick={() => setReplaceOpen(true)}
-              >
-                <Upload size={14} />
-                {t('documents.replaceFile')}
-              </Button>
-            )}
-            {props.canEdit && reprocessAvailable && (
-              <Button
-                size="sm"
-                aria-disabled={commandPending}
-                onClick={commandPending ? undefined : inspector.retry}
-              >
-                <RefreshCw size={14} />
-                {reprocessLabel}
-              </Button>
-            )}
-            {replaceAvailable && (
-              <Button
-                size="sm"
-                disabled={!editor.enabled || props.detailPending || savingHint || commandPending}
-                onClick={() => void editor.openEditor()}
-              >
-                <FilePenLine size={14} />
-                {document.editorSource ? t('common.edit') : t('documents.viewDocument')}
-              </Button>
-            )}
-            <div>
-              <Button
-                size="sm"
-                aria-describedby={
-                  inspector.operationErrors?.['download:'] ? 'document-download-error' : undefined
-                }
-                onClick={() => void inspector.download()}
-              >
-                <Download size={14} />
-                {t('documents.downloadDocument')}
-              </Button>
-              {inspector.operationErrors?.['download:'] && (
-                <p id="document-download-error" className="pui-field__error" role="alert">
-                  {inspector.operationErrors['download:']}
-                </p>
-              )}
-            </div>
-            {(graphReady || props.canDelete) && (
-              <details className="inspector-more">
-                <IconButton
-                  asChild
-                  size="icon-sm"
-                  variant="outline"
-                  label={t('documents.moreActions')}
-                >
-                  <summary>
-                    <MoreHorizontal aria-hidden="true" />
-                  </summary>
-                </IconButton>
-                <div>
-                  {graphReady && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => navigate(`/graph?nodeId=${encodeURIComponent(document.id)}`)}
-                    >
-                      <Network size={14} />
-                      {t('documents.viewInGraph')}
-                    </Button>
-                  )}
-                  {props.canDelete && (
-                    <Button
-                      size="sm"
-                      variant="destructive"
-                      disabled={commandPending}
-                      onClick={() => setDeleteKey(crypto.randomUUID())}
-                    >
-                      <Trash2 size={14} />
-                      {t('documents.delete')}
-                    </Button>
-                  )}
-                </div>
-              </details>
-            )}
-          </div>
+          <DocumentInspectorActions
+            canDelete={props.canDelete}
+            canEdit={props.canEdit}
+            commandPending={commandPending}
+            detailPending={props.detailPending}
+            document={document}
+            downloadError={inspector.operationErrors?.['download:']}
+            editorEnabled={editor.enabled}
+            graphReady={graphReady}
+            onDelete={() => setDeleteKey(crypto.randomUUID())}
+            onDownload={() => void inspector.download()}
+            onOpenEditor={() => void editor.openEditor()}
+            onOpenGraph={() => navigate(`/graph?nodeId=${encodeURIComponent(document.id)}`)}
+            onOpenReplace={() => setReplaceOpen(true)}
+            onRetry={inspector.retry}
+            replaceAvailable={replaceAvailable}
+            reprocessAvailable={reprocessAvailable}
+            reprocessLabel={reprocessLabel}
+            savingHint={savingHint}
+          />
           {props.canEdit && (document.status === 'processing' || document.status === 'queued') && (
             <small>{t('documents.editUnavailableProcessing')}</small>
           )}
           {failure && (
-            <div
-              className="failure-card"
-              data-tone={document.status === 'ready' ? 'warning' : 'failed'}
-            >
-              <strong>{failure.title}</strong>
-              <p>{failure.summary}</p>
-              <dl>
-                <div>
-                  <dt>{t('documents.impact')}</dt>
-                  <dd>{failure.impact}</dd>
-                </div>
-                <div>
-                  <dt>{t('documents.failureActionLabel')}</dt>
-                  <dd>
-                    {props.canEdit && reprocessAvailable && document.status === 'ready'
-                      ? t('documents.graphRefreshReprocess', { action: reprocessLabel })
-                      : failure.action}
-                  </dd>
-                </div>
-              </dl>
-              {failure.diagnosticCode && (
-                <CopyButton value={failure.diagnosticCode} label={failure.diagnosticCode} />
-              )}
-            </div>
+            <DocumentFailureCard
+              canEdit={props.canEdit}
+              documentStatus={document.status}
+              failure={failure}
+              reprocessAvailable={reprocessAvailable}
+              reprocessLabel={reprocessLabel}
+            />
           )}
           <dl className="inspector-facts">
             <div>
@@ -402,51 +633,12 @@ function DocumentInspectorContent(
               </div>
             </dl>
           </details>
-          <div className="inspector-hint">
-            {hintEdit ? (
-              <>
-                <DocumentHintField
-                  value={hintEdit.draft}
-                  onChange={(draft) => setHintEdit({ ...hintEdit, draft })}
-                  error={hintError}
-                  disabled={savingHint}
-                  autoFocus
-                />
-                <ActionGroup align="end">
-                  <Button size="sm" disabled={savingHint} onClick={closeHint}>
-                    {t('common.cancel')}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="default"
-                    disabled={savingHint || !editableHint || commandPending}
-                    onClick={() => void saveHint()}
-                  >
-                    {t('common.save')}
-                  </Button>
-                </ActionGroup>
-              </>
-            ) : (
-              <>
-                <div className="inspector-hint__label">
-                  <span>{t('documents.documentHint')}</span>
-                  {editableHint && (
-                    <IconButton
-                      ref={focusEditHint}
-                      label={t('documents.documentHintEditAria')}
-                      onClick={() => {
-                        setHintError(null)
-                        setHintEdit({ base: editableHint, draft: editableHint.documentHint ?? '' })
-                      }}
-                    >
-                      <Pencil size={13} />
-                    </IconButton>
-                  )}
-                </div>
-                {document.documentHint && <p>{document.documentHint}</p>}
-              </>
-            )}
-          </div>
+          <DocumentInspectorHint
+            documentHint={document.documentHint}
+            editableHint={editableHint}
+            commandPending={commandPending}
+            onSaveHint={handleSaveHint}
+          />
           <Tabs
             id="document-inspector-sections"
             value={section}
@@ -486,63 +678,16 @@ function DocumentInspectorContent(
           onConfirm={() => void inspector.remove(deleteKey)}
         />
       )}
-      <Modal
+      <DocumentReplaceModal
+        commandPending={commandPending}
+        fileName={document.fileName}
+        onClose={closeReplacement}
+        onReplace={() => void replace()}
+        onSelectFile={(file) => setReplacement({ file, key: crypto.randomUUID() })}
         open={replaceOpen}
-        onOpenChange={closeReplacement}
-        dismissible={!commandPending}
-        title={t('documents.replaceFileTitle')}
-        description={t('documents.replaceFileDesc', {
-          name: document.fileName ?? t('common.notAvailable'),
-        })}
-        footer={
-          <>
-            <Button disabled={commandPending} onClick={closeReplacement}>
-              {t('common.cancel')}
-            </Button>
-            <Button
-              variant="default"
-              disabled={!replacement}
-              aria-describedby={
-                inspector.operationErrors?.replace ? 'document-replace-error' : undefined
-              }
-              aria-disabled={commandPending}
-              aria-busy={commandPending}
-              onClick={() => void replace()}
-            >
-              {t('documents.replace')}
-            </Button>
-          </>
-        }
-      >
-        {inspector.operationErrors?.replace && (
-          <p id="document-replace-error" className="pui-field__error" role="alert">
-            {inspector.operationErrors.replace}
-          </p>
-        )}
-        <button
-          type="button"
-          className="replace-dropzone"
-          disabled={commandPending}
-          onClick={() => replaceInput.current?.click()}
-        >
-          <Upload size={24} />
-          <strong>{replacement?.file.name ?? t('documents.selectFile')}</strong>
-          <span>
-            {replacement ? formatBytes(replacement.file.size) : t('documents.selectFileHint')}
-          </span>
-        </button>
-        <input
-          ref={replaceInput}
-          className="visually-hidden"
-          type="file"
-          disabled={commandPending}
-          accept={DOCUMENT_FILE_INPUT_ACCEPT}
-          onChange={(event) => {
-            const file = event.target.files?.[0]
-            if (file) setReplacement({ file, key: crypto.randomUUID() })
-          }}
-        />
-      </Modal>
+        replaceError={inspector.operationErrors?.replace}
+        replacement={replacement}
+      />
       {session && (
         <DocumentEditor
           document={session.document}

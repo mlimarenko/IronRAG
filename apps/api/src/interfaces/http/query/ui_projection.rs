@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ironrag_contracts::assistant::semantic_verification::SemanticVerificationReport;
 
@@ -59,6 +59,36 @@ pub(super) fn project_ui_reference_arrays(
         entity_references,
         relation_references,
     } = arrays;
+    let cited_segments: HashSet<Uuid> = semantic_verification
+        .map(|report| {
+            report
+                .sources
+                .iter()
+                .filter_map(|source| match source.locator {
+                    ironrag_contracts::assistant::semantic_verification::SemanticSourceLocator::Segment {
+                        segment_id,
+                    } => Some(segment_id),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut deduplicated_segments = Vec::with_capacity(prepared_segment_references.len());
+    let mut seen_segment_signatures = HashSet::new();
+    for reference in prepared_segment_references {
+        if cited_segments.contains(&reference.segment_id)
+            || seen_segment_signatures.insert((
+                reference.revision_id,
+                reference.rank,
+                reference.block_kind.clone(),
+                reference.heading_trail.clone(),
+                reference.section_path.clone(),
+            ))
+        {
+            deduplicated_segments.push(reference);
+        }
+    }
+    let prepared_segment_references = deduplicated_segments;
     let visible_count = chunk_references
         .len()
         .saturating_add(prepared_segment_references.len())

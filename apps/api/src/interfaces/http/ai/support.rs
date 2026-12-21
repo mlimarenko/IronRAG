@@ -46,6 +46,7 @@ pub(super) fn map_available_provider_model(
         max_output_tokens: discovered.max_output_tokens,
         input_modalities: discovered.input_modalities,
         pricing: discovered.pricing,
+        runtime_kind: discovered.runtime_kind,
         model_catalog_id,
     }
 }

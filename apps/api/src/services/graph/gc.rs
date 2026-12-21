@@ -194,6 +194,14 @@ pub(crate) async fn run_gc_postgres_transaction(
     library_id: Uuid,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<GcReport, GraphGcError> {
+    sqlx::query("select set_config('work_mem', '64MB', true)")
+        .execute(&mut **tx)
+        .await
+        .map_err(|source| GraphGcError::Postgres { library_id, source })?;
+    sqlx::query("select set_config('plan_cache_mode', 'force_custom_plan', true)")
+        .execute(&mut **tx)
+        .await
+        .map_err(|source| GraphGcError::Postgres { library_id, source })?;
     ensure_library_has_no_active_ingest_jobs_locked(library_id, tx).await?;
     repositories::invalidate_unpublished_runtime_graph_snapshot(tx, library_id, true)
         .await
@@ -261,101 +269,101 @@ async fn delete_orphan_runtime_graph_evidence(
     Ok(deleted_node_evidence + deleted_edge_evidence)
 }
 
+const ZOMBIE_NODES_CTE: &str = "node_evidence as materialized (
+             select distinct target_id
+             from runtime_graph_evidence
+             where library_id = $1
+               and target_kind = 'node'
+         ),
+         zombie_nodes as materialized (
+             select node.id
+             from runtime_graph_node node
+             left join node_evidence ne on ne.target_id = node.id
+             where node.library_id = $1
+               and ne.target_id is null
+         )";
+
+const EDGE_EVIDENCE_CTE: &str = "edge_evidence as materialized (
+             select distinct target_id
+             from runtime_graph_evidence
+             where library_id = $1
+               and target_kind = 'edge'
+         )";
+
 async fn delete_zombie_runtime_graph_edges(
     library_id: Uuid,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(i64, i64), GraphGcError> {
-    sqlx::query_as::<_, (i64, i64)>(
-        "with zombie_nodes as ( \
-             select node.id \
-             from runtime_graph_node node \
-             where node.library_id = $1 \
-               and not exists ( \
-                   select 1 from runtime_graph_evidence evidence \
-                   where evidence.library_id = node.library_id \
-                     and evidence.target_kind = 'node' \
-                     and evidence.target_id = node.id \
-               ) \
-         ), \
-         zombie_edges as ( \
-             select edge.id \
-             from runtime_graph_edge edge \
-             where edge.library_id = $1 \
-               and ( \
-                   not exists ( \
-                       select 1 from runtime_graph_evidence evidence \
-                       where evidence.library_id = edge.library_id \
-                         and evidence.target_kind = 'edge' \
-                         and evidence.target_id = edge.id \
-                   ) \
-                   or exists (select 1 from zombie_nodes node where node.id = edge.from_node_id) \
-                   or exists (select 1 from zombie_nodes node where node.id = edge.to_node_id) \
-               ) \
-         ), \
-         deleted_edge_evidence as ( \
-             delete from runtime_graph_evidence evidence \
-             using zombie_edges \
-             where evidence.library_id = $1 \
-               and evidence.target_kind = 'edge' \
-               and evidence.target_id = zombie_edges.id \
-             returning 1 \
-         ), \
-         deleted_edges as ( \
-             delete from runtime_graph_edge edge \
-             using zombie_edges \
-             where edge.library_id = $1 \
-               and edge.id = zombie_edges.id \
-             returning 1 \
-         ) \
-         select \
-             (select count(*)::bigint from deleted_edge_evidence), \
-             (select count(*)::bigint from deleted_edges)",
-    )
-    .bind(library_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|source| GraphGcError::Postgres { library_id, source })
+    let query = format!(
+        "with {ZOMBIE_NODES_CTE},
+         {EDGE_EVIDENCE_CTE},
+         zombie_edges as (
+             select edge.id
+             from runtime_graph_edge edge
+             left join edge_evidence ee on ee.target_id = edge.id
+             where edge.library_id = $1
+               and (
+                   ee.target_id is null
+                   or edge.from_node_id in (select id from zombie_nodes)
+                   or edge.to_node_id in (select id from zombie_nodes)
+               )
+         ),
+         deleted_edge_evidence as (
+             delete from runtime_graph_evidence evidence
+             using zombie_edges
+             where evidence.library_id = $1
+               and evidence.target_kind = 'edge'
+               and evidence.target_id = zombie_edges.id
+             returning 1
+         ),
+         deleted_edges as (
+             delete from runtime_graph_edge edge
+             using zombie_edges
+             where edge.library_id = $1
+               and edge.id = zombie_edges.id
+             returning 1
+         )
+         select
+             (select count(*)::bigint from deleted_edge_evidence),
+             (select count(*)::bigint from deleted_edges)"
+    );
+    sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(query))
+        .bind(library_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|source| GraphGcError::Postgres { library_id, source })
 }
 
 async fn delete_zombie_runtime_graph_nodes(
     library_id: Uuid,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(i64, i64), GraphGcError> {
-    sqlx::query_as::<_, (i64, i64)>(
-        "with zombie_nodes as ( \
-             select node.id \
-             from runtime_graph_node node \
-             where node.library_id = $1 \
-               and not exists ( \
-                   select 1 from runtime_graph_evidence evidence \
-                   where evidence.library_id = node.library_id \
-                     and evidence.target_kind = 'node' \
-                     and evidence.target_id = node.id \
-               ) \
-         ), \
-         deleted_node_evidence as ( \
-             delete from runtime_graph_evidence evidence \
-             using zombie_nodes \
-             where evidence.library_id = $1 \
-               and evidence.target_kind = 'node' \
-               and evidence.target_id = zombie_nodes.id \
-             returning 1 \
-         ), \
-         deleted_nodes as ( \
-             delete from runtime_graph_node node \
-             using zombie_nodes \
-             where node.library_id = $1 \
-               and node.id = zombie_nodes.id \
-             returning 1 \
-         ) \
-         select \
-             (select count(*)::bigint from deleted_node_evidence), \
-             (select count(*)::bigint from deleted_nodes)",
-    )
-    .bind(library_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|source| GraphGcError::Postgres { library_id, source })
+    let query = format!(
+        "with {ZOMBIE_NODES_CTE},
+         deleted_node_evidence as (
+             delete from runtime_graph_evidence evidence
+             using zombie_nodes
+             where evidence.library_id = $1
+               and evidence.target_kind = 'node'
+               and evidence.target_id = zombie_nodes.id
+             returning 1
+         ),
+         deleted_nodes as (
+             delete from runtime_graph_node node
+             using zombie_nodes
+             where node.library_id = $1
+               and node.id = zombie_nodes.id
+             returning 1
+         )
+         select
+             (select count(*)::bigint from deleted_node_evidence),
+             (select count(*)::bigint from deleted_nodes)"
+    );
+    sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(query))
+        .bind(library_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|source| GraphGcError::Postgres { library_id, source })
 }
 
 /// Selects the zombie-edge candidate set without holding the guard. The
@@ -366,39 +374,39 @@ pub(crate) async fn select_zombie_edge_candidates(
     library_id: Uuid,
     limit: i64,
 ) -> Result<Vec<Uuid>, GraphGcError> {
-    sqlx::query_scalar::<_, Uuid>(
-        "with zombie_nodes as materialized (
-             select node.id
-             from runtime_graph_node node
-             where node.library_id = $1
-               and not exists (
-                   select 1 from runtime_graph_evidence evidence
-                   where evidence.library_id = node.library_id
-                     and evidence.target_kind = 'node'
-                     and evidence.target_id = node.id
+    // Materialize `zombie_edges` before `ORDER BY id LIMIT $2` so PostgreSQL
+    // uses the library-scoped covering indexes instead of walking
+    // `runtime_graph_edge_pkey` across every library.
+    let query = format!(
+        "with {ZOMBIE_NODES_CTE},
+         {EDGE_EVIDENCE_CTE},
+         zombie_edges as materialized (
+             select edge.id
+             from runtime_graph_edge edge
+             left join edge_evidence ee on ee.target_id = edge.id
+             where edge.library_id = $1
+               and ee.target_id is null
+             union
+             select edge.id
+             from runtime_graph_edge edge
+             where edge.library_id = $1
+               and exists (select 1 from zombie_nodes)
+               and (
+                   edge.from_node_id in (select id from zombie_nodes)
+                   or edge.to_node_id in (select id from zombie_nodes)
                )
          )
-         select edge.id
-         from runtime_graph_edge edge
-         where edge.library_id = $1
-           and (
-               not exists (
-                   select 1 from runtime_graph_evidence evidence
-                   where evidence.library_id = edge.library_id
-                     and evidence.target_kind = 'edge'
-                     and evidence.target_id = edge.id
-               )
-               or edge.from_node_id in (select id from zombie_nodes)
-               or edge.to_node_id in (select id from zombie_nodes)
-           )
-         order by edge.id
-         limit $2",
-    )
-    .bind(library_id)
-    .bind(limit)
-    .fetch_all(connection)
-    .await
-    .map_err(|source| GraphGcError::Postgres { library_id, source })
+         select id
+         from zombie_edges
+         order by id
+         limit $2"
+    );
+    sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(query))
+        .bind(library_id)
+        .bind(limit)
+        .fetch_all(connection)
+        .await
+        .map_err(|source| GraphGcError::Postgres { library_id, source })
 }
 
 /// Deletes complete zombie-edge closures for an already selected candidate set
@@ -577,28 +585,26 @@ pub(crate) async fn select_zombie_node_candidates(
     library_id: Uuid,
     limit: i64,
 ) -> Result<Vec<Uuid>, GraphGcError> {
-    sqlx::query_scalar::<_, Uuid>(
-        "select node.id
-         from runtime_graph_node node
-         where node.library_id = $1
-           and not exists (
-               select 1 from runtime_graph_evidence evidence
-               where evidence.library_id = node.library_id
-                 and evidence.target_kind = 'node'
-                 and evidence.target_id = node.id
-           )
-           and not exists (
-               select 1 from runtime_graph_edge edge
-               where edge.from_node_id = node.id or edge.to_node_id = node.id
-           )
-         order by node.id
-         limit $2",
-    )
-    .bind(library_id)
-    .bind(limit)
-    .fetch_all(connection)
-    .await
-    .map_err(|source| GraphGcError::Postgres { library_id, source })
+    // Reuse `ZOMBIE_NODES_CTE` so PostgreSQL hash anti-joins over the
+    // library-scoped covering indexes instead of walking
+    // `runtime_graph_node_pkey` across every library for `ORDER BY id LIMIT`.
+    let query = format!(
+        "with {ZOMBIE_NODES_CTE}
+         select zn.id
+         from zombie_nodes zn
+         where not exists (
+             select 1 from runtime_graph_edge edge
+             where edge.from_node_id = zn.id or edge.to_node_id = zn.id
+         )
+         order by zn.id
+         limit $2"
+    );
+    sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(query))
+        .bind(library_id)
+        .bind(limit)
+        .fetch_all(connection)
+        .await
+        .map_err(|source| GraphGcError::Postgres { library_id, source })
 }
 
 /// Deletes evidence-free, edge-free zombie nodes and their bundle references for

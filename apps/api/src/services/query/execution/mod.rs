@@ -50,6 +50,8 @@ mod technical_answer_identity;
 mod technical_literal_context;
 mod technical_literal_extractors;
 mod technical_literal_focus;
+#[cfg(test)]
+mod technical_literal_test_support;
 mod technical_literals;
 mod technical_parameter_answer;
 mod technical_url_answer;

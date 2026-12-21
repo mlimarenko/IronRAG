@@ -59,7 +59,25 @@ async function getGraphTopologyStream(
     onProgress(progress)
   }
 
-  await consumeTopologyResponse(response.body, consumeFrame, emitProgress, options.signal)
+  try {
+    await consumeTopologyResponse(response.body, consumeFrame, emitProgress, options.signal)
+  } catch (error) {
+    options.signal?.throwIfAborted()
+    // The server can close a 200 stream if its final visibility check fails.
+    // Confirm the receipt before starting another build; never use partial frames.
+    if (
+      error instanceof TypeError ||
+      (error instanceof Error && error.message === 'Graph topology terminal frame missing')
+    ) {
+      const status = await fetchGraphTopology(
+        `${graphPreparationUrl(libraryId)}/${encodeURIComponent(preparation.id)}`,
+        options.signal,
+      )
+      const receipt = parseGraphPreparation(await status.json(), libraryId, preparation)
+      if (receipt.status === 'superseded') throw new GraphPreparationError('superseded')
+    }
+    throw error
+  }
   options.signal?.throwIfAborted()
   emitProgress(true)
 

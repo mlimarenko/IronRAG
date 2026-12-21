@@ -7,7 +7,7 @@ import { AppProvider } from '@/shared/contexts/AppContext'
 import { useApp } from '@/shared/contexts/app-context'
 import { createAppQueryClient } from '@/shared/api/runtime'
 import { ScreenState } from '@/shared/ui'
-import { AnalyticsConsent } from './AnalyticsConsent'
+import { initObservability, watchTelemetryConsent } from '@/shared/lib/observability'
 import { AppShell } from './AppShell'
 import { getBranding } from './branding'
 import { sectionLabelKeyForPath } from './navigation'
@@ -23,11 +23,6 @@ const GraphPage = lazy(() => import('@/features/graph/GraphPage'))
 const AssistantPage = lazy(() => import('@/features/assistant/AssistantPage'))
 const AdminLayout = lazy(() => import('@/features/admin/AdminLayout'))
 const NotFoundPage = lazy(() => import('./NotFoundPage'))
-const TelemetryConsentBridge = lazy(() =>
-  import('./TelemetryConsentBridge').then((module) => ({
-    default: module.TelemetryConsentBridge,
-  })),
-)
 
 const queryClient = createAppQueryClient()
 
@@ -144,20 +139,21 @@ function Notifications() {
 }
 
 export default function App() {
+  useEffect(() => {
+    watchTelemetryConsent()
+    void initObservability()
+  }, [])
+
   return (
     <QueryClientProvider client={queryClient}>
       <AppProvider>
         <PreferencesProvider>
           <BrowserRouter>
-            <Suspense fallback={null}>
-              <TelemetryConsentBridge />
-            </Suspense>
             <TelemetryRouteTracker />
             <div className="app-frame">
               <div className="app-viewport">
                 <AppRoutes />
               </div>
-              <AnalyticsConsent />
             </div>
             <Notifications />
           </BrowserRouter>

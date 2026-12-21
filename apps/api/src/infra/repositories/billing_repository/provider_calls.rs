@@ -108,25 +108,6 @@ pub async fn update_provider_call_state<'e>(
     .await
 }
 
-pub async fn get_started_provider_call_by_id_for_update<'e>(
-    executor: impl Executor<'e, Database = Postgres>,
-    provider_call_id: Uuid,
-) -> Result<Option<BillingProviderCallRow>, sqlx::Error> {
-    sqlx::query_as::<_, BillingProviderCallRow>(concat!(
-        "select
-            ",
-        billing_provider_call_projection!(""),
-        "
-         from billing_provider_call
-         where id = $1
-           and call_state = 'started'::billing_call_state
-         for update"
-    ))
-    .bind(provider_call_id)
-    .fetch_optional(executor)
-    .await
-}
-
 pub async fn get_provider_call_by_id_for_update<'e>(
     executor: impl Executor<'e, Database = Postgres>,
     provider_call_id: Uuid,

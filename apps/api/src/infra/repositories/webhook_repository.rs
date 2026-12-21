@@ -160,44 +160,6 @@ pub async fn get_webhook_subscription_view_by_id_in_workspace_scope(
     .await
 }
 
-/// Lists secret-free active subscription targets matching one lifecycle event.
-/// Workspace-wide subscriptions and subscriptions scoped to `library_id` are
-/// both included.
-///
-/// # Errors
-/// Returns any `SQLx` error raised while querying subscription rows.
-pub async fn list_active_webhook_subscription_targets_for_event(
-    postgres: &PgPool,
-    workspace_id: Uuid,
-    library_id: Uuid,
-    event_type: &str,
-) -> Result<Vec<WebhookSubscriptionTargetRow>, sqlx::Error> {
-    let targets = sqlx::query_as::<_, WebhookSubscriptionTargetRow>(
-        "select id, target_url
-         from webhook_subscription
-         where workspace_id = $1
-           and active = true
-           and $3 = any(event_types)
-           and (library_id is null or library_id = $2)
-         order by id
-         limit $4",
-    )
-    .bind(workspace_id)
-    .bind(library_id)
-    .bind(event_type)
-    .bind(MAX_ACTIVE_WEBHOOK_SUBSCRIPTIONS_PER_WORKSPACE + 1)
-    .fetch_all(postgres)
-    .await?;
-    if i64::try_from(targets.len()).unwrap_or(i64::MAX)
-        > MAX_ACTIVE_WEBHOOK_SUBSCRIPTIONS_PER_WORKSPACE
-    {
-        return Err(sqlx::Error::Protocol(
-            "webhook event fanout exceeds the active subscription quota".to_string(),
-        ));
-    }
-    Ok(targets)
-}
-
 /// Lists one bounded keyset page of secret-free subscriptions for a workspace
 /// (all states), preserving the existing oldest-first ordering.
 ///

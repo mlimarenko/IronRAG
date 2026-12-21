@@ -56,16 +56,13 @@ pub async fn create_ingest_stage_event(
     // for fixture/import callers. Product writers use the append APIs, whose
     // ordinals are repository allocated under the same advisory lock.
     if row.ordinal != input.ordinal {
-        row = sqlx::query_as::<_, IngestStageEventRow>(
+        row = sqlx::query_as::<_, IngestStageEventRow>(concat!(
             "update ingest_stage_event
              set ordinal = $2
              where id = $1
-             returning id, attempt_id, stage_name,
-                 stage_state::text as stage_state, ordinal, message,
-                 details_json, recorded_at, provider_kind, model_name,
-                 prompt_tokens, completion_tokens, total_tokens, cached_tokens,
-                 estimated_cost, currency_code, elapsed_ms, started_at",
-        )
+             returning ",
+            include_str!("ingest_stage_event_columns.sql"),
+        ))
         .bind(row.id)
         .bind(input.ordinal)
         .fetch_one(&mut *transaction)
@@ -98,7 +95,7 @@ pub async fn append_ingest_stage_event_with_connection(
     .fetch_one(&mut *connection)
     .await?;
 
-    sqlx::query_as::<_, IngestStageEventRow>(
+    sqlx::query_as::<_, IngestStageEventRow>(concat!(
         "insert into ingest_stage_event (
             id,
             attempt_id,
@@ -137,26 +134,9 @@ pub async fn append_ingest_stage_event_with_connection(
             $16,
             $17
         )
-        returning
-            id,
-            attempt_id,
-            stage_name,
-            stage_state::text as stage_state,
-            ordinal,
-            message,
-            details_json,
-            recorded_at,
-            provider_kind,
-            model_name,
-            prompt_tokens,
-            completion_tokens,
-            total_tokens,
-            cached_tokens,
-            estimated_cost,
-            currency_code,
-            elapsed_ms,
-            started_at",
-    )
+        returning ",
+        include_str!("ingest_stage_event_columns.sql"),
+    ))
     .bind(Uuid::now_v7())
     .bind(input.attempt_id)
     .bind(&input.stage_name)
@@ -251,29 +231,13 @@ pub async fn get_ingest_stage_event_by_id(
     postgres: &PgPool,
     event_id: Uuid,
 ) -> Result<Option<IngestStageEventRow>, sqlx::Error> {
-    sqlx::query_as::<_, IngestStageEventRow>(
-        "select
-            id,
-            attempt_id,
-            stage_name,
-            stage_state::text as stage_state,
-            ordinal,
-            message,
-            details_json,
-            recorded_at,
-            provider_kind,
-            model_name,
-            prompt_tokens,
-            completion_tokens,
-            total_tokens,
-            cached_tokens,
-            estimated_cost,
-            currency_code,
-            elapsed_ms,
-            started_at
+    sqlx::query_as::<_, IngestStageEventRow>(concat!(
+        "select ",
+        include_str!("ingest_stage_event_columns.sql"),
+        "
          from ingest_stage_event
          where id = $1",
-    )
+    ))
     .bind(event_id)
     .fetch_optional(postgres)
     .await
@@ -283,30 +247,14 @@ pub async fn list_ingest_stage_events_by_attempt(
     postgres: &PgPool,
     attempt_id: Uuid,
 ) -> Result<Vec<IngestStageEventRow>, sqlx::Error> {
-    sqlx::query_as::<_, IngestStageEventRow>(
-        "select
-            id,
-            attempt_id,
-            stage_name,
-            stage_state::text as stage_state,
-            ordinal,
-            message,
-            details_json,
-            recorded_at,
-            provider_kind,
-            model_name,
-            prompt_tokens,
-            completion_tokens,
-            total_tokens,
-            cached_tokens,
-            estimated_cost,
-            currency_code,
-            elapsed_ms,
-            started_at
+    sqlx::query_as::<_, IngestStageEventRow>(concat!(
+        "select ",
+        include_str!("ingest_stage_event_columns.sql"),
+        "
          from ingest_stage_event
          where attempt_id = $1
          order by ordinal asc, recorded_at asc, id asc",
-    )
+    ))
     .bind(attempt_id)
     .fetch_all(postgres)
     .await
@@ -316,37 +264,9 @@ pub async fn list_ingest_stage_events_by_job(
     postgres: &PgPool,
     job_id: Uuid,
 ) -> Result<Vec<IngestStageEventRow>, sqlx::Error> {
-    sqlx::query_as::<_, IngestStageEventRow>(
-        "select
-            event.id,
-            event.attempt_id,
-            event.stage_name,
-            event.stage_state::text as stage_state,
-            event.ordinal,
-            event.message,
-            event.details_json,
-            event.recorded_at,
-            event.provider_kind,
-            event.model_name,
-            event.prompt_tokens,
-            event.completion_tokens,
-            event.total_tokens,
-            event.cached_tokens,
-            event.estimated_cost,
-            event.currency_code,
-            event.elapsed_ms,
-            event.started_at
-         from ingest_stage_event as event
-         join ingest_attempt as attempt on attempt.id = event.attempt_id
-         where attempt.job_id = $1
-         order by attempt.attempt_number asc, event.ordinal asc, event.recorded_at asc, event.id asc",
-    )
-    .bind(job_id)
-    .fetch_all(postgres)
-    .await
+    list_ingest_stage_events_by_jobs(postgres, &[job_id]).await
 }
 
-/// Batch variant: loads stage events for ALL given job IDs in one query.
 pub async fn list_ingest_stage_events_by_jobs(
     postgres: &PgPool,
     job_ids: &[Uuid],

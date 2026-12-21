@@ -616,7 +616,7 @@ describe('EvidenceDrawer', () => {
 
     const item = within(screen.getByRole('article'))
     expect(await item.findByText('Политика доступа')).toBeInTheDocument()
-    expect(item.getByText(`${documentId}@${revisionId}`)).toBeInTheDocument()
+    expect(item.queryByText(`${documentId}@${revisionId}`)).toBeNull()
     expect(item.getByText(`Символы [19, ${end})`)).toBeInTheDocument()
     expect(item.getByText('Вход Только по сертификату').textContent).toBe(excerpt)
     expect(item.queryByRole('link')).toBeNull()

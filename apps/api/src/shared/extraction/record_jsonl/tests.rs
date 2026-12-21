@@ -843,3 +843,80 @@ fn record_values_round_trip_without_inserting_fields_or_record_headers() {
         assert!(!graph.contains("mode="));
     }
 }
+
+#[test]
+fn unwraps_json_chat_envelope_and_preserves_naive_iso_without_id_collision() {
+    let payload = br#"{
+        "chat_id": 585343651,
+        "name": "Alpha Project Chat",
+        "messages": [
+            {"id": 1001, "date": "2025-03-14T09:15:00", "from_id": 1201292653, "text": "Start kickoff"},
+            {"id": 1002, "date": "2025-03-15 14:30:05+00:00", "from_id": 5515872888, "text": "Picked Redis"},
+            {"id": 1003, "date_unixtime": "1742116200.5", "text": "Deploy passed"}
+        ]
+    }"#;
+    let output = normalize_structured_records(payload, StructuredRecordHint::Json)
+        .expect("envelope normalizes");
+
+    assert_eq!(output.source_map["recordCount"], serde_json::json!(4));
+    assert!(output.content_text.contains("unit_count=4"));
+    assert!(output.content_text.contains("name=Alpha Project Chat"));
+    let lines = output
+        .structure_hints
+        .lines
+        .iter()
+        .filter(|line| line.text.contains("fields:"))
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[1].text.contains("occurred_at=2025-03-14T09:15:00+00:00"));
+    assert!(!lines[1].text.contains("2008-"));
+    assert!(lines[2].text.contains("occurred_at=2025-03-15T14:30:05+00:00"));
+    assert!(!lines[2].text.contains("2144-"));
+    assert!(lines[3].text.contains("occurred_at=2025-03-16T09:10:00.500+00:00"));
+
+    let (min, max) =
+        extract_chunk_temporal_bounds(&output.content_text).expect("temporal bounds present");
+    assert_eq!(min.to_rfc3339(), "2025-03-14T09:15:00+00:00");
+    assert_eq!(max.to_rfc3339(), "2025-03-16T09:10:00.500+00:00");
+}
+
+#[test]
+fn unwraps_opencode_style_session_envelope_with_epoch_millis() {
+    let payload = br#"{
+        "info": {"id": "ses_demo_1", "title": "Fix cache race"},
+        "messages": [
+            {
+                "info": {"id": "msg_1", "role": "user", "time": {"created": 1766066200000}},
+                "parts": [{"type": "text", "text": "Inspect cache.rs for TTL bug"}]
+            },
+            {
+                "info": {"id": "msg_2", "role": "assistant", "time": {"created": 1766066265000}},
+                "parts": [
+                    {"type": "tool", "tool": "read", "state": {"status": "completed"}},
+                    {"type": "text", "text": "Found stale TTL check in cache.rs"}
+                ]
+            }
+        ]
+    }"#;
+    let output = normalize_structured_records(payload, StructuredRecordHint::Json)
+        .expect("opencode envelope normalizes");
+
+    assert_eq!(output.source_map["recordCount"], serde_json::json!(3));
+    assert!(output.content_text.contains("info.id=ses_demo_1"));
+    assert!(output.content_text.contains("info.title=Fix cache race"));
+    let (min, max) =
+        extract_chunk_temporal_bounds(&output.content_text).expect("temporal bounds present");
+    assert_eq!(min.timestamp_millis(), 1_766_066_200_000);
+    assert_eq!(max.timestamp_millis(), 1_766_066_265_000);
+}
+
+#[test]
+fn keeps_non_timestamped_nested_arrays_as_single_record() {
+    let payload = br#"{
+        "cluster": "eu-1",
+        "nodes": [{"host": "n1", "port": 8080}, {"host": "n2", "port": 8081}]
+    }"#;
+    let output = normalize_structured_records(payload, StructuredRecordHint::Json)
+        .expect("config object normalizes");
+    assert_eq!(output.source_map["recordCount"], serde_json::json!(1));
+}

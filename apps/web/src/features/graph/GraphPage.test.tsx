@@ -6,6 +6,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ScopeSwitcherContext } from '@/app/scope-switcher-context'
 import { GraphPreparationError, type GraphTopologyProgress } from '@/shared/api/knowledge'
+import { ApiError } from '@/shared/api/runtime'
 import i18n from '@/shared/i18n'
 import { chooseOption } from '@/shared/test/chooseOption'
 import GraphPage from './GraphPage'
@@ -17,6 +18,7 @@ const mocks = vi.hoisted(() => ({
     locale: 'en',
   },
   getGraphTopology: vi.fn(),
+  getPreview: vi.fn(),
   getSummary: vi.fn(),
   getEntity: vi.fn(),
   getDocument: vi.fn(),
@@ -35,6 +37,10 @@ vi.mock('@/app/preferences-context', () => ({
 vi.mock('@/shared/api', () => ({
   knowledgeApi: { getGraphTopology: mocks.getGraphTopology },
   queries: {
+    getKnowledgeGraphPreviewOptions: ({ path }: { path: { libraryId: string } }) => ({
+      queryKey: ['graph-preview', path.libraryId],
+      queryFn: mocks.getPreview,
+    }),
     getKnowledgeLibrarySummaryOptions: ({ path }: { path: { libraryId: string } }) => ({
       queryKey: ['graph-summary', path.libraryId],
       queryFn: mocks.getSummary,
@@ -120,6 +126,7 @@ describe('GraphPage', () => {
     mocks.app.activeLibrary = { id: 'library-1', name: 'Library' }
     mocks.getSummary.mockResolvedValue(readySummary)
     mocks.getGraphTopology.mockResolvedValue(topology)
+    mocks.getPreview.mockResolvedValue({ nodes: [], edges: [] })
     mocks.getEntity.mockResolvedValue({
       entity: {
         entityId: 'entity-1',
@@ -252,6 +259,52 @@ describe('GraphPage', () => {
       }),
     )
     expect(screen.getByTestId('graph-canvas')).not.toHaveTextContent('Obsolete')
+  })
+
+  it('shows live relations during processing and replaces them after a superseded build', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      mocks.getGraphTopology.mockRejectedValueOnce(new GraphPreparationError('superseded'))
+      mocks.getPreview.mockResolvedValue({
+        nodes: [
+          { id: 'a', label: 'Preview A', nodeType: 'concept' },
+          { id: 'b', label: 'Preview B', nodeType: 'concept' },
+        ],
+        edges: [{ fromNodeId: 'a', toNodeId: 'b', relationType: 'uses', supportCount: 2 }],
+      })
+      renderGraph()
+      await act(() => vi.advanceTimersByTimeAsync(100))
+      expect(screen.getByTestId('graph-canvas')).toHaveTextContent('Preview A, Preview B')
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(mocks.getGraphTopology).toHaveBeenCalledTimes(1)
+      await act(() => vi.advanceTimersByTimeAsync(15000))
+      expect(screen.getByTestId('graph-canvas')).toHaveTextContent('Pipeline')
+      expect(screen.queryByText(/Showing part/)).toBeNull()
+      expect(mocks.getGraphTopology).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the preview when a download breaks but clears it on denial', async () => {
+    mocks.getSummary.mockResolvedValue({ ...readySummary, graphStatus: 'stale' })
+    mocks.getPreview.mockResolvedValue({
+      nodes: [{ id: 'a', label: 'Preview A', nodeType: 'concept' }],
+      edges: [],
+    })
+    mocks.getGraphTopology
+      .mockRejectedValueOnce(new TypeError('network error'))
+      .mockRejectedValueOnce(new ApiError(403, {}))
+    renderGraph()
+    expect(await screen.findByTestId('graph-canvas')).toHaveTextContent('Preview A')
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await screen.findByRole('alert')
+    expect(screen.queryByTestId('graph-canvas')).toBeNull()
+    mocks.getGraphTopology.mockImplementationOnce(() => new Promise(() => undefined))
+    mocks.getPreview.mockImplementationOnce(() => new Promise(() => undefined))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(mocks.getPreview).toHaveBeenCalledTimes(2))
+    expect(screen.queryByTestId('graph-canvas')).toBeNull()
   })
 
   it('shows a terminal preparation error and retries only on request', async () => {

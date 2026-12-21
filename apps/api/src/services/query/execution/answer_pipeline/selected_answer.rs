@@ -320,6 +320,38 @@ fn accept_verified_revision(
     *stage = revision;
 }
 
+async fn apply_literal_revision(
+    context: &AnswerRevisionContext<'_>,
+    stage: &mut AnswerVerificationStage,
+    revised_answer: String,
+    usage_json: &serde_json::Value,
+    calls: &mut Vec<QueryProviderCall>,
+    iterations: &mut Vec<crate::services::query::llm_context_debug::LlmIterationDebug>,
+) -> anyhow::Result<()> {
+    let mut generation = stage.generation.clone();
+    generation.answer = revised_answer;
+    generation.usage_json = merge_generation_usage(generation.usage_json, usage_json);
+    let mut revised_stage =
+        verify_generated_answer(context.execution.query_execution_id, context.question, generation)
+            .await?;
+    verify_selected_candidate(
+        SemanticCandidateContext {
+            state: context.state,
+            execution: context.execution,
+            question: context.question,
+            reuse: None,
+            count_authority: None,
+            verification_level: revised_stage.generation.query_ir.verification_level(),
+        },
+        &mut revised_stage,
+        calls,
+        iterations,
+    )
+    .await?;
+    accept_verified_revision(stage, revised_stage);
+    Ok(())
+}
+
 /// The preserved-statements turn may replace the body only when the revision
 /// keeps every verbatim statement the earlier report made applicable, not just
 /// the ones that were missing. Re-verification cites the new wording alone, so
@@ -429,31 +461,15 @@ async fn revise_unsupported_semantic_claims(
                 revision.answer,
             );
             if literal_revision_can_replace_answer(&stage.generation.answer, &revised_answer) {
-                let mut generation = stage.generation.clone();
-                generation.answer = revised_answer;
-                generation.usage_json =
-                    merge_generation_usage(generation.usage_json, &revision.usage_json);
-                let mut revised_stage = verify_generated_answer(
-                    context.execution.query_execution_id,
-                    context.question,
-                    generation,
-                )
-                .await?;
-                verify_selected_candidate(
-                    SemanticCandidateContext {
-                        state: context.state,
-                        execution: context.execution,
-                        question: context.question,
-                        reuse: None,
-                        count_authority: None,
-                        verification_level: revised_stage.generation.query_ir.verification_level(),
-                    },
-                    &mut revised_stage,
+                apply_literal_revision(
+                    context,
+                    stage,
+                    revised_answer,
+                    &revision.usage_json,
                     calls,
                     iterations,
                 )
                 .await?;
-                accept_verified_revision(stage, revised_stage);
             }
         }
         Err(error) => {
@@ -639,31 +655,15 @@ async fn revise_incomplete_supported_answer(
                     .evaluate(&revised_answer)
                     .complete
             {
-                let mut generation = stage.generation.clone();
-                generation.answer = revised_answer;
-                generation.usage_json =
-                    merge_generation_usage(generation.usage_json, &revision.usage_json);
-                let mut revised_stage = verify_generated_answer(
-                    context.execution.query_execution_id,
-                    context.question,
-                    generation,
-                )
-                .await?;
-                verify_selected_candidate(
-                    SemanticCandidateContext {
-                        state: context.state,
-                        execution: context.execution,
-                        question: context.question,
-                        reuse: None,
-                        count_authority: None,
-                        verification_level: revised_stage.generation.query_ir.verification_level(),
-                    },
-                    &mut revised_stage,
+                apply_literal_revision(
+                    context,
+                    stage,
+                    revised_answer,
+                    &revision.usage_json,
                     calls,
                     iterations,
                 )
                 .await?;
-                accept_verified_revision(stage, revised_stage);
             }
         }
         Err(error) => {

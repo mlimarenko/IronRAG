@@ -19,6 +19,18 @@ use opentelemetry::{
 
 use crate::domains::agent_runtime::RuntimeSurfaceKind;
 
+/// Explicit second-scale histogram boundaries for query, provider, GC and
+/// outbox durations. Without explicit boundaries the OTel SDK applies its
+/// default millisecond buckets (`[0, 5, 10, 25, ...]`), collapsing all sub-5s
+/// timings into one bucket.
+pub(crate) const DURATION_SECONDS_HISTOGRAM_BUCKETS: &[f64] =
+    &[0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 25.0, 45.0, 75.0, 120.0, 240.0];
+
+/// Explicit second-scale boundaries for ingest attempt/stage durations,
+/// spanning fast sub-second stages through multi-minute document pipelines.
+const INGEST_DURATION_SECONDS_HISTOGRAM_BUCKETS: &[f64] =
+    &[0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 2400.0];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueryExecutionKind {
     Agent,
@@ -410,6 +422,7 @@ impl Metrics {
                 .f64_histogram("ironrag.ingest.attempt_duration")
                 .with_description("Wall-clock duration of an ingest attempt")
                 .with_unit("s")
+                .with_boundaries(INGEST_DURATION_SECONDS_HISTOGRAM_BUCKETS.to_vec())
                 .build(),
             ingest_lease_recoveries: ingest_meter
                 .u64_counter("ironrag.ingest.lease_recoveries")
@@ -437,6 +450,7 @@ impl Metrics {
                 .f64_histogram("ironrag.ingest.stage_duration")
                 .with_description("Elapsed duration of an ingest pipeline stage in seconds")
                 .with_unit("s")
+                .with_boundaries(INGEST_DURATION_SECONDS_HISTOGRAM_BUCKETS.to_vec())
                 .build(),
             reap_stale_leases: maintenance_meter
                 .u64_counter("ironrag.maintenance.reap_stale_leases")
@@ -472,6 +486,7 @@ impl Metrics {
                 .f64_histogram("ironrag.provider.http_duration")
                 .with_description("Wall-clock duration of one provider HTTP attempt")
                 .with_unit("s")
+                .with_boundaries(DURATION_SECONDS_HISTOGRAM_BUCKETS.to_vec())
                 .build(),
             semantic_rerank_degradations: retrieval_meter
                 .u64_counter("ironrag.semantic_rerank.degradations")
@@ -494,6 +509,7 @@ impl Metrics {
                 .f64_histogram("ironrag.query.turn_duration")
                 .with_description("Outermost query wall time including admission, never child time")
                 .with_unit("s")
+                .with_boundaries(DURATION_SECONDS_HISTOGRAM_BUCKETS.to_vec())
                 .build(),
             query_executions: query_meter
                 .u64_counter("ironrag.query.executions")
@@ -506,6 +522,7 @@ impl Metrics {
                     "Inclusive execution wall time; parent and child are not additive",
                 )
                 .with_unit("s")
+                .with_boundaries(DURATION_SECONDS_HISTOGRAM_BUCKETS.to_vec())
                 .build(),
             query_stages: query_meter
                 .u64_counter("ironrag.query.stages")
@@ -518,6 +535,7 @@ impl Metrics {
                     "Inclusive stage intervals; SQL, stages and executions are not additive",
                 )
                 .with_unit("s")
+                .with_boundaries(DURATION_SECONDS_HISTOGRAM_BUCKETS.to_vec())
                 .build(),
             issue_reports: reporting
                 .u64_counter("ironrag.issue_reports")
@@ -1371,5 +1389,55 @@ mod tests {
                 .flat_map(|point| &point.attributes)
                 .any(|(_, value)| value.contains("unbounded") || value.contains("unknown-kind"))
         );
+    }
+
+    #[test]
+    fn duration_histograms_use_explicit_second_scale_boundaries() {
+        let (provider, exporter, metrics) = test_fixture();
+        let context = QueryMetricContext {
+            surface: RuntimeSurfaceKind::Mcp,
+            execution_kind: QueryExecutionKind::Grounded,
+            child: false,
+            follow_up: false,
+        };
+        metrics.record_query_execution(context, "completed", false, 0.35);
+        metrics.record_query_stage(context, "retrieve", "completed", Some(0.12));
+        metrics.record_provider_http_duration("openai", "chat", "ok", 0.4);
+        metrics.record_ingest_attempt("content_mutation", IngestOutcome::Succeeded, None, 1.5);
+        metrics.record_ingest_stage("extract_graph", "completed", Some(250));
+
+        provider.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let mut seen = std::collections::HashMap::<String, Vec<f64>>::new();
+        for resource in &finished {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    if let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data()
+                        && let Some(point) = histogram.data_points().next()
+                    {
+                        seen.insert(metric.name().to_string(), point.bounds().collect());
+                    }
+                }
+            }
+        }
+        for name in [
+            "ironrag.query.turn_duration",
+            "ironrag.query.execution_duration",
+            "ironrag.query.stage_duration",
+            "ironrag.provider.http_duration",
+        ] {
+            assert_eq!(
+                seen.get(name).map(Vec::as_slice),
+                Some(DURATION_SECONDS_HISTOGRAM_BUCKETS),
+                "histogram {name} must export explicit second-scale bucket boundaries",
+            );
+        }
+        for name in ["ironrag.ingest.attempt_duration", "ironrag.ingest.stage_duration"] {
+            assert_eq!(
+                seen.get(name).map(Vec::as_slice),
+                Some(INGEST_DURATION_SECONDS_HISTOGRAM_BUCKETS),
+                "histogram {name} must export explicit ingest second-scale bucket boundaries",
+            );
+        }
     }
 }

@@ -55,8 +55,6 @@ pub trait ContextStore: Send + Sync {
         &self,
         row: &KnowledgeRetrievalTraceRow,
     ) -> anyhow::Result<KnowledgeRetrievalTraceRow>;
-    async fn get_trace(&self, trace_id: Uuid)
-    -> anyhow::Result<Option<KnowledgeRetrievalTraceRow>>;
     async fn list_traces_by_bundle(
         &self,
         bundle_id: Uuid,
@@ -65,12 +63,6 @@ pub trait ContextStore: Send + Sync {
         &self,
         query_execution_id: Uuid,
     ) -> anyhow::Result<Vec<KnowledgeRetrievalTraceRow>>;
-    async fn update_trace_state(
-        &self,
-        trace_id: Uuid,
-        trace_state: &str,
-        diagnostics_json: serde_json::Value,
-    ) -> anyhow::Result<Option<KnowledgeRetrievalTraceRow>>;
     async fn replace_bundle_chunk_edges(
         &self,
         bundle_id: Uuid,
@@ -95,22 +87,6 @@ pub trait ContextStore: Send + Sync {
         library_id: Uuid,
         edges: &[KnowledgeBundleEvidenceEdgeRow],
     ) -> anyhow::Result<Vec<KnowledgeBundleEvidenceEdgeRow>>;
-    async fn list_bundle_chunk_edges(
-        &self,
-        bundle_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeBundleChunkEdgeRow>>;
-    async fn list_bundle_entity_edges(
-        &self,
-        bundle_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeBundleEntityEdgeRow>>;
-    async fn list_bundle_relation_edges(
-        &self,
-        bundle_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeBundleRelationEdgeRow>>;
-    async fn list_bundle_evidence_edges(
-        &self,
-        bundle_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeBundleEvidenceEdgeRow>>;
     /// Materialized read-back: bundle header + four ranked child reference sets
     /// in one round-trip. Child rows are ordered by `rank ASC, score DESC`. The
     /// PG adapter MUST keep this a single round-trip to hold the ≤30 s tool-call
@@ -123,16 +99,4 @@ pub trait ContextStore: Send + Sync {
         &self,
         query_execution_id: Uuid,
     ) -> anyhow::Result<Option<KnowledgeContextBundleReferenceSetRow>>;
-    async fn list_bundle_reference_sets_by_library(
-        &self,
-        library_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeContextBundleReferenceSetRow>>;
-    /// Returns the number of edges removed (§14.4(b)).
-    async fn delete_bundle_chunk_edges(&self, bundle_id: Uuid) -> anyhow::Result<u64>;
-    /// Returns the number of edges removed (§14.4(b)).
-    async fn delete_bundle_entity_edges(&self, bundle_id: Uuid) -> anyhow::Result<u64>;
-    /// Returns the number of edges removed (§14.4(b)).
-    async fn delete_bundle_relation_edges(&self, bundle_id: Uuid) -> anyhow::Result<u64>;
-    /// Returns the number of edges removed (§14.4(b)).
-    async fn delete_bundle_evidence_edges(&self, bundle_id: Uuid) -> anyhow::Result<u64>;
 }

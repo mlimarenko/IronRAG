@@ -132,13 +132,16 @@ const ADMIN_LIBRARY_FILTER_CTES_TEMPLATE: &str = "with library_candidates as mat
     having sum(execution_cost.provider_call_count) > 0
         or sum(execution_cost.unpriced_provider_call_count) > 0
 ), cost_health as materialized (
-    select
-        rollup_state.library_id,
-        true as cost_blocked
-    from billing_execution_cost_rollup_state rollup_state
-    where rollup_state.applied_generation < rollup_state.dirty_generation
-       or rollup_state.terminal_error_code is not null
-    group by rollup_state.library_id
+    select library_id, true as cost_blocked
+    from (
+        select rollup_state.library_id
+        from billing_execution_cost_rollup_state rollup_state
+        where rollup_state.is_dirty
+        union
+        select rollup_state.library_id
+        from billing_execution_cost_rollup_state rollup_state
+        where rollup_state.terminal_error_code is not null
+    ) blocked_libraries
 ), enriched as materialized (
     select
         candidate.*,
@@ -357,12 +360,19 @@ pub async fn list_admin_library_page(
             from filtered
          ), aggregate_cost as (
             select
-                exists (
-                    select 1
-                    from billing_execution_cost_rollup_state rollup_state
-                    join filtered on filtered.id = rollup_state.library_id
-                    where rollup_state.applied_generation < rollup_state.dirty_generation
-                       or rollup_state.terminal_error_code is not null
+                (
+                    exists (
+                        select 1
+                        from billing_execution_cost_rollup_state rollup_state
+                        join filtered on filtered.id = rollup_state.library_id
+                        where rollup_state.is_dirty
+                    )
+                    or exists (
+                        select 1
+                        from billing_execution_cost_rollup_state rollup_state
+                        join filtered on filtered.id = rollup_state.library_id
+                        where rollup_state.terminal_error_code is not null
+                    )
                 ) as cost_blocked,
                 count(distinct execution_cost.currency_code)::bigint as currency_count,
                 coalesce(sum(execution_cost.total_cost), 0) as total_cost,

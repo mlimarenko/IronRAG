@@ -19,16 +19,6 @@ test('uses deployment branding in shell, translations and browser metadata', asy
     },
   })
   await expect(page.locator('.dashboard-metrics')).toBeVisible()
-  const consent = page.getByTestId('analytics-consent')
-  await expect(consent).toBeVisible()
-  const shellFitsAboveConsent = async () => {
-    const shellBounds = await page.locator('.app-shell').boundingBox()
-    const consentBounds = await consent.boundingBox()
-    return (
-      !!shellBounds && !!consentBounds && shellBounds.y + shellBounds.height <= consentBounds.y + 1
-    )
-  }
-  await expect.poll(shellFitsAboveConsent).toBe(true)
   await expect(page).toHaveTitle(`Dashboard | ${displayName}`)
   await expect(page.locator('.sidebar .brand')).toHaveAttribute('aria-label', displayName)
   await expect(page.locator('.sidebar .brand-mark')).toHaveAttribute(
@@ -61,27 +51,14 @@ test('uses deployment branding in shell, translations and browser metadata', asy
     'src',
     '/favicon.svg?brand=icon',
   )
-  await page.screenshot({ path: testInfo.outputPath('branding-with-consent.png'), fullPage: true })
+  await page.screenshot({ path: testInfo.outputPath('branding.png'), fullPage: true })
 
   await page.setViewportSize({ width: 390, height: 844 })
-  await expect(consent).toBeVisible()
-  await expect.poll(shellFitsAboveConsent).toBe(true)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   await page.screenshot({
-    path: testInfo.outputPath('branding-with-consent-mobile.png'),
+    path: testInfo.outputPath('branding-mobile.png'),
     fullPage: true,
   })
-  await consent.getByRole('button', { name: 'Decline', exact: true }).focus()
-  const preferenceUpdate = page.waitForResponse(
-    (response) =>
-      new URL(response.url()).pathname === '/v1/iam/preferences' &&
-      response.request().method() === 'PUT',
-  )
-  await page.keyboard.press('Enter')
-  await expect(consent).toHaveCount(0)
-  const response = await preferenceUpdate
-  expect(response.ok()).toBe(true)
-  expect(await response.json()).toMatchObject({ telemetryConsent: 'denied' })
 
   await page.goto('/unrecognized-route?mocks=1')
   await expect(page.getByRole('heading', { level: 1 })).toContainText(displayName)

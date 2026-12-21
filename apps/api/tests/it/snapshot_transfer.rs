@@ -2501,7 +2501,7 @@ async fn certified_upgrade_history_roundtrip(
         // Never permit predecessor setup against the configured/admin database.
         let database: String = sqlx::query_scalar("select current_database()").fetch_one(pool).await?;
         anyhow::ensure!(database.starts_with("content_lifecycle_"), "predecessor setup requires isolated fixture database");
-        let predecessor = include_str!("../fixtures/schema/admission_visibility_policy.sql");
+        let predecessor = crate::schema_fixture::admission_visibility_policy_sql();
         assert_eq!(hex::encode(<sha2::Sha384 as sha2::Digest>::digest(predecessor.as_bytes())), PREDECESSOR_BASELINE_SHA384);
         sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;").execute(pool).await?;
         let mut predecessor_connection = pool.acquire().await?;

@@ -429,32 +429,6 @@ pub struct GraphViewData {
     pub edges: Vec<GraphViewEdgeWrite>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum GraphViewWriteError {
-    #[error("graph write contention: {message}")]
-    GraphWriteContention { message: String },
-    #[error("graph persistence integrity: {message}")]
-    GraphPersistenceIntegrity { message: String },
-    #[error("graph write failure: {message}")]
-    GraphWriteFailure { message: String },
-}
-
-impl GraphViewWriteError {
-    #[must_use]
-    pub const fn is_retryable_contention(&self) -> bool {
-        matches!(self, Self::GraphWriteContention { .. })
-    }
-
-    #[must_use]
-    pub fn message(&self) -> &str {
-        match self {
-            Self::GraphWriteContention { message }
-            | Self::GraphPersistenceIntegrity { message }
-            | Self::GraphWriteFailure { message } => message,
-        }
-    }
-}
-
 #[must_use]
 pub fn sanitize_graph_view_writes(
     nodes: &[GraphViewNodeWrite],
@@ -608,14 +582,6 @@ pub struct KnowledgeRelationEvidenceLookupRow {
     pub source_document: Option<KnowledgeDocumentRow>,
     pub source_revision: Option<KnowledgeRevisionRow>,
     pub source_chunk: Option<KnowledgeChunkRow>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct KnowledgeRelationTopologyRow {
-    #[serde(flatten)]
-    pub relation: KnowledgeRelationRow,
-    pub subject_entity_id: Uuid,
-    pub object_entity_id: Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

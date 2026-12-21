@@ -1352,6 +1352,10 @@ export type AvailableProviderModelResponse = {
     modelCatalogId?: string | null;
     modelName: string;
     pricing?: ModelPricing | null;
+    /**
+     * Optional model-level runtime protocol declared by the provider listing.
+     */
+    runtimeKind?: string | null;
 };
 
 export type BatchCancelRequest = {
@@ -1600,6 +1604,10 @@ export type BootstrapStatus = {
      * can allow sign-in but do not grant application roles.
      */
     ssoAvailable: boolean;
+    /**
+     * Whether browser telemetry collection is enabled for this deployment.
+     */
+    telemetryEnabled: boolean;
 };
 
 export type BulkIngestQueueActionRequest = {
@@ -2748,6 +2756,24 @@ export type GraphNode = {
  */
 export type GraphNodeType = 'entity' | 'person' | 'organization' | 'location' | 'event' | 'artifact' | 'natural' | 'process' | 'concept' | 'attribute';
 
+export type GraphPreviewEdge = {
+    fromNodeId: string;
+    relationType: string;
+    supportCount: number;
+    toNodeId: string;
+};
+
+export type GraphPreviewNode = {
+    id: string;
+    label: string;
+    nodeType: string;
+};
+
+export type GraphPreviewResponse = {
+    edges: Array<GraphPreviewEdge>;
+    nodes: Array<GraphPreviewNode>;
+};
+
 /**
  * Document coverage and generation readiness for one library graph.
  */
@@ -2910,19 +2936,9 @@ export type IamMe = {
 
 export type IamPermissionKind = 'iam_admin' | 'workspace_admin' | 'workspace_read' | 'library_read' | 'library_write' | 'document_read' | 'document_write' | 'connector_admin' | 'credential_admin' | 'binding_admin' | 'query_run' | 'ops_read' | 'audit_read';
 
-export type IamPreferencesResponse = {
-    telemetryConsent?: IamTelemetryConsent | null;
-};
-
 export type IamPrincipalKind = 'user' | 'api_token' | 'worker' | 'bootstrap';
 
 export type IamProvisioningAuthority = 'integration';
-
-/**
- * The only durable telemetry consent states. An absent row means unset and is
- * represented as `null` in responses, never as a third stored value.
- */
-export type IamTelemetryConsent = 'granted' | 'denied';
 
 export type IngestActivityLibraryResponse = {
     libraryId: string;
@@ -4226,6 +4242,11 @@ export type ProviderRuntimeProfile = {
      */
     chatPath: string;
     /**
+     * Provider-relative `SystemOne` decision path when a multi-capability
+     * provider also serves typed decision models.
+     */
+    decisionPath?: string | null;
+    /**
      * Provider-relative embedding path when embeddings are supported.
      */
     embeddingsPath?: string | null;
@@ -4615,14 +4636,6 @@ export type RuntimeStageState = 'pending' | 'running' | 'completed' | 'recovered
 export type RuntimeSurfaceKind = 'ui' | 'rest' | 'mcp' | 'worker' | 'internal';
 
 export type RuntimeTaskKind = 'query_compile' | 'query_plan' | 'query_rerank' | 'query_answer' | 'query_verify' | 'graph_extract' | 'structured_prepare' | 'technical_fact_extract';
-
-export type SeedIamPreferencesRequest = {
-    /**
-     * The account expected by the caller; the authenticated session remains authoritative.
-     */
-    expectedPrincipalId: string;
-    telemetryConsent: IamTelemetryConsent;
-};
 
 /**
  * Exhaustive answer block assigned by the server, not by the verifier.
@@ -5522,14 +5535,6 @@ export type UpdateCatalogWorkspaceRequest = {
     displayName?: string | null;
     lifecycleState?: string | null;
     slug?: string | null;
-};
-
-export type UpdateIamPreferencesRequest = {
-    /**
-     * The account expected by the caller; the authenticated session remains authoritative.
-     */
-    expectedPrincipalId: string;
-    telemetryConsent: IamTelemetryConsent;
 };
 
 export type UpdateLibraryRecognitionPolicyRequest = {
@@ -9257,83 +9262,6 @@ export type StartIamOidcLoginErrors = {
     503: unknown;
 };
 
-export type GetIamPreferencesData = {
-    body?: never;
-    path?: never;
-    query?: never;
-    url: '/v1/iam/preferences';
-};
-
-export type GetIamPreferencesErrors = {
-    /**
-     * Caller has no browser session
-     */
-    401: unknown;
-};
-
-export type GetIamPreferencesResponses = {
-    /**
-     * Current account preference; null telemetryConsent means unset
-     */
-    200: IamPreferencesResponse;
-};
-
-export type GetIamPreferencesResponse = GetIamPreferencesResponses[keyof GetIamPreferencesResponses];
-
-export type UpdateIamPreferencesData = {
-    body: UpdateIamPreferencesRequest;
-    path?: never;
-    query?: never;
-    url: '/v1/iam/preferences';
-};
-
-export type UpdateIamPreferencesErrors = {
-    /**
-     * Caller has no browser session
-     */
-    401: unknown;
-    /**
-     * The authenticated account does not match the expected principal
-     */
-    409: unknown;
-};
-
-export type UpdateIamPreferencesResponses = {
-    /**
-     * Stored account preference
-     */
-    200: IamPreferencesResponse;
-};
-
-export type UpdateIamPreferencesResponse = UpdateIamPreferencesResponses[keyof UpdateIamPreferencesResponses];
-
-export type SeedIamPreferencesData = {
-    body: SeedIamPreferencesRequest;
-    path?: never;
-    query?: never;
-    url: '/v1/iam/preferences/seed';
-};
-
-export type SeedIamPreferencesErrors = {
-    /**
-     * Caller has no browser session
-     */
-    401: unknown;
-    /**
-     * The authenticated account does not match the expected principal
-     */
-    409: unknown;
-};
-
-export type SeedIamPreferencesResponses = {
-    /**
-     * Durable account preference after seeding; an existing row is never overwritten
-     */
-    200: IamPreferencesResponse;
-};
-
-export type SeedIamPreferencesResponse = SeedIamPreferencesResponses[keyof SeedIamPreferencesResponses];
-
 export type ListServiceIdentitiesData = {
     body?: never;
     path?: never;
@@ -10630,6 +10558,42 @@ export type GetKnowledgeGraphPreparationResultResponses = {
 };
 
 export type GetKnowledgeGraphPreparationResultResponse = GetKnowledgeGraphPreparationResultResponses[keyof GetKnowledgeGraphPreparationResultResponses];
+
+export type GetKnowledgeGraphPreviewData = {
+    body?: never;
+    path: {
+        /**
+         * Library identifier
+         */
+        libraryId: string;
+    };
+    query?: never;
+    url: '/v1/knowledge/libraries/{libraryId}/graph/preview';
+};
+
+export type GetKnowledgeGraphPreviewErrors = {
+    /**
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
+     */
+    401: unknown;
+    /**
+     * The ordinary benchmark does not permit this request
+     */
+    403: unknown;
+    /**
+     * Library not found
+     */
+    404: unknown;
+};
+
+export type GetKnowledgeGraphPreviewResponses = {
+    /**
+     * Up to 200 visible non-document relations
+     */
+    200: GraphPreviewResponse;
+};
+
+export type GetKnowledgeGraphPreviewResponse = GetKnowledgeGraphPreviewResponses[keyof GetKnowledgeGraphPreviewResponses];
 
 export type GetKnowledgeGraphReextractProgressData = {
     body?: never;

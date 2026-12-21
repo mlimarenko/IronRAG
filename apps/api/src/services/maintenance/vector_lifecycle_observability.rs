@@ -19,7 +19,7 @@ pub(crate) const LABEL_ERROR_CODE: &str = "error.code";
 pub(crate) const LABEL_DELETION_REASON: &str = "deletion.reason";
 pub(crate) const LABEL_SKIP_REASON: &str = "skip.reason";
 
-/// These values deliberately mirror `scripts/ops/collect_vector_lifecycle_state.py`.
+/// These values deliberately mirror `apps/api/ops/collect_vector_lifecycle_state.py`.
 /// They apply only to chunk vectors: entity vectors have no revision-lifecycle
 /// category and must not be squeezed into an invented `unknown` series.
 pub(crate) const LIFECYCLE_CATEGORIES: &[&str] = &[

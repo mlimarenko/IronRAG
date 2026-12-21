@@ -265,7 +265,7 @@ pub(crate) async fn call_entity_type_provider(
     if submitted_count == 0 {
         return Err(GraphEntityTypeFailure::InvalidResponse);
     }
-    if binding.provider_runtime_kind() == Some(TYPESAFE_SYSTEM_ONE_RUNTIME_KIND) {
+    if binding.uses_system_one_decision_runtime() {
         call_decision_provider(binding, &input, provider_budget, transport, provider_timeout).await
     } else {
         call_chat_provider(llm_gateway, binding, &input, provider_call_id, provider_timeout).await

@@ -897,6 +897,38 @@ class IronRagClient:
         """Cumulative count of HTTP 429 responses observed by this client."""
         return self._rate_limited_responses
 
+    async def _send_request_once(
+        self,
+        method: str,
+        url: str,
+        *,
+        poll_deadline: float | None,
+        kwargs: dict[str, Any],
+    ) -> httpx.Response:
+        async with self._throttle:
+            _check_poll_deadline(poll_deadline)
+            return await self._client.request(method, url, follow_redirects=False, **kwargs)
+
+    def _retry_delay_for_response(
+        self,
+        response: httpx.Response,
+        attempt: int,
+        *,
+        retry_max: int,
+    ) -> float | None:
+        if response.is_redirect:
+            raise IronRagError("unexpected redirect from IronRAG")
+        if response.status_code != 429:
+            return None
+        self._rate_limited_responses += 1
+        return self._throttle.retry_after_response(
+            response,
+            attempt,
+            retry_max=retry_max,
+            backoff_seconds=self._settings.ironrag_retry_backoff_seconds,
+            max_sleep_seconds=self._settings.ironrag_retry_max_sleep_seconds,
+        )
+
     async def _request(
         self,
         method: str,
@@ -910,14 +942,11 @@ class IronRagClient:
         settings = self._settings
         retry_max = settings.ironrag_retry_max if retry else 0
         attempt = 0
-        delay: float | None
         while True:
             try:
-                async with self._throttle:
-                    _check_poll_deadline(poll_deadline)
-                    response = await self._client.request(
-                        method, url, follow_redirects=False, **kwargs
-                    )
+                response = await self._send_request_once(
+                    method, url, poll_deadline=poll_deadline, kwargs=kwargs
+                )
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 if attempt >= retry_max:
                     raise
@@ -928,20 +957,10 @@ class IronRagClient:
                 )
                 reason: dict[str, int | str] = {"error_type": type(exc).__name__}
             else:
-                if response.is_redirect:
-                    raise IronRagError("unexpected redirect from IronRAG")
-                if response.status_code != 429:
+                retry_delay = self._retry_delay_for_response(response, attempt, retry_max=retry_max)
+                if retry_delay is None:
                     return response
-                self._rate_limited_responses += 1
-                delay = self._throttle.retry_after_response(
-                    response,
-                    attempt,
-                    retry_max=retry_max,
-                    backoff_seconds=settings.ironrag_retry_backoff_seconds,
-                    max_sleep_seconds=settings.ironrag_retry_max_sleep_seconds,
-                )
-                if delay is None:
-                    return response
+                delay = retry_delay
                 reason = {"status": response.status_code}
             log.warning(
                 "ironrag.retry",

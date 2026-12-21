@@ -1,10 +1,12 @@
 import { BookOpen, LoaderCircle, ShieldCheck } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import type { ComponentProps } from 'react'
 import { useTranslation } from 'react-i18next'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
 import { assistantFailureMessage } from '@/features/assistant/model/assistantFailure'
+import { answerCitations } from './model/answerCitations'
 import {
   isInProgressAssistantTurn,
   projectTurnElapsed,
@@ -12,6 +14,7 @@ import {
 import {
   displayedVerificationState,
   VERIFICATION_TONE,
+  verificationAdvice,
   verificationLabel,
 } from '@/features/assistant/model/verificationConfig'
 import { useApp } from '@/shared/contexts/app-context'
@@ -57,6 +60,14 @@ function useServerAnchoredElapsed(
   return projectTurnElapsed(reportedMs, stopwatchStartMs ?? initialStartMs, tickMs)
 }
 
+// An answer cannot confirm any image source it quotes: a Wiki-relative path
+// or an absolute URL both point at resources this app cannot vouch for, and
+// loading them would issue a request for unconfirmed content. Show the caption
+// text instead of an <img>, so nothing is fetched.
+function MarkdownImage({ alt }: ComponentProps<'img'>) {
+  return <>{alt ?? ''}</>
+}
+
 export function MessageBubble({
   isError = false,
   message,
@@ -81,8 +92,11 @@ export function MessageBubble({
       ? t('assistant.serverFailure')
       : t('assistant.noResponseGenerated')
   const failureText = assistantFailureMessage(message.failureCode, t)
+  const content = failureText ?? (message.content.trim() || (finishedEmpty ? emptyMessage : ''))
   const shownContent =
-    failureText ?? (message.content.trim() || (finishedEmpty ? emptyMessage : ''))
+    message.role === 'assistant'
+      ? answerCitations(content, message.evidence, t('assistant.citation'))
+      : content
   const displayedElapsedMs = useServerAnchoredElapsed(
     message.elapsedMs,
     message.stopwatchStartMs,
@@ -92,6 +106,11 @@ export function MessageBubble({
   const progressLabel = activity === 'persisting' ? t('assistant.saving') : t('assistant.working')
   const { evidence } = message
   const verificationState = displayedVerificationState(evidence)
+  const outcome = evidence?.semanticVerification?.outcome
+  const documentBound =
+    verificationState === 'verified' &&
+    outcome?.status === 'completed' &&
+    outcome.assessment.units.some((unit) => unit.assertsDocumentAbsence)
   const hasAssessment = Boolean(evidence?.semanticVerification)
   const clarification = evidence?.clarification
 
@@ -109,7 +128,7 @@ export function MessageBubble({
         </time>
         {verificationState && (
           <Badge tone={VERIFICATION_TONE[verificationState]}>
-            {verificationLabel(verificationState, t)}
+            {documentBound ? t('assistant.documentBound') : verificationLabel(verificationState, t)}
           </Badge>
         )}
         {shownContent && !isWorking && !showAsError && (
@@ -124,7 +143,9 @@ export function MessageBubble({
       <div className="message-body">
         {shownContent && !showAsError && (
           <div className="message-text">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{shownContent}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ img: MarkdownImage }}>
+              {shownContent}
+            </ReactMarkdown>
           </div>
         )}
         {shownContent && showAsError && (
@@ -154,9 +175,7 @@ export function MessageBubble({
         )}
         {evidence?.verificationWarnings.length ? (
           <div className="verification-warnings">
-            {evidence.verificationWarnings.map((warning) => (
-              <p key={warning}>{warning}</p>
-            ))}
+            <p>{verificationAdvice(evidence, t)}</p>
           </div>
         ) : null}
         {clarification?.required && (

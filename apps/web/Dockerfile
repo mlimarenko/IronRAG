@@ -1,4 +1,4 @@
-FROM node:26-bookworm AS builder
+FROM node:26.15.1-bookworm AS builder
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci

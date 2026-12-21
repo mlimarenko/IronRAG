@@ -403,23 +403,6 @@ impl PgDocumentStore {
         Ok(revision)
     }
 
-    pub(super) async fn update_revision_image_checksum_impl(
-        &self,
-        revision_id: Uuid,
-        image_checksum: Option<&str>,
-    ) -> anyhow::Result<Option<KnowledgeRevisionRow>> {
-        sqlx::query_as::<_, KnowledgeRevisionRow>(sqlx::AssertSqlSafe(format!(
-            "UPDATE knowledge_revision SET image_checksum = $2
-             WHERE revision_id = $1
-             RETURNING {REVISION_COLUMNS}"
-        )))
-        .bind(revision_id)
-        .bind(image_checksum)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to update knowledge revision image checksum")
-    }
-
     pub(super) async fn update_revision_storage_ref_impl(
         &self,
         revision_id: Uuid,

@@ -59,7 +59,7 @@ export function mapAssistantTurnToEvidence(resp: AssistantEvidenceTransport): Ev
       weight: r.score ?? 0,
     })),
     verificationState: resp.verificationState,
-    verificationWarnings: resp.verificationWarnings.map((w) => w.message || w.code),
+    verificationWarnings: resp.verificationWarnings.map((w) => w.code),
     answerDisposition: resp.answerDisposition ?? 'non_terminal',
     clarification: {
       required: resp.clarification?.required ?? false,

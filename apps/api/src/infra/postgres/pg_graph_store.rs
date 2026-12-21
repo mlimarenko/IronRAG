@@ -5,17 +5,13 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::infra::{
-    knowledge_plane::{
-        EdgeRanking, EvidenceEdgeTargets, GraphStore, LibraryProjectionTargets,
-        RevisionEvidenceScope,
-    },
+    knowledge_plane::{EdgeRanking, EvidenceEdgeTargets, GraphStore, RevisionEvidenceScope},
     knowledge_rows::{
-        GraphViewData, GraphViewEdgeWrite, GraphViewNodeWrite, GraphViewWriteError,
         KnowledgeEntityCandidateRow, KnowledgeEntityRow, KnowledgeEvidenceRow,
         KnowledgeGraphTraversalRow, KnowledgeRelationCandidateRow,
-        KnowledgeRelationEvidenceLookupRow, KnowledgeRelationRow, KnowledgeRelationTopologyRow,
-        NewKnowledgeEntity, NewKnowledgeEntityCandidate, NewKnowledgeEvidence,
-        NewKnowledgeRelation, NewKnowledgeRelationCandidate,
+        KnowledgeRelationEvidenceLookupRow, KnowledgeRelationRow, NewKnowledgeEntity,
+        NewKnowledgeEntityCandidate, NewKnowledgeEvidence, NewKnowledgeRelation,
+        NewKnowledgeRelationCandidate,
     },
 };
 
@@ -93,13 +89,6 @@ impl GraphStore for PgGraphStore {
         self.upsert_entity_candidates_impl(inputs).await
     }
 
-    async fn list_entity_candidates_by_revision(
-        &self,
-        revision_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeEntityCandidateRow>> {
-        self.list_entity_candidates_by_revision_impl(revision_id).await
-    }
-
     async fn list_entity_candidates_by_library(
         &self,
         library_id: Uuid,
@@ -133,13 +122,6 @@ impl GraphStore for PgGraphStore {
         inputs: &[NewKnowledgeRelationCandidate],
     ) -> anyhow::Result<Vec<KnowledgeRelationCandidateRow>> {
         self.upsert_relation_candidates_impl(inputs).await
-    }
-
-    async fn list_relation_candidates_by_revision(
-        &self,
-        revision_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeRelationCandidateRow>> {
-        self.list_relation_candidates_by_revision_impl(revision_id).await
     }
 
     async fn list_relation_candidates_by_library(
@@ -248,31 +230,6 @@ impl GraphStore for PgGraphStore {
         self.upsert_fact_supports_evidence_edge_impl(fact_id, evidence_id, library_id).await
     }
 
-    async fn replace_library_projection(
-        &self,
-        _library_id: Uuid,
-        _projection_version: i64,
-        _nodes: &[GraphViewNodeWrite],
-        _edges: &[GraphViewEdgeWrite],
-    ) -> Result<(), GraphViewWriteError> {
-        self.replace_library_projection_impl(_library_id, _projection_version, _nodes, _edges).await
-    }
-
-    async fn refresh_library_projection_targets(
-        &self,
-        targets: LibraryProjectionTargets<'_>,
-    ) -> Result<(), GraphViewWriteError> {
-        self.refresh_library_projection_targets_impl(targets).await
-    }
-
-    async fn load_library_projection(
-        &self,
-        library_id: Uuid,
-        projection_version: i64,
-    ) -> anyhow::Result<GraphViewData> {
-        self.load_library_projection_impl(library_id, projection_version).await
-    }
-
     async fn upsert_evidence_with_edges(
         &self,
         input: &NewKnowledgeEvidence,
@@ -300,14 +257,6 @@ impl GraphStore for PgGraphStore {
         entity_id: Uuid,
     ) -> anyhow::Result<Option<KnowledgeEntityRow>> {
         self.get_entity_by_id_impl(entity_id).await
-    }
-
-    async fn get_entity_by_library_and_label(
-        &self,
-        library_id: Uuid,
-        primary_label: &str,
-    ) -> anyhow::Result<Option<KnowledgeEntityRow>> {
-        self.get_entity_by_library_and_label_impl(library_id, primary_label).await
     }
 
     async fn list_entities_by_library(
@@ -354,21 +303,6 @@ impl GraphStore for PgGraphStore {
         self.get_relation_by_id_impl(relation_id).await
     }
 
-    async fn get_relation_by_library_and_assertion(
-        &self,
-        library_id: Uuid,
-        normalized_assertion: &str,
-    ) -> anyhow::Result<Option<KnowledgeRelationRow>> {
-        self.get_relation_by_library_and_assertion_impl(library_id, normalized_assertion).await
-    }
-
-    async fn list_relations_by_library(
-        &self,
-        library_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeRelationRow>> {
-        self.list_relations_by_library_impl(library_id).await
-    }
-
     async fn delete_entities_by_identity_keys(
         &self,
         library_id: Uuid,
@@ -392,13 +326,6 @@ impl GraphStore for PgGraphStore {
         self.upsert_evidence_impl(input).await
     }
 
-    async fn get_evidence_by_id(
-        &self,
-        evidence_id: Uuid,
-    ) -> anyhow::Result<Option<KnowledgeEvidenceRow>> {
-        self.get_evidence_by_id_impl(evidence_id).await
-    }
-
     async fn list_evidence_by_ids(
         &self,
         evidence_ids: &[Uuid],
@@ -419,20 +346,6 @@ impl GraphStore for PgGraphStore {
         chunk_id: Uuid,
     ) -> anyhow::Result<Vec<KnowledgeEvidenceRow>> {
         self.list_evidence_by_chunk_impl(chunk_id).await
-    }
-
-    async fn list_relation_topology_by_library(
-        &self,
-        library_id: Uuid,
-    ) -> anyhow::Result<Vec<KnowledgeRelationTopologyRow>> {
-        self.list_relation_topology_by_library_impl(library_id).await
-    }
-
-    async fn get_relation_topology_by_id(
-        &self,
-        relation_id: Uuid,
-    ) -> anyhow::Result<Option<KnowledgeRelationTopologyRow>> {
-        self.get_relation_topology_by_id_impl(relation_id).await
     }
 
     async fn list_entity_neighborhood(

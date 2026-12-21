@@ -99,6 +99,7 @@ fn sample_settings() -> Settings {
         ingestion_worker_lease_seconds: 300,
         ingestion_worker_heartbeat_interval_seconds: 15,
         maintenance_enabled: true,
+        telemetry_enabled: true,
         maintenance_tick_interval_seconds: 30,
         maintenance_class_interval_seconds: 3600,
         maintenance_stale_lease_seconds: 300,

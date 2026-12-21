@@ -152,7 +152,6 @@ for (const [width, theme] of [
     await setView(page, width, 900, theme, 'en')
     await openLibraryBindings(page, {
       authenticated: true,
-      telemetryConsent: 'denied',
       ai: {
         ...ai,
         providers: [provider, { ...provider, id: 'alternative', displayName: 'Second provider' }],
@@ -339,7 +338,6 @@ for (const width of [320, 1440]) {
         await setView(page, width, width === 320 ? 600 : 900, theme, ru ? 'ru' : 'en')
         await openMockedApp(page, '/admin/access', {
           authenticated: true,
-          telemetryConsent: 'denied',
           tokens: [],
           libraries: [library, other],
           workspaces: [{ id: library.workspaceId, name: 'Research', slug: 'research' }],
@@ -567,7 +565,6 @@ test('focuses the visible required provider before the model name', async ({ pag
   await setView(page, 320, 800, 'dark', 'en')
   await openInstanceCatalog(page, {
     authenticated: true,
-    telemetryConsent: 'denied',
     ai,
   })
   const add = page.getByRole('button', { name: 'Add model' })
@@ -898,12 +895,10 @@ for (const locale of ['en', 'ru'] as const) {
       )
       await openLibraryBindings(page, {
         authenticated: true,
-        telemetryConsent: 'denied',
         ai,
       })
       if (width === 320) await page.addStyleTag({ content: 'html { font-size: 200% !important; }' })
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
-      await expect(page.getByTestId('analytics-consent')).toHaveCount(0)
       const header = page.locator('[data-slot="page-header"] [data-slot="action-group"]')
       await expect(header).toHaveAttribute('data-align', 'start')
       const headerAction = header.getByRole('button')
@@ -1112,7 +1107,6 @@ for (const width of [320, 1440]) {
         await setView(page, width, width === 320 ? 640 : 900, theme, ru ? 'ru' : 'en')
         await openMockedApp(page, '/admin/webhooks', {
           authenticated: true,
-          telemetryConsent: 'denied',
           webhooks: [
             { ...notifier, active: false, deletionPending: true },
             { ...notifier, id: 'paused', displayName: 'Archive', active: false },
@@ -1186,7 +1180,6 @@ for (const width of [320, 1440]) {
         await setView(page, width, width === 320 ? 640 : 900, theme, ru ? 'ru' : 'en')
         await openMockedApp(page, '/admin/webhooks', {
           authenticated: true,
-          telemetryConsent: 'denied',
           webhookAttempts: Array.from({ length: 26 }, (_, index) => ({
             id: `attempt-${index}`,
             subscriptionId: 'webhook-archive',
@@ -1337,7 +1330,6 @@ test('keeps focus in the webhook list through failure and deferred removal', asy
   await failDeletes(page, '/v1/webhooks/subscriptions/webhook-notifier', [1, 3])
   await openMockedApp(page, '/admin/webhooks', {
     authenticated: true,
-    telemetryConsent: 'denied',
     webhooks: [notifier],
   })
   const remove = page.getByRole('button', { name: 'Delete · Ready notifier', exact: true })

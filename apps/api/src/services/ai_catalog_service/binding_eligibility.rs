@@ -40,23 +40,32 @@ pub(super) fn validate_binding_target(target: BindingTarget<'_>) -> Result<(), A
         return Err(ApiError::BadRequest("provider account is not active".to_string()));
     }
     validate_purpose_capability(purpose, provider)?;
+    validate_model_runtime_for_purpose(purpose, provider, &model.metadata_json)?;
     validate_model_binding_purpose(purpose, model)?;
     Ok(())
 }
 
-/// A decision-only provider (`capabilities.decision` supported) may serve
-/// only a decision purpose. A generative provider is unaffected: nothing here
-/// blocks it from serving any purpose its models allow, decision purposes
-/// included — a fast chat model stays a valid alternative for
-/// `graph_entity_type`/`query_rerank` through its own
-/// `allowed_binding_purposes`.
+/// Whether `provider` is a decision-only runtime (`typesafe_system_one`).
+/// Multi-capability providers such as `NVIDIA NIM` or `LiteLLM` declare
+/// `capabilities.decision == Supported` alongside chat/embeddings and may serve
+/// generative purposes through their generative models.
+fn is_decision_only_provider(provider: &ProviderCatalogEntry) -> bool {
+    provider.profile.runtime.kind == TYPESAFE_SYSTEM_ONE_RUNTIME_KIND
+        || (provider.capabilities.decision == ProviderCapabilityState::Supported
+            && provider.capabilities.chat == ProviderCapabilityState::Unsupported
+            && provider.capabilities.embeddings == ProviderCapabilityState::Unsupported)
+}
+
+/// A decision-only provider may serve only a decision purpose. A generative or
+/// multi-capability provider is unaffected: nothing here blocks it from
+/// serving any purpose its models allow, decision purposes included — a fast
+/// chat model stays a valid alternative for `graph_entity_type`/`query_rerank`
+/// through its own `allowed_binding_purposes`.
 fn validate_purpose_capability(
     purpose: AiBindingPurpose,
     provider: &ProviderCatalogEntry,
 ) -> Result<(), ApiError> {
-    if provider.capabilities.decision == ProviderCapabilityState::Supported
-        && !purpose.is_decision()
-    {
+    if is_decision_only_provider(provider) && !purpose.is_decision() {
         return Err(ApiError::BadRequest(format!(
             "a decision-only provider cannot serve {}; bind it to query_rerank or graph_entity_type",
             binding_purpose_key(purpose)
@@ -65,15 +74,54 @@ fn validate_purpose_capability(
     Ok(())
 }
 
+/// A model declaring `metadataJson.runtimeKind == "typesafe_system_one"` may
+/// exist only on a provider with `capabilities.decision == Supported` and may
+/// serve only decision purposes (`query_rerank`, `graph_entity_type`).
+fn validate_model_runtime_for_purpose(
+    purpose: AiBindingPurpose,
+    provider: &ProviderCatalogEntry,
+    metadata_json: &serde_json::Value,
+) -> Result<(), ApiError> {
+    let is_decision_model = crate::domains::provider_profiles::model_runtime_kind(metadata_json)
+        .map_err(ApiError::BadRequest)?
+        == Some(TYPESAFE_SYSTEM_ONE_RUNTIME_KIND);
+    if !is_decision_model {
+        return Ok(());
+    }
+    if provider.capabilities.decision != ProviderCapabilityState::Supported {
+        return Err(ApiError::BadRequest(format!(
+            "provider {} does not support decision runtime models",
+            provider.provider_kind
+        )));
+    }
+    if !purpose.is_decision() {
+        return Err(ApiError::BadRequest(format!(
+            "a decision runtime model cannot serve {}; bind it to query_rerank or graph_entity_type",
+            binding_purpose_key(purpose)
+        )));
+    }
+    Ok(())
+}
+
 /// The same purpose-capability rule as `validate_binding_target`, applied to
 /// a model's full allowed-purpose list on create/update: a decision provider
-/// must not gain a model whose allowed purposes include a generative one.
+/// or decision-runtime model must not gain a generative purpose.
+pub(super) fn validate_model_purposes_for_provider_and_metadata(
+    provider: &ProviderCatalogEntry,
+    purposes: &[AiBindingPurpose],
+    metadata_json: &serde_json::Value,
+) -> Result<(), ApiError> {
+    for purpose in purposes {
+        validate_purpose_capability(*purpose, provider)?;
+        validate_model_runtime_for_purpose(*purpose, provider, metadata_json)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn validate_model_purposes_for_provider(
     provider: &ProviderCatalogEntry,
     purposes: &[AiBindingPurpose],
 ) -> Result<(), ApiError> {
-    for purpose in purposes {
-        validate_purpose_capability(*purpose, provider)?;
-    }
-    Ok(())
+    validate_model_purposes_for_provider_and_metadata(provider, purposes, &serde_json::json!({}))
 }

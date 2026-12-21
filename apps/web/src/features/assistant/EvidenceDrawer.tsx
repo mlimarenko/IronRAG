@@ -183,7 +183,6 @@ function EvidenceList({ items, total }: Readonly<{ items: EvidenceItem[]; total:
                   start: item.window.sliceStartOffset,
                   end: item.window.sliceEndOffset,
                 })}
-                <bdi>{`${item.window.documentId}@${item.window.revisionId}`}</bdi>
               </p>
             )}
             {item.entityType && (

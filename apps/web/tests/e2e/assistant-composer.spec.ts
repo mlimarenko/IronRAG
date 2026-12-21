@@ -59,7 +59,6 @@ async function openAssistant(
   const path = prompt ? `/assistant?prompt=${encodeURIComponent(prompt)}` : '/assistant'
   await openMockedApp(page, path, {
     authenticated: true,
-    telemetryConsent: 'denied',
     ...(queryTurn
       ? {
           queryTurn,
@@ -485,7 +484,6 @@ test('a failed first send restores the draft without trying to submit a turn', a
   })
   await openMockedApp(page, '/assistant', {
     authenticated: true,
-    telemetryConsent: 'denied',
     querySessionCreation: 'unavailable',
   })
 
@@ -514,7 +512,6 @@ test('a new conversation outside the selected library never receives the draft',
   await page.addInitScript(() => localStorage.setItem('ironrag.v1.locale', 'en'))
   await openMockedApp(page, '/assistant', {
     authenticated: true,
-    telemetryConsent: 'denied',
     querySessionCreation: { ...transportSession, id: crypto.randomUUID(), libraryId: 'other' },
   })
   const textarea = page.locator('.composer textarea')
@@ -538,7 +535,6 @@ test('changing conversations cannot carry a failed question or retry into the ne
   await page.addInitScript(() => localStorage.setItem('ironrag.v1.locale', 'en'))
   await openMockedApp(page, '/assistant', {
     authenticated: true,
-    telemetryConsent: 'denied',
     queryTurn: { kind: 'temporarily-unavailable' },
     querySessions: [transportSession, other],
     queryConversations: {

@@ -50,6 +50,7 @@ fn canonical_mime_for_extension(extension: &str) -> Option<&'static str> {
     Some(match extension {
         "pdf" => "application/pdf",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
         "xls" => "application/vnd.ms-excel",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "xlsb" => "application/vnd.ms-excel.sheet.binary.macroenabled.12",

@@ -224,25 +224,6 @@ pub async fn delete_query_execution_references_by_document(
     Ok(chunk_result.rows_affected())
 }
 
-/// Deletes persisted query references that point at knowledge contributed by one content revision.
-///
-/// # Errors
-/// Returns any `SQLx` error raised while deleting revision-scoped query references.
-pub async fn delete_query_execution_references_by_content_revision(
-    pool: &PgPool,
-    library_id: Uuid,
-    document_id: Uuid,
-    revision_id: Uuid,
-) -> Result<u64, sqlx::Error> {
-    delete_query_execution_references_by_content_revision_with_executor(
-        pool,
-        library_id,
-        document_id,
-        revision_id,
-    )
-    .await
-}
-
 pub async fn delete_query_execution_references_by_content_revision_with_executor<'e, E>(
     executor: E,
     library_id: Uuid,

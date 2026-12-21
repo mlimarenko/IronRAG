@@ -234,7 +234,6 @@ for (const scenario of scenarios) {
       await openMockedApp(page, '/admin/webhooks', {
         authenticated: true,
         libraries: [scenario.library ?? library],
-        telemetryConsent: 'denied',
         webhooks: [],
         workspaces: scenario.banner ? [activeWorkspace, otherWorkspace] : [activeWorkspace],
       })

@@ -201,17 +201,27 @@ export function isDecisionBindingPurpose(purpose: AiBindingPurpose): boolean {
 }
 
 /**
- * Whether a provider may be offered for a purpose. A provider that declares the
- * typed `decision` capability is decision-only: the server rejects it for every
- * generative purpose, so the account picker must not offer it there. A provider
- * that does not declare the capability is unaffected, and a chat model stays
- * eligible for a decision purpose through its own allowed purposes.
+ * Whether a provider may be offered for a purpose. A decision-only provider
+ * (`runtime.kind === 'typesafe_system_one'`, or declaring `decision` while
+ * marking both `chat` and `embeddings` unsupported) is rejected by the server
+ * for generative purposes, so the account picker must not offer it there.
+ * Multi-capability providers such as NVIDIA NIM and LiteLLM declare `decision`
+ * alongside chat/embeddings and remain eligible for all purposes through their
+ * individual models' allowed purposes.
  */
 export function providerServesPurpose(
   provider: AIProvider | undefined,
   purpose: AiBindingPurpose | null,
 ): boolean {
-  if (provider?.capabilities?.decision !== 'supported') {
+  if (!provider) {
+    return true
+  }
+  const decisionOnly =
+    provider.runtime?.kind === 'typesafe_system_one' ||
+    (provider.capabilities?.decision === 'supported' &&
+      provider.capabilities?.chat === 'unsupported' &&
+      provider.capabilities?.embeddings === 'unsupported')
+  if (!decisionOnly) {
     return true
   }
   return purpose !== null && isDecisionBindingPurpose(purpose)

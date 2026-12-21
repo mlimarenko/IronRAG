@@ -9,7 +9,6 @@
 | Regressions between two TLS-pinned HTTP runs | [Compare runs](#compare-runs) |
 | A saved full `grounded_answer` exchange | [Replay native MCP](#replay-native-mcp) |
 | What users saw in the UI and an external MCP client | [Compare visible answers](#compare-visible-answers) |
-| Lexical ranking without a model | [Isolated lexical replay](lexical_replay/README.md) |
 
 Only the live runner calls IronRAG. Run commands from the repository root.
 Keep credentials, captures and results outside Git.

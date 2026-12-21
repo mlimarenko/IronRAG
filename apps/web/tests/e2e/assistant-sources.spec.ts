@@ -115,7 +115,6 @@ test.describe('citation pagination on touch screens', () => {
     }
     await openMockedApp(page, '/assistant', {
       authenticated: true,
-      telemetryConsent: 'denied',
       querySessions: [session],
       queryConversations: {
         [session.id]: {
@@ -186,7 +185,6 @@ for (const [width, theme] of [
     }, theme)
     await openMockedApp(page, '/assistant', {
       authenticated: true,
-      telemetryConsent: 'denied',
       querySessions: [session],
       queryConversations: {
         [session.id]: {
@@ -195,7 +193,7 @@ for (const [width, theme] of [
             {
               id: 'retention-answer',
               role: 'assistant',
-              content: 'The retention period is recorded in the policy.',
+              content: `The retention period is recorded in the policy. \`${documentId}@${revisionId}\` — «![Policy example](https://wiki.example.test/example.png)»`,
               timestamp,
               executionId,
               evidence,
@@ -229,7 +227,12 @@ for (const [width, theme] of [
       }),
     ).toBe(true)
     const windowRow = drawer.getByRole('article').filter({ hasText: 'Published policy excerpt' })
-    await expect(windowRow.getByText(`${documentId}@${revisionId}`, { exact: true })).toBeVisible()
+    await expect(windowRow).not.toContainText(documentId)
+    const reply = page.locator('.message--assistant .message-text')
+    await expect(reply).not.toContainText(documentId)
+    await expect(reply).toContainText('Published policy excerpt')
+    await expect(reply).toContainText('Policy example')
+    await expect(reply.locator('img')).toHaveCount(0)
     await expect(windowRow.getByRole('link')).toHaveCount(0)
     expect(await windowRow.locator('.evidence-exact-text').textContent()).toBe(canonicalExcerpt)
     const ranked = drawer.getByRole('article').filter({ hasText: 'Retention configuration' })

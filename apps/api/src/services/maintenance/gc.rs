@@ -390,26 +390,40 @@ fn evidence_candidate_sql(
                  order by evidence.id limit $2{lock}"
             );
         }
-        // Keep the anti-join branches free of inner `ORDER BY ... LIMIT` so
-        // PostgreSQL chooses hash anti joins over the covering `(library_id, id)`
-        // indexes instead of walking `runtime_graph_evidence_pkey`.
+        // Find orphaned `target_id` values via index-only scans on
+        // `(library_id, target_kind, target_id)` first so clean libraries
+        // never read `runtime_graph_evidence` heap pages to project `e.id`.
         return format!(
-            "with orphan_targets as materialized (
-                 select e.id
+            "with orphan_node_targets as materialized (
+                 select distinct e.target_id
                  from runtime_graph_evidence e
                  where e.library_id = $1 and e.target_kind = 'node'
                    and not exists (
                        select 1 from runtime_graph_node node
-                       where node.library_id = e.library_id and node.id = e.target_id
+                       where node.library_id = $1 and node.id = e.target_id
                    )
-                 union all
-                 select e.id
+             ),
+             orphan_edge_targets as materialized (
+                 select distinct e.target_id
                  from runtime_graph_evidence e
                  where e.library_id = $1 and e.target_kind = 'edge'
                    and not exists (
                        select 1 from runtime_graph_edge edge
-                       where edge.library_id = e.library_id and edge.id = e.target_id
+                       where edge.library_id = $1 and edge.id = e.target_id
                    )
+             ),
+             orphan_targets as materialized (
+                 select e.id
+                 from runtime_graph_evidence e
+                 where e.library_id = $1 and e.target_kind = 'node'
+                   and exists (select 1 from orphan_node_targets)
+                   and e.target_id in (select target_id from orphan_node_targets)
+                 union all
+                 select e.id
+                 from runtime_graph_evidence e
+                 where e.library_id = $1 and e.target_kind = 'edge'
+                   and exists (select 1 from orphan_edge_targets)
+                   and e.target_id in (select target_id from orphan_edge_targets)
              )
              select evidence.id
              from runtime_graph_evidence evidence

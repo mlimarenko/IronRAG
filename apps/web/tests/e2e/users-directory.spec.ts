@@ -49,7 +49,6 @@ test('focus returns to the filtered directory when a deleted row disappears', as
   const issues = watchBrowserIssues(page)
   await openMockedApp(page, '/admin/users', {
     authenticated: true,
-    telemetryConsent: 'denied',
     users,
   })
   const search = page.getByRole('searchbox')
@@ -81,7 +80,6 @@ for (const theme of ['light', 'dark']) {
       const email = 'long.external.account.for.testing@example.com'
       await openMockedApp(page, '/admin/users', {
         authenticated: true,
-        telemetryConsent: 'denied',
         users: [users[0]!, { ...users[1]!, displayName: email, email }],
       })
       const row = page.getByRole('article').filter({ hasText: email })
@@ -181,7 +179,6 @@ test.describe('user dialogs with a touch screen', () => {
     })
     await openMockedApp(page, '/admin/users', {
       authenticated: true,
-      telemetryConsent: 'denied',
       users,
       workspaces: [workspace],
       libraries: [library],

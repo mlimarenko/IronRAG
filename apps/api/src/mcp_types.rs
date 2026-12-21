@@ -624,6 +624,8 @@ pub enum McpMutationReceiptStatus {
 pub struct McpReadDocumentResponse {
     pub document_id: Uuid,
     pub document_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_hint: Option<String>,
     pub library_id: Uuid,
     pub workspace_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]

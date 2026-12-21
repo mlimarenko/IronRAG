@@ -487,20 +487,27 @@ pub async fn touch_api_token_if_stale(
     stale_before: DateTime<Utc>,
 ) -> Result<Option<IamApiTokenRow>, sqlx::Error> {
     sqlx::query_as::<_, IamApiTokenRow>(
-        "update iam_api_token
-          set last_used_at = now()
-          where principal_id = $1
-           and (last_used_at is null or last_used_at <= $2)
-          returning
-             principal_id,
-             workspace_id,
-            label,
-            token_prefix,
-            status::text as status,
-            expires_at,
-            revoked_at,
-            issued_by_principal_id,
-            last_used_at",
+        "with candidate as (
+             select principal_id
+             from iam_api_token
+             where principal_id = $1
+               and (last_used_at is null or last_used_at <= $2)
+             for no key update skip locked
+         )
+         update iam_api_token as token
+         set last_used_at = now()
+         from candidate
+         where token.principal_id = candidate.principal_id
+         returning
+            token.principal_id,
+            token.workspace_id,
+            token.label,
+            token.token_prefix,
+            token.status::text as status,
+            token.expires_at,
+            token.revoked_at,
+            token.issued_by_principal_id,
+            token.last_used_at",
     )
     .bind(principal_id)
     .bind(stale_before)

@@ -67,6 +67,10 @@ pub struct ProviderRuntimeProfile {
     pub tool_protocol: Option<ProviderToolProtocol>,
     /// Provider-relative embedding path when embeddings are supported.
     pub embeddings_path: Option<String>,
+    /// Provider-relative `SystemOne` decision path when a multi-capability
+    /// provider also serves typed decision models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_path: Option<String>,
     /// Provider-relative model-list path when discovery is supported.
     pub models_path: Option<String>,
 }

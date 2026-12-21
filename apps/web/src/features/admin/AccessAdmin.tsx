@@ -256,6 +256,199 @@ function TokenInspector({
   )
 }
 
+function MintTokenReveal({
+  plaintext,
+  showToken,
+  onToggle,
+}: Readonly<{
+  plaintext: string
+  showToken: boolean
+  onToggle: () => void
+}>) {
+  const { t } = useTranslation()
+  return (
+    <div className="token-reveal">
+      <code>{showToken ? plaintext : '••••••••••••'}</code>
+      <IconButton
+        label={showToken ? t('admin.access.hideToken') : t('admin.access.showToken')}
+        onClick={onToggle}
+      >
+        {showToken ? <EyeOff size={15} /> : <Eye size={15} />}
+      </IconButton>
+      <CopyButton value={plaintext} iconOnly />
+    </div>
+  )
+}
+
+function MintTokenLibrarySection({
+  selectedWorkspaceId,
+  libraryIds,
+  missingLibrary,
+  picker,
+  onChange,
+}: Readonly<{
+  selectedWorkspaceId: string
+  libraryIds: string[]
+  missingLibrary: boolean
+  picker: ReturnType<typeof useLibraryPicker>
+  onChange: (libraryIds: string[]) => void
+}>) {
+  const { t } = useTranslation()
+  if (picker.failed) {
+    return (
+      <div className="field--wide">
+        <ErrorState
+          title={t('admin.libraries.loadFailed')}
+          onRetry={() => void picker.query.refetch()}
+          retrying={picker.query.isFetching}
+        />
+      </div>
+    )
+  }
+  if (!picker.complete) {
+    return (
+      <div className="field--wide">
+        <LoadingState />
+      </div>
+    )
+  }
+  return (
+    <div className="field--wide">
+      {picker.options.length === 0 ? (
+        <output>{t('shell.noLibraries')}</output>
+      ) : (
+        <CheckboxGroup
+          key={selectedWorkspaceId}
+          label={t('admin.tokenLibraries')}
+          required
+          value={libraryIds}
+          options={picker.options}
+          searchPlaceholder={picker.options.length > 8 ? t('shell.searchLibraries') : undefined}
+          onValueChange={onChange}
+        />
+      )}
+      {missingLibrary && (
+        <div role="alert" className="inline-alert">
+          {t('admin.access.libraryUnavailable')}
+          <Button size="sm" onClick={() => onChange([])}>
+            {t('admin.access.resetLibraries')}
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function mintFormMissingKey(form: MintForm, libraryScope: boolean): string | null {
+  if (!form.label.trim()) return 'admin.access.labelRequired'
+  if (libraryScope && !form.libraryIds.length) return 'admin.access.libraryRequired'
+  if (!form.permissions.length) return 'admin.access.permissionRequired'
+  return null
+}
+
+function MintTokenDialogFooter({
+  canMint,
+  hintId,
+  missing,
+  onClose,
+  onMint,
+  pending,
+  plaintext,
+  selectionReady,
+}: Readonly<{
+  canMint: boolean
+  hintId: string
+  missing: string | null
+  onClose: () => void
+  onMint: () => void
+  pending: boolean
+  plaintext: string | null
+  selectionReady: boolean
+}>) {
+  const { t } = useTranslation()
+  if (plaintext) {
+    return (
+      <Button autoFocus variant="default" onClick={onClose}>
+        {t('admin.done')}
+      </Button>
+    )
+  }
+  const showHint = selectionReady && missing !== null
+  return (
+    <>
+      {showHint && (
+        <span id={hintId} role="status" className="me-auto text-sm text-muted-foreground">
+          {t(missing)}
+        </span>
+      )}
+      <Button disabled={pending} onClick={onClose}>
+        {t('common.cancel')}
+      </Button>
+      <Button
+        variant="default"
+        aria-describedby={showHint ? hintId : undefined}
+        disabled={!canMint || pending}
+        onClick={onMint}
+      >
+        {pending ? t('admin.creating') : t('admin.mint')}
+      </Button>
+    </>
+  )
+}
+
+function MintTokenWorkspaceField({
+  isError,
+  isFetching,
+  isPending,
+  onRetry,
+  onSelectWorkspace,
+  selectedWorkspaceId,
+  workspaces,
+}: Readonly<{
+  isError: boolean
+  isFetching: boolean
+  isPending: boolean
+  onRetry: () => void
+  onSelectWorkspace: (workspaceId: string) => void
+  selectedWorkspaceId: string
+  workspaces: ReadonlyArray<{ id: string; displayName: string }>
+}>) {
+  const { t } = useTranslation()
+  if (isError) {
+    return (
+      <ErrorState
+        title={t('admin.libraries.create.workspacesFailed')}
+        onRetry={onRetry}
+        retrying={isFetching}
+      />
+    )
+  }
+  let placeholder = t('shell.noWorkspace')
+  if (isPending) {
+    placeholder = t('common.loading')
+  } else if (workspaces.length) {
+    placeholder = t('admin.libraries.create.workspacePlaceholder')
+  }
+  return (
+    <Field label={t('common.workspace')} required>
+      {(control) => (
+        <Select
+          {...control}
+          value={selectedWorkspaceId}
+          disabled={!workspaces.length}
+          pending={isFetching}
+          placeholder={placeholder}
+          options={workspaces.map(({ id, displayName }) => ({
+            value: id,
+            label: displayName,
+          }))}
+          onValueChange={onSelectWorkspace}
+        />
+      )}
+    </Field>
+  )
+}
+
 function MintTokenDialog({ onClose }: Readonly<{ onClose: () => void }>) {
   const { t } = useTranslation()
   const { activeWorkspace } = useApp()
@@ -284,13 +477,7 @@ function MintTokenDialog({ onClose }: Readonly<{ onClose: () => void }>) {
     (id) => !picker.options.some(({ value }) => value === id),
   )
   const selectionReady = workspaceReady && (!libraryScope || (picker.ready && !missingLibrary))
-  const missing = !form.label.trim()
-    ? 'admin.access.labelRequired'
-    : libraryScope && !form.libraryIds.length
-      ? 'admin.access.libraryRequired'
-      : !form.permissions.length
-        ? 'admin.access.permissionRequired'
-        : null
+  const missing = mintFormMissingKey(form, libraryScope)
   const canMint = selectionReady && !missing
 
   const mint = () => {
@@ -328,43 +515,24 @@ function MintTokenDialog({ onClose }: Readonly<{ onClose: () => void }>) {
       }
       wide
       footer={
-        plaintext ? (
-          <Button autoFocus variant="default" onClick={onClose}>
-            {t('admin.done')}
-          </Button>
-        ) : (
-          <>
-            {selectionReady && missing && (
-              <span id={hintId} role="status" className="me-auto text-sm text-muted-foreground">
-                {t(missing)}
-              </span>
-            )}
-            <Button disabled={mintToken.isPending} onClick={onClose}>
-              {t('common.cancel')}
-            </Button>
-            <Button
-              variant="default"
-              aria-describedby={selectionReady && missing ? hintId : undefined}
-              disabled={!canMint || mintToken.isPending}
-              onClick={mint}
-            >
-              {mintToken.isPending ? t('admin.creating') : t('admin.mint')}
-            </Button>
-          </>
-        )
+        <MintTokenDialogFooter
+          canMint={canMint}
+          hintId={hintId}
+          missing={missing}
+          onClose={onClose}
+          onMint={mint}
+          pending={mintToken.isPending}
+          plaintext={plaintext}
+          selectionReady={selectionReady}
+        />
       }
     >
       {plaintext ? (
-        <div className="token-reveal">
-          <code>{showToken ? plaintext : '••••••••••••'}</code>
-          <IconButton
-            label={showToken ? t('admin.access.hideToken') : t('admin.access.showToken')}
-            onClick={() => setShowToken((current) => !current)}
-          >
-            {showToken ? <EyeOff size={15} /> : <Eye size={15} />}
-          </IconButton>
-          <CopyButton value={plaintext} iconOnly />
-        </div>
+        <MintTokenReveal
+          plaintext={plaintext}
+          showToken={showToken}
+          onToggle={() => setShowToken((current) => !current)}
+        />
       ) : (
         <div className="field-grid" inert={mintToken.isPending}>
           <TextField
@@ -389,36 +557,15 @@ function MintTokenDialog({ onClose }: Readonly<{ onClose: () => void }>) {
               />
             )}
           </Field>
-          {workspacesQuery.isError ? (
-            <ErrorState
-              title={t('admin.libraries.create.workspacesFailed')}
-              onRetry={() => void workspacesQuery.refetch()}
-              retrying={workspacesQuery.isFetching}
-            />
-          ) : (
-            <Field label={t('common.workspace')} required>
-              {(control) => (
-                <Select
-                  {...control}
-                  value={selectedWorkspaceId}
-                  disabled={!workspaces.length}
-                  pending={workspacesQuery.isFetching}
-                  placeholder={
-                    workspacesQuery.isPending
-                      ? t('common.loading')
-                      : workspaces.length
-                        ? t('admin.libraries.create.workspacePlaceholder')
-                        : t('shell.noWorkspace')
-                  }
-                  options={workspaces.map(({ id, displayName }) => ({
-                    value: id,
-                    label: displayName,
-                  }))}
-                  onValueChange={(workspaceId) => setForm({ ...form, workspaceId, libraryIds: [] })}
-                />
-              )}
-            </Field>
-          )}
+          <MintTokenWorkspaceField
+            isError={workspacesQuery.isError}
+            isFetching={workspacesQuery.isFetching}
+            isPending={workspacesQuery.isPending}
+            onRetry={() => void workspacesQuery.refetch()}
+            onSelectWorkspace={(workspaceId) => setForm({ ...form, workspaceId, libraryIds: [] })}
+            selectedWorkspaceId={selectedWorkspaceId}
+            workspaces={workspaces}
+          />
           <Field label={t('common.scope')}>
             {(control) => (
               <Select<TokenScope>
@@ -442,39 +589,13 @@ function MintTokenDialog({ onClose }: Readonly<{ onClose: () => void }>) {
             )}
           </Field>
           {libraryScope && selectedWorkspaceId && workspacesQuery.isSuccess && (
-            <div className="field--wide">
-              {picker.failed ? (
-                <ErrorState
-                  title={t('admin.libraries.loadFailed')}
-                  onRetry={() => void picker.query.refetch()}
-                  retrying={picker.query.isFetching}
-                />
-              ) : !picker.complete ? (
-                <LoadingState />
-              ) : picker.options.length === 0 ? (
-                <output>{t('shell.noLibraries')}</output>
-              ) : (
-                <CheckboxGroup
-                  key={selectedWorkspaceId}
-                  label={t('admin.tokenLibraries')}
-                  required
-                  value={form.libraryIds}
-                  options={picker.options}
-                  searchPlaceholder={
-                    picker.options.length > 8 ? t('shell.searchLibraries') : undefined
-                  }
-                  onValueChange={(libraryIds) => setForm({ ...form, libraryIds })}
-                />
-              )}
-              {missingLibrary && picker.complete && !picker.failed && (
-                <div role="alert" className="inline-alert">
-                  {t('admin.access.libraryUnavailable')}
-                  <Button size="sm" onClick={() => setForm({ ...form, libraryIds: [] })}>
-                    {t('admin.access.resetLibraries')}
-                  </Button>
-                </div>
-              )}
-            </div>
+            <MintTokenLibrarySection
+              selectedWorkspaceId={selectedWorkspaceId}
+              libraryIds={form.libraryIds}
+              missingLibrary={missingLibrary}
+              picker={picker}
+              onChange={(libraryIds) => setForm({ ...form, libraryIds })}
+            />
           )}
           <CheckboxGroup
             className="field--wide"

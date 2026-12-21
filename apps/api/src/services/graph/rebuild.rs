@@ -144,9 +144,17 @@ async fn rebuild_library_graph_in_transaction(
     library_id: Uuid,
     guard: &mut RuntimeGraphRebuildGuard,
 ) -> Result<RebuildTransactionOutcome, GraphServiceError> {
+    let scheduled = guard.is_scheduled();
     let connection = guard.connection();
     let started = std::time::Instant::now();
     tracing::info!(%library_id, phase = "planning", "runtime graph rebuild phase");
+    let scheduled_source_truth = if scheduled {
+        repositories::catalog_repository::find_library_source_truth_version(&mut *connection, library_id)
+            .await
+            .context("failed to read library source_truth_version while planning rebuild")?
+    } else {
+        None
+    };
     let snapshot =
         repositories::get_runtime_graph_snapshot_with_executor(&mut *connection, library_id)
             .await
@@ -214,6 +222,7 @@ async fn rebuild_library_graph_in_transaction(
     let cursor_context = RebuildExtractionCursorContext {
         scope: &GraphMergeScope::new(library_id, projection_version),
         ready_documents: &ready_documents,
+        scheduled_source_truth,
         started,
     };
     merge_rebuild_extraction_cursor_with_connection(
@@ -263,6 +272,10 @@ async fn rebuild_library_graph_in_transaction(
         return Err(error);
     }
 
+    if let Some(expected) = scheduled_source_truth {
+        ensure_scheduled_source_unchanged(&state.persistence.postgres, library_id, expected)
+            .await?;
+    }
     let projection_scope = GraphProjectionScope::new(library_id, projection_version);
     tracing::info!(%library_id, phase = "projection", elapsed_seconds = started.elapsed().as_secs(), "runtime graph rebuild phase");
     let projection = project_rebuilt_graph(state, guard, &projection_scope).await?;
@@ -272,7 +285,40 @@ async fn rebuild_library_graph_in_transaction(
 struct RebuildExtractionCursorContext<'a> {
     scope: &'a GraphMergeScope,
     ready_documents: &'a BTreeMap<Uuid, ReadyGraphDocument>,
+    scheduled_source_truth: Option<i64>,
     started: std::time::Instant,
+}
+
+async fn ensure_scheduled_source_unchanged(
+    pool: &sqlx::PgPool,
+    library_id: Uuid,
+    expected_source_truth: i64,
+) -> Result<(), GraphServiceError> {
+    // Never wait for a second connection while holding the rebuild guard;
+    // when the pool has no spare slot, fall back to the repeatable-read
+    // serialization check in `advance_source_truth`.
+    let Some(mut connection) = pool.try_acquire() else {
+        return Ok(());
+    };
+    let current = repositories::catalog_repository::find_library_source_truth_version(
+        &mut *connection,
+        library_id,
+    )
+    .await
+    .context("failed to re-check library source_truth_version during scheduled rebuild")?;
+    drop(connection);
+    if current != Some(expected_source_truth) {
+        tracing::info!(
+            %library_id,
+            expected_source_truth,
+            current_source_truth = ?current,
+            "aborting scheduled graph rebuild early because library source changed",
+        );
+        return Err(GraphServiceError::WriteContention {
+            message: "library source changed during scheduled graph rebuild".to_string(),
+        });
+    }
+    Ok(())
 }
 
 struct PreparedRebuildExtraction {
@@ -301,7 +347,12 @@ async fn merge_rebuild_extraction_cursor_with_connection(
     extractions: &mut repositories::RuntimeGraphRebuildExtractionCursor,
     mut batch: Vec<repositories::RuntimeGraphRebuildExtractionRow>,
 ) -> Result<(), GraphServiceError> {
-    let RebuildExtractionCursorContext { scope, ready_documents, started } = *context;
+    let RebuildExtractionCursorContext {
+        scope,
+        ready_documents,
+        scheduled_source_truth,
+        started,
+    } = *context;
     let mut staging = RebuildGraphStaging::new(scope.library_id, scope.projection_version);
     let mut batches = 0usize;
     let mut records = 0usize;
@@ -388,11 +439,27 @@ async fn merge_rebuild_extraction_cursor_with_connection(
         records += batch_len;
         if batches == 1 || batches.is_multiple_of(16) {
             tracing::info!(library_id = %scope.library_id, batches, records, elapsed_seconds = started.elapsed().as_secs(), "runtime graph rebuild merge progress");
+            if let Some(expected) = scheduled_source_truth {
+                ensure_scheduled_source_unchanged(
+                    &state.persistence.postgres,
+                    scope.library_id,
+                    expected,
+                )
+                .await?;
+            }
         }
         batch = extractions
             .next_batch(connection)
             .await
             .context("failed to fetch runtime graph rebuild extraction")?;
+    }
+    if let Some(expected) = scheduled_source_truth {
+        ensure_scheduled_source_unchanged(
+            &state.persistence.postgres,
+            scope.library_id,
+            expected,
+        )
+        .await?;
     }
     staging.flush_to_connection(connection).await?;
     tracing::info!(library_id = %scope.library_id, batches, records, elapsed_seconds = started.elapsed().as_secs(), "runtime graph rebuild merge complete");

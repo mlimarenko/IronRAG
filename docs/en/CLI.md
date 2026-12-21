@@ -314,7 +314,7 @@ after verifying the entire migration ledger, SHA-384, target schema and API
 and worker readiness on the same artifact.
 
 Historical `psql` index steps are separate from the CLI. For the
-[three indexes](../../scripts/ops/apply-knowledge-structured-block-fk-indexes.sql),
+[three indexes](../../apps/api/ops/apply-knowledge-structured-block-fk-indexes.sql),
 check the definitions and independently verified source and target SHA-384
 values. The script's conditional update must affect exactly one row.
 

@@ -244,6 +244,7 @@ fn map_contract_provider_runtime_profile(
         chat_path: value.chat_path.clone(),
         tool_protocol: value.tool_protocol,
         embeddings_path: value.embeddings_path.clone(),
+        decision_path: value.decision_path.clone(),
         models_path: value.models_path.clone(),
     }
 }
@@ -393,6 +394,7 @@ pub(crate) fn to_bootstrap_contract(value: &BootstrapStatusOutcome) -> Bootstrap
     BootstrapStatus {
         setup_required: value.setup_required,
         sso_available: value.sso_available,
+        telemetry_enabled: value.telemetry_enabled,
         ai_setup,
     }
 }

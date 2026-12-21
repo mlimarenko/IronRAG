@@ -3,7 +3,10 @@ use reqwest::{Method, Url};
 use tracing::Instrument as _;
 
 use crate::{
-    domains::provider_profiles::{EmbeddingInputBounds, REASONING_MODE_FIELD},
+    domains::provider_profiles::{
+        EMBEDDING_INPUT_TYPE_MODE_FIELD, EmbeddingInputBounds, EmbeddingInputTypeMode,
+        REASONING_MODE_FIELD, resolved_embedding_input_type_mode,
+    },
     integrations::retry::{ProviderCallError, provider_status_error_from_read, with_retry},
     shared::provider_http::PreparedProviderTarget,
 };
@@ -14,10 +17,29 @@ use super::{
     response::{parse_provider_json_body, read_provider_response_body},
 };
 
+/// Logical role of an embedding request: search queries vs indexed passages.
+/// Asymmetric retrieval models (such as `NVIDIA NIM` `nemotron-3.5-embed-*`)
+/// require `"input_type": "query"` or `"passage"` depending on this role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EmbeddingInputRole {
+    Query,
+    Passage,
+}
+
+impl EmbeddingInputRole {
+    const fn as_input_type(self) -> &'static str {
+        match self {
+            Self::Query => "query",
+            Self::Passage => "passage",
+        }
+    }
+}
+
 pub(super) struct EmbeddingsCall<'a> {
     pub(super) provider_kind: &'a str,
     pub(super) model_name: &'a str,
     pub(super) input: serde_json::Value,
+    pub(super) input_role: EmbeddingInputRole,
     pub(super) extra_parameters_json: &'a serde_json::Value,
     pub(super) resolved: &'a ResolvedProviderRuntime,
     pub(super) endpoint_url: &'a Url,
@@ -54,6 +76,7 @@ pub(crate) fn embedding_request_parameters(
                 !matches!(key.as_str(), "model" | "input")
                     && !key.starts_with("_provider")
                     && key.as_str() != REASONING_MODE_FIELD
+                    && key.as_str() != EMBEDDING_INPUT_TYPE_MODE_FIELD
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
@@ -125,6 +148,7 @@ impl UnifiedGateway {
                         request_builder.json(&Self::embedding_request_body(
                             call.model_name,
                             call.input.clone(),
+                            call.input_role,
                             call.extra_parameters_json,
                         )),
                         dispatch,
@@ -176,6 +200,7 @@ impl UnifiedGateway {
     pub(super) fn embedding_request_body(
         model_name: &str,
         input: serde_json::Value,
+        input_role: EmbeddingInputRole,
         extra_parameters_json: &serde_json::Value,
     ) -> serde_json::Value {
         let mut body = serde_json::Map::new();
@@ -184,6 +209,16 @@ impl UnifiedGateway {
 
         if let Some(extra) = embedding_request_parameters(extra_parameters_json).as_object() {
             body.extend(extra.clone());
+        }
+
+        if resolved_embedding_input_type_mode(extra_parameters_json)
+            == EmbeddingInputTypeMode::AsymmetricPassageQuery
+            && !body.contains_key("input_type")
+        {
+            body.insert(
+                "input_type".to_string(),
+                serde_json::Value::String(input_role.as_input_type().to_string()),
+            );
         }
 
         serde_json::Value::Object(body)

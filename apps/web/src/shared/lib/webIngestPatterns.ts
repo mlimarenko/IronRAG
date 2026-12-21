@@ -17,24 +17,34 @@ export function formatWebIngestPatterns(patterns: WebIngestPattern[]) {
   return patterns.map(formatWebIngestPattern).join('\n')
 }
 
-function parsePatternLine(text: string, line: number): WebIngestPattern {
+function inferPatternKind(text: string): { kind: string; value: string } {
   const separator = text.indexOf(':')
-  const typed = separator > 0 && !/^https?:\/\//i.test(text)
-  const kind = typed
-    ? text.slice(0, separator).trim()
-    : /^https?:\/\//i.test(text)
-      ? 'url_prefix'
-      : text.startsWith('/')
-        ? 'path_prefix'
-        : 'glob'
-  const value = typed ? text.slice(separator + 1).trim() : text
-  if (kind !== 'path_prefix' && kind !== 'url_prefix' && kind !== 'glob')
+  const isUrl = /^https?:\/\//i.test(text)
+  if (separator > 0 && !isUrl) {
+    return {
+      kind: text.slice(0, separator).trim(),
+      value: text.slice(separator + 1).trim(),
+    }
+  }
+  if (isUrl) return { kind: 'url_prefix', value: text }
+  if (text.startsWith('/')) return { kind: 'path_prefix', value: text }
+  return { kind: 'glob', value: text }
+}
+
+function validatePatternValue(kind: string, value: string, line: number): WebIngestPattern {
+  if (kind !== 'path_prefix' && kind !== 'url_prefix' && kind !== 'glob') {
     throw new PatternError('kind', line)
+  }
   if (!value) throw new PatternError('empty', line)
   if (new TextEncoder().encode(value).length > 2048) throw new PatternError('tooLong', line)
   if (kind === 'path_prefix' && !value.startsWith('/')) throw new PatternError('path', line)
   if (kind === 'url_prefix' && !URL.canParse(value)) throw new PatternError('url', line)
   return { kind, value }
+}
+
+function parsePatternLine(text: string, line: number): WebIngestPattern {
+  const { kind, value } = inferPatternKind(text)
+  return validatePatternValue(kind, value, line)
 }
 
 export function parseWebIngestPatternText(text: string, previous: WebIngestPattern[] = []) {

@@ -23,7 +23,7 @@ use super::*;
 
 /// The lifecycle category integer tags the probe emits, mirroring the canonical
 /// collector `CATEGORY_NAMES` values in
-/// `scripts/ops/collect_vector_lifecycle_state.py`.
+/// `apps/api/ops/collect_vector_lifecycle_state.py`.
 pub(crate) const LIFECYCLE_TAG_CURRENT_READABLE: i64 = 0;
 pub(crate) const LIFECYCLE_TAG_PROTECTED_ACTIVE_INGEST: i64 = 1;
 pub(crate) const LIFECYCLE_TAG_SUPERSEDED_READABLE_HISTORY: i64 = 2;
@@ -138,10 +138,8 @@ async fn apply_inventory_transaction_settings(
 /// Render the collector's canonical CTE for a validated shard with a nullable
 /// library scope bound at `$1` (psql interpolates the same `%3$L` placeholder).
 fn classification_sql(relation_name: &str) -> anyhow::Result<String> {
-    const SOURCE: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../scripts/ops/vector-lifecycle-inventory.sql"
-    ));
+    const SOURCE: &str =
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ops/vector-lifecycle-inventory.sql"));
     validate_relation_name(relation_name, CHUNK_VECTOR_RELATION_PREFIX)?;
     let dimensions = vector_relation_dimensions(relation_name, CHUNK_VECTOR_RELATION_PREFIX)?;
     let (_, tail) = SOURCE

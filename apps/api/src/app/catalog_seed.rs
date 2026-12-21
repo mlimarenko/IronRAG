@@ -154,6 +154,19 @@ struct ModelSeed {
     /// below seeds `active`; `jev-latest` (IRG-182) is built from a raw
     /// literal carrying `preview` instead.
     lifecycle_state: &'static str,
+    /// Optional model-level runtime protocol override (`typesafe_system_one`)
+    /// for decision models hosted on a multi-capability provider.
+    runtime_kind: Option<&'static str>,
+    /// Optional asymmetric embedding input-type contract (`asymmetric_passage_query`).
+    embedding_input_type_mode: Option<&'static str>,
+    /// Optional default `dimensions` request parameter for Matryoshka embedding
+    /// models whose native width exceeds pgvector's 4000-dim HNSW limit.
+    default_embedding_dimensions: Option<i32>,
+    /// Optional default `truncate` request parameter for embedding calls.
+    default_embedding_truncate: Option<&'static str>,
+    /// Optional confirmed `reasoning_effort: "none"` evidence string when
+    /// live probing confirmed this exact provider/model pair disables thinking.
+    reasoning_none_evidence: Option<&'static str>,
 }
 
 impl ModelSeed {
@@ -174,6 +187,11 @@ impl ModelSeed {
             binding_purposes,
             pricing,
             lifecycle_state: "active",
+            runtime_kind: None,
+            embedding_input_type_mode: None,
+            default_embedding_dimensions: None,
+            default_embedding_truncate: None,
+            reasoning_none_evidence: None,
         }
     }
 
@@ -208,6 +226,78 @@ impl ModelSeed {
             binding_purposes,
             pricing: PricingSeed::embedding(input_price_per_1m),
             lifecycle_state: "active",
+            runtime_kind: None,
+            embedding_input_type_mode: None,
+            default_embedding_dimensions: None,
+            default_embedding_truncate: None,
+            reasoning_none_evidence: None,
+        }
+    }
+
+    const fn with_reasoning_none(mut self, evidence: &'static str) -> Self {
+        self.reasoning_none_evidence = Some(evidence);
+        self
+    }
+
+    const fn asymmetric_unpriced_embedding(
+        model_name: &'static str,
+        embedding_dimensions: i32,
+        default_embedding_dimensions: Option<i32>,
+        default_embedding_truncate: Option<&'static str>,
+    ) -> Self {
+        Self {
+            model_name,
+            observed_input_modalities: TEXT,
+            context_window: None,
+            max_output_tokens: None,
+            embedding_dimensions: Some(embedding_dimensions),
+            binding_purposes: &[BindingPurpose::EmbedChunk],
+            pricing: PricingSeed::unpriced(),
+            lifecycle_state: "active",
+            runtime_kind: None,
+            embedding_input_type_mode: Some("asymmetric_passage_query"),
+            default_embedding_dimensions,
+            default_embedding_truncate,
+            reasoning_none_evidence: None,
+        }
+    }
+
+    const fn symmetric_unpriced_embedding(
+        model_name: &'static str,
+        embedding_dimensions: i32,
+    ) -> Self {
+        Self {
+            model_name,
+            observed_input_modalities: TEXT,
+            context_window: None,
+            max_output_tokens: None,
+            embedding_dimensions: Some(embedding_dimensions),
+            binding_purposes: &[BindingPurpose::EmbedChunk],
+            pricing: PricingSeed::unpriced(),
+            lifecycle_state: "active",
+            runtime_kind: None,
+            embedding_input_type_mode: None,
+            default_embedding_dimensions: None,
+            default_embedding_truncate: None,
+            reasoning_none_evidence: None,
+        }
+    }
+
+    const fn decision(model_name: &'static str) -> Self {
+        Self {
+            model_name,
+            observed_input_modalities: TEXT,
+            context_window: None,
+            max_output_tokens: None,
+            embedding_dimensions: None,
+            binding_purposes: TYPESAFE_JEV_PURPOSES,
+            pricing: PricingSeed::unpriced(),
+            lifecycle_state: "active",
+            runtime_kind: Some("typesafe_system_one"),
+            embedding_input_type_mode: None,
+            default_embedding_dimensions: None,
+            default_embedding_truncate: None,
+            reasoning_none_evidence: None,
         }
     }
 }
@@ -424,6 +514,14 @@ struct OpenAiProfileSeed {
     /// default thinking mode with HTTP 400, so it declares `auto_only` and the
     /// loop's server-side fallback call remains the deterministic first step.
     tool_choice: &'static str,
+    /// Whether this OpenAI-compatible provider also serves SystemOne typed
+    /// decision models (e.g. NVIDIA NIM `/v1/systemone`, LiteLLM `/v1/systemone`).
+    decision_support: bool,
+    /// Provider-relative SystemOne decision path when `decision_support` is true.
+    decision_path: Option<&'static str>,
+    /// Ordered relevance rubric for SystemOne `Score` rerank calls when
+    /// `decision_support` is true.
+    score_criteria: &'static [&'static str],
 }
 
 #[derive(Clone, Copy)]
@@ -512,6 +610,255 @@ const MINIMAX_BOOTSTRAP_PRESETS: &[BootstrapPreset] = &[
     preset(BindingPurpose::GraphEntityType, "MiniMax-M2.7"),
     preset(BindingPurpose::QueryAnswer, "MiniMax-M3"),
     preset(BindingPurpose::Agent, "MiniMax-M3"),
+];
+
+const OPENAI_COMPATIBLE_TEXT_NO_TOOLS_PURPOSES: &[BindingPurpose] = &[
+    BindingPurpose::ExtractGraph,
+    BindingPurpose::QueryCompile,
+    BindingPurpose::QueryRerank,
+    BindingPurpose::GraphEntityType,
+    BindingPurpose::QueryAnswer,
+];
+const NVIDIA_REASONING_NONE_EVIDENCE: &str = "observed on https://integrate.api.nvidia.com/v1/chat/completions: reasoning_effort=none returned answer content without reasoning_content";
+
+const NVIDIA_BOOTSTRAP_PRESETS: &[BootstrapPreset] = &[
+    preset_with(
+        BindingPurpose::ExtractText,
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        &[NO_REASONING],
+    ),
+    preset_with(BindingPurpose::ExtractGraph, "nvidia/nemotron-3.5-bolt-e4b", &[NO_REASONING]),
+    preset(BindingPurpose::GraphEntityType, "nvidia/nemotron-3.5-decision-8b"),
+    preset(BindingPurpose::EmbedChunk, "nvidia/nemotron-3.5-embed-1b"),
+    preset_with(BindingPurpose::QueryCompile, "nvidia/nemotron-3.5-bolt-e4b", &[NO_REASONING]),
+    preset(BindingPurpose::QueryRerank, "nvidia/nemotron-3.5-decision-8b"),
+    preset(BindingPurpose::QueryAnswer, "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    preset(BindingPurpose::Agent, "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+];
+
+// NVIDIA NIM catalog (https://integrate.api.nvidia.com/v1/models):
+// NVIDIA publishes no per-token USD rate table on this endpoint, so prices stay
+// NULL rather than invented. The entries below are the listed chat/VLM,
+// embedding and SystemOne decision models whose wire shape IronRAG speaks.
+// Four listed functions are intentionally not seeded because their contract
+// falls outside IronRAG's surfaces: `bigcode/starcoder2-15b` is a legacy
+// `/v1/completions` model, `fastino/gliner2-pii` requires an extraction request
+// shape, `nvidia/ai-synthetic-video-detector` is a gRPC video detector, and
+// `nvidia/nv-embedqa-mistral-7b-v2` outputs fixed 4096-dim vectors above the
+// 4000-dim vector storage limit. All four still appear through live `/models`
+// discovery. Modalities, token fields, asymmetric `input_type` requirements,
+// dimensions and SystemOne endpoints below were verified live against
+// integrate.api.nvidia.com/v1 or taken from NVIDIA/Google model documentation
+// where the serverless function is not enabled for the probing account.
+const NVIDIA_MODELS: &[ModelSeed] = &[
+    // Verified multimodal chat/VLM models (vision answered a synthetic image)
+    ModelSeed::chat(
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        TEXT_AND_IMAGE,
+        None,
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    )
+    .with_reasoning_none(NVIDIA_REASONING_NONE_EVIDENCE),
+    ModelSeed::chat(
+        "nvidia/nemotron-3.5-bolt-e4b",
+        TEXT_AND_IMAGE,
+        None,
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    )
+    .with_reasoning_none(NVIDIA_REASONING_NONE_EVIDENCE),
+    ModelSeed::chat(
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        TEXT_AND_IMAGE,
+        None,
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    )
+    .with_reasoning_none(NVIDIA_REASONING_NONE_EVIDENCE),
+    ModelSeed::chat(
+        "moonshotai/kimi-k3.1-pro",
+        TEXT_AND_IMAGE,
+        Some(1_048_576),
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    )
+    .with_reasoning_none(NVIDIA_REASONING_NONE_EVIDENCE),
+    ModelSeed::chat(
+        "qwen/qwen4-35b-a3b",
+        TEXT_AND_IMAGE,
+        Some(1_048_576),
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    )
+    .with_reasoning_none(NVIDIA_REASONING_NONE_EVIDENCE),
+    ModelSeed::chat(
+        "minimaxai/minimax-m3.1-flash",
+        TEXT_AND_IMAGE,
+        None,
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    )
+    .with_reasoning_none(NVIDIA_REASONING_NONE_EVIDENCE),
+    ModelSeed::chat(
+        "stepfun-ai/step-5-preview",
+        TEXT_AND_IMAGE,
+        None,
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    ),
+    ModelSeed::chat(
+        "thinkingmachines/inkling-2-mini",
+        TEXT_AND_IMAGE,
+        None,
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    ),
+    ModelSeed::chat(
+        "thinkingmachines/inkling-2-small",
+        TEXT_AND_IMAGE,
+        None,
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    ),
+    ModelSeed::chat(
+        "nvidia/ising-calibration-1.5-31b",
+        TEXT_AND_IMAGE,
+        None,
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    )
+    .with_reasoning_none(NVIDIA_REASONING_NONE_EVIDENCE),
+    // Documented VLM chat models whose functions returned 404 "not found for
+    // this account" on the probing key; Gemma 3 context and vision are
+    // published by the model card.
+    ModelSeed::chat(
+        "google/gemma-3-12b-it",
+        TEXT_AND_IMAGE,
+        Some(131_072),
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    ),
+    ModelSeed::chat(
+        "google/gemma-3-4b-it",
+        TEXT_AND_IMAGE,
+        Some(131_072),
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    ),
+    ModelSeed::chat(
+        "nvidia/cosmos-reason2-8b",
+        TEXT_AND_IMAGE,
+        None,
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed::unpriced(),
+    ),
+    // Verified text-only chat models (vision or tools probe returned HTTP 400)
+    ModelSeed::chat(
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        TEXT,
+        None,
+        None,
+        OPENAI_COMPATIBLE_TEXT_PURPOSES,
+        PricingSeed::unpriced(),
+    )
+    .with_reasoning_none(NVIDIA_REASONING_NONE_EVIDENCE),
+    ModelSeed::chat(
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        TEXT,
+        None,
+        None,
+        OPENAI_COMPATIBLE_TEXT_PURPOSES,
+        PricingSeed::unpriced(),
+    )
+    .with_reasoning_none(NVIDIA_REASONING_NONE_EVIDENCE),
+    ModelSeed::chat(
+        "poolside/laguna-xs-2.1",
+        TEXT,
+        None,
+        None,
+        OPENAI_COMPATIBLE_TEXT_PURPOSES,
+        PricingSeed::unpriced(),
+    )
+    .with_reasoning_none(NVIDIA_REASONING_NONE_EVIDENCE),
+    ModelSeed::chat(
+        "z-ai/glm-5.3-flash",
+        TEXT,
+        None,
+        None,
+        OPENAI_COMPATIBLE_TEXT_PURPOSES,
+        PricingSeed::unpriced(),
+    ),
+    ModelSeed::chat(
+        "nvidia/riva-translate-4b-instruct-v2",
+        TEXT,
+        None,
+        None,
+        OPENAI_COMPATIBLE_TEXT_NO_TOOLS_PURPOSES,
+        PricingSeed::unpriced(),
+    ),
+    // Safety-guard chat functions listed by `/models`; not enabled for the
+    // probing account. Both text-only and OpenAI chat-compatible per docs.
+    ModelSeed::chat(
+        "nvidia/llama-3.1-nemoguard-8b-topic-control",
+        TEXT,
+        None,
+        None,
+        OPENAI_COMPATIBLE_TEXT_PURPOSES,
+        PricingSeed::unpriced(),
+    ),
+    ModelSeed::chat(
+        "nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
+        TEXT,
+        None,
+        None,
+        OPENAI_COMPATIBLE_TEXT_PURPOSES,
+        PricingSeed::unpriced(),
+    ),
+    // Asymmetric embedding models (require input_type="passage"|"query").
+    // nemotron-3.5-embed-8b has a 4096-dim native space exceeding pgvector's
+    // 4000-dim HNSW limit, so it defaults to MRL dimensions=3072 unless the
+    // binding overrides `dimensions` (128..=4000). The two verified Nemotron
+    // models also accept `truncate: "END"`; the older functions use vendor
+    // documented input_type/dimension values without an unverified truncate.
+    ModelSeed::asymmetric_unpriced_embedding(
+        "nvidia/nemotron-3.5-embed-1b",
+        2048,
+        None,
+        Some("END"),
+    ),
+    ModelSeed::asymmetric_unpriced_embedding(
+        "nvidia/nemotron-3.5-embed-8b",
+        3072,
+        Some(3072),
+        Some("END"),
+    ),
+    ModelSeed::asymmetric_unpriced_embedding("nvidia/llama-3.2-nv-embedqa-1b-v1", 2048, None, None),
+    ModelSeed::asymmetric_unpriced_embedding(
+        "nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1",
+        2048,
+        None,
+        None,
+    ),
+    ModelSeed::asymmetric_unpriced_embedding("nvidia/embed-qa-4", 1024, None, None),
+    ModelSeed::asymmetric_unpriced_embedding("snowflake/arctic-embed-l", 1024, None, None),
+    ModelSeed::symmetric_unpriced_embedding("nvidia/nvclip", 1024),
+    // Typed SystemOne decision models (/v1/systemone)
+    ModelSeed::decision("nvidia/nemotron-3.5-decision-8b"),
+    ModelSeed::decision("perplexity-ai/pplx-decider-v1.3"),
 ];
 
 const DEEPSEEK_BOOTSTRAP_PRESETS: &[BootstrapPreset] = &[
@@ -1426,6 +1773,9 @@ const OPENAI_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfileS
     reasoning: "disable_with_none",
     synthetic_tool_history: "transcript",
     tool_choice: "required_capable",
+    decision_support: false,
+    decision_path: None,
+    score_criteria: &[],
 });
 const COMPATIBLE_SEED: OpenAiProfileSeed = OpenAiProfileSeed {
     flex_tier: false,
@@ -1446,6 +1796,9 @@ const COMPATIBLE_SEED: OpenAiProfileSeed = OpenAiProfileSeed {
     reasoning: "forward",
     synthetic_tool_history: "transcript",
     tool_choice: "required_capable",
+    decision_support: false,
+    decision_path: None,
+    score_criteria: &[],
 };
 const COMPATIBLE_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(COMPATIBLE_SEED);
 const DEEPSEEK_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfileSeed {
@@ -1470,6 +1823,9 @@ const DEEPSEEK_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfil
     reasoning: "disable_with_none",
     synthetic_tool_history: "inline",
     tool_choice: "auto_only",
+    decision_support: false,
+    decision_path: None,
+    score_criteria: &[],
 });
 // Ollama serves the OpenAI-compatible `/v1/models`, listing exactly what was
 // pulled onto the host. Seeding it as undiscoverable was what left the binding
@@ -1493,13 +1849,49 @@ const OLLAMA_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfileS
     reasoning: "forward",
     synthetic_tool_history: "transcript",
     tool_choice: "required_capable",
+    decision_support: false,
+    decision_path: None,
+    score_criteria: &[],
+});
+
+// NVIDIA NIM (https://integrate.api.nvidia.com/v1) serves chat/VLM models via
+// `/chat/completions`, asymmetric embeddings via `/embeddings`, and SystemOne
+// decision models via `/systemone` under one API key and model listing.
+const NVIDIA_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfileSeed {
+    flex_tier: false,
+    service_tier_multipliers: &[],
+    catalog_cache_write_multipliers: None,
+    base_url_mode: BaseUrlMode::Fixed,
+    api_key_required: true,
+    model_discovery: true,
+    embedding_discovery: true,
+    allow_private_network: false,
+    native_capabilities: true,
+    tool_protocol: None,
+    token_limit_parameter: "max_completion_tokens",
+    validate_credentials_on_save: true,
+    listed_pricing_currency: None,
+    structured_output: "json_schema",
+    sampling: "forward",
+    // The NIM `/chat/completions` endpoint accepts `reasoning_effort: "none"`
+    // and disables hidden reasoning on the verified models. Model rows still
+    // carry their own confirmed `reasoningCapability` for the typed operator
+    // selection.
+    reasoning: "disable_with_none",
+    synthetic_tool_history: "transcript",
+    tool_choice: "required_capable",
+    decision_support: true,
+    decision_path: Some("/systemone"),
+    score_criteria: TYPESAFE_SCORE_CRITERIA,
 });
 
 // LiteLLM is a self-hosted gateway: it has no fixed public base URL, carries an
 // API key, and may sit on a private network or not be up yet when its account
 // is created, so saving the account does not contact it — the binding screen
 // still lists what its `/models` exposes. Prices come from the gateway's own
-// listing, whose unit is unknown here, hence no listed currency.
+// listing, whose unit is unknown here, hence no listed currency. LiteLLM v1.114+
+// routes chat, embeddings and SystemOne `/v1/systemone` decisions through one
+// endpoint.
 const LITELLM_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfileSeed {
     flex_tier: false,
     service_tier_multipliers: &[],
@@ -1519,6 +1911,9 @@ const LITELLM_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfile
     reasoning: "forward",
     synthetic_tool_history: "transcript",
     tool_choice: "required_capable",
+    decision_support: true,
+    decision_path: Some("/v1/systemone"),
+    score_criteria: TYPESAFE_SCORE_CRITERIA,
 });
 
 // TypeSafe Jev: a typed decision endpoint, not a chat vendor (IRG-182). It
@@ -1543,6 +1938,11 @@ const TYPESAFE_MODELS: &[ModelSeed] = &[ModelSeed {
     // TypeSafe Jev publishes no per-token rate.
     pricing: PricingSeed::unpriced(),
     lifecycle_state: "active",
+    runtime_kind: None,
+    embedding_input_type_mode: None,
+    default_embedding_dimensions: None,
+    default_embedding_truncate: None,
+    reasoning_none_evidence: None,
 }];
 
 const TYPESAFE_PROVIDER: ProviderSeed = ProviderSeed {
@@ -1768,6 +2168,17 @@ const PROVIDERS: &[ProviderSeed] = &[
         QWEN_PURPOSE_GAPS,
     ),
     ProviderSeed {
+        kind: "nvidia",
+        display_name: "NVIDIA",
+        api_style: "openai_compatible",
+        default_base_url: Some("https://integrate.api.nvidia.com/v1"),
+        profile: NVIDIA_PROFILE,
+        bootstrap_presets: NVIDIA_BOOTSTRAP_PRESETS,
+        models: NVIDIA_MODELS,
+        purpose_gaps: &[],
+        lifecycle_state: "active",
+    },
+    ProviderSeed {
         kind: "litellm",
         display_name: "LiteLLM",
         api_style: "openai_compatible",
@@ -1915,6 +2326,31 @@ async fn upsert_model(
     let mut metadata = serde_json::json!({"observedInputModalities": row.model.observed_input_modalities, "seedSource": SEED_SOURCE_CLEAN_V1});
     if let Some(dimensions) = row.model.embedding_dimensions {
         metadata["dimensions"] = serde_json::json!(dimensions);
+    }
+    if let Some(runtime_kind) = row.model.runtime_kind {
+        metadata["runtimeKind"] = serde_json::json!(runtime_kind);
+    }
+    if let Some(mode) = row.model.embedding_input_type_mode {
+        metadata["embeddingInputTypeMode"] = serde_json::json!(mode);
+    }
+    let mut embedding_defaults = serde_json::Map::new();
+    if let Some(default_dims) = row.model.default_embedding_dimensions {
+        embedding_defaults.insert("dimensions".to_string(), serde_json::json!(default_dims));
+    }
+    if let Some(default_truncate) = row.model.default_embedding_truncate {
+        embedding_defaults.insert("truncate".to_string(), serde_json::json!(default_truncate));
+    }
+    if !embedding_defaults.is_empty() {
+        metadata["embeddingRequestDefaults"] = serde_json::Value::Object(embedding_defaults);
+    }
+    if let Some(evidence) = row.model.reasoning_none_evidence {
+        metadata["reasoningCapability"] = serde_json::json!({
+            "confirmed": {
+                "mode": "none",
+                "wire": "reasoning_effort_none",
+                "evidence": evidence
+            }
+        });
     }
     let pricing = row.model.pricing;
     let long_context = pricing.long_context;
@@ -2078,16 +2514,36 @@ fn decision_profile(profile: DecisionProfileSeed) -> serde_json::Value {
     serde_json::json!({"runtime": {"kind": profile.runtime_kind, "authScheme": "bearer", "tokenLimitParameter": "max_tokens", "structuredOutput": "unsupported", "chatPath": profile.chat_path, "embeddingsPath": null, "modelsPath": profile.models_path, "scoreCriteria": profile.score_criteria}, "credentials": {"apiKeyRequired": true, "baseUrlRequired": false, "baseUrlMode": "fixed", "validationMode": "model_list"}, "baseUrl": {"allowOverride": false, "requireHttps": true, "allowPrivateNetwork": false, "trimSuffixes": []}, "modelDiscovery": {"mode": "credential", "paths": [{"capabilityKind": "decision", "path": profile.models_path}], "listedPricingCurrency": null}, "capabilities": {"chat": "unsupported", "embeddings": "unsupported", "vision": "unsupported", "streaming": "unsupported", "tools": "unsupported", "modelDiscovery": "supported", "decision": "supported"}, "uiHints": {"credentialFields": ["api_key"], "baseUrlEditable": false}, "serviceTierMultipliers": {}})
 }
 
+fn openai_model_paths(profile: OpenAiProfileSeed) -> serde_json::Value {
+    if !profile.model_discovery {
+        return serde_json::json!([]);
+    }
+    let mut paths = vec![serde_json::json!({"capabilityKind": "chat", "path": "/models"})];
+    if profile.embedding_discovery {
+        paths.push(serde_json::json!({"capabilityKind": "embedding", "path": "/models"}));
+    }
+    if profile.decision_support {
+        paths.push(serde_json::json!({"capabilityKind": "decision", "path": "/models"}));
+    }
+    serde_json::Value::Array(paths)
+}
+
+fn openai_runtime_extras(profile: OpenAiProfileSeed) -> serde_json::Value {
+    let mut runtime = serde_json::Map::new();
+    if let Some(decision_path) = profile.decision_path {
+        runtime.insert("decisionPath".to_string(), serde_json::json!(decision_path));
+    }
+    if !profile.score_criteria.is_empty() {
+        runtime.insert("scoreCriteria".to_string(), serde_json::json!(profile.score_criteria));
+    }
+    if let Some(protocol) = profile.tool_protocol {
+        runtime.insert("toolProtocol".to_string(), serde_json::json!(protocol));
+    }
+    serde_json::Value::Object(runtime)
+}
+
 fn openai_profile(profile: OpenAiProfileSeed) -> serde_json::Value {
-    let model_paths = if profile.model_discovery {
-        let mut paths = vec![serde_json::json!({"capabilityKind": "chat", "path": "/models"})];
-        if profile.embedding_discovery {
-            paths.push(serde_json::json!({"capabilityKind": "embedding", "path": "/models"}));
-        }
-        serde_json::Value::Array(paths)
-    } else {
-        serde_json::json!([])
-    };
+    let model_paths = openai_model_paths(profile);
     let service_tier_multipliers = profile
         .service_tier_multipliers
         .iter()
@@ -2095,9 +2551,11 @@ fn openai_profile(profile: OpenAiProfileSeed) -> serde_json::Value {
             ((*tier).to_string(), serde_json::Value::String((*multiplier).to_string()))
         })
         .collect::<serde_json::Map<String, serde_json::Value>>();
-    let mut result = serde_json::json!({"runtime": {"kind": "openai_compatible", "authScheme": "bearer", "tokenLimitParameter": profile.token_limit_parameter, "structuredOutput": profile.structured_output, "chatPath": "/chat/completions", "embeddingsPath": "/embeddings", "modelsPath": profile.model_discovery.then_some("/models")}, "credentials": {"apiKeyRequired": profile.api_key_required, "baseUrlRequired": !profile.base_url_mode.is_fixed(), "baseUrlMode": profile.base_url_mode.as_str(), "validationMode": if profile.validate_credentials_on_save { "model_list" } else { "none" }}, "baseUrl": {"allowOverride": !profile.base_url_mode.is_fixed(), "requireHttps": !profile.allow_private_network, "allowPrivateNetwork": profile.allow_private_network, "trimSuffixes": ["/v1/chat/completions", "/chat/completions", "/v1/models", "/models"]}, "modelDiscovery": {"mode": if profile.model_discovery { "credential" } else { "unsupported" }, "paths": model_paths, "listedPricingCurrency": profile.listed_pricing_currency}, "capabilities": {"chat": "supported", "embeddings": if profile.embedding_discovery { "supported" } else { "unknown" }, "vision": if profile.native_capabilities { "supported" } else { "unknown" }, "streaming": "unknown", "tools": if profile.native_capabilities { "supported" } else { "unknown" }, "modelDiscovery": if profile.model_discovery { "supported" } else { "unsupported" }, "flexTier": if profile.flex_tier { "supported" } else { "unsupported" }}, "uiHints": {"credentialFields": if profile.api_key_required { serde_json::json!(["api_key"]) } else { serde_json::json!([]) }, "baseUrlEditable": !profile.base_url_mode.is_fixed()}, "requestPolicy": {"sampling": profile.sampling, "reasoning": profile.reasoning, "toolChoice": profile.tool_choice, "syntheticToolHistory": profile.synthetic_tool_history}, "serviceTierMultipliers": service_tier_multipliers});
-    if let Some(protocol) = profile.tool_protocol {
-        result["runtime"]["toolProtocol"] = serde_json::json!(protocol);
+    let mut result = serde_json::json!({"runtime": {"kind": "openai_compatible", "authScheme": "bearer", "tokenLimitParameter": profile.token_limit_parameter, "structuredOutput": profile.structured_output, "chatPath": "/chat/completions", "embeddingsPath": "/embeddings", "modelsPath": profile.model_discovery.then_some("/models")}, "credentials": {"apiKeyRequired": profile.api_key_required, "baseUrlRequired": !profile.base_url_mode.is_fixed(), "baseUrlMode": profile.base_url_mode.as_str(), "validationMode": if profile.validate_credentials_on_save { "model_list" } else { "none" }}, "baseUrl": {"allowOverride": !profile.base_url_mode.is_fixed(), "requireHttps": !profile.allow_private_network, "allowPrivateNetwork": profile.allow_private_network, "trimSuffixes": ["/v1/chat/completions", "/chat/completions", "/v1/models", "/models"]}, "modelDiscovery": {"mode": if profile.model_discovery { "credential" } else { "unsupported" }, "paths": model_paths, "listedPricingCurrency": profile.listed_pricing_currency}, "capabilities": {"chat": "supported", "embeddings": if profile.embedding_discovery { "supported" } else { "unknown" }, "vision": if profile.native_capabilities { "supported" } else { "unknown" }, "streaming": "unknown", "tools": if profile.native_capabilities { "supported" } else { "unknown" }, "modelDiscovery": if profile.model_discovery { "supported" } else { "unsupported" }, "decision": if profile.decision_support { "supported" } else { "unsupported" }, "flexTier": if profile.flex_tier { "supported" } else { "unsupported" }}, "uiHints": {"credentialFields": if profile.api_key_required { serde_json::json!(["api_key"]) } else { serde_json::json!([]) }, "baseUrlEditable": !profile.base_url_mode.is_fixed()}, "requestPolicy": {"sampling": profile.sampling, "reasoning": profile.reasoning, "toolChoice": profile.tool_choice, "syntheticToolHistory": profile.synthetic_tool_history}, "serviceTierMultipliers": service_tier_multipliers});
+    if let Some(extensions) = openai_runtime_extras(profile).as_object() {
+        for (key, value) in extensions {
+            result["runtime"][key.as_str()] = value.clone();
+        }
     }
     if let Some(multipliers) = profile.catalog_cache_write_multipliers {
         result["catalogCacheWriteMultipliers"] = serde_json::json!(multipliers);
@@ -2272,7 +2730,7 @@ mod tests {
 
         assert_eq!(
             disabling,
-            ["openai", "deepseek"],
+            ["openai", "deepseek", "nvidia"],
             "only the provider whose endpoint verified the reasoning_effort control may disable hidden reasoning"
         );
 
@@ -2298,6 +2756,7 @@ mod tests {
                         | "gptunnel"
                         | "ollama"
                         | "qwen"
+                        | "nvidia"
                         | "litellm"
                 )
             })
@@ -2323,6 +2782,7 @@ mod tests {
                 ("gptunnel", "prompt_only_json_object".to_string()),
                 ("ollama", "prompt_only_json_object".to_string()),
                 ("qwen", "prompt_only_json_object".to_string()),
+                ("nvidia", "json_schema".to_string()),
                 ("litellm", "prompt_only_json_object".to_string()),
             ]
         );
@@ -3124,7 +3584,8 @@ mod tests {
             (haiku.context_window, haiku.max_output_tokens),
             (Some(1_000_000), Some(128_000))
         );
-        let haiku_tier = haiku.pricing.long_context.expect("haiku-5-5 has a 100K long-context tier");
+        let haiku_tier =
+            haiku.pricing.long_context.expect("haiku-5-5 has a 100K long-context tier");
         assert_eq!(haiku_tier.threshold_tokens, 100_000);
         assert_eq!(
             (haiku_tier.input, haiku_tier.cached_input, haiku_tier.output),
@@ -3417,6 +3878,77 @@ mod tests {
             seed_uuid(&["ironrag", "anthropic", "provider"]),
             seed_uuid(&["ironrag", "anthropic", "provider"])
         );
+    }
+
+    #[test]
+    fn nvidia_provider_seeds_multimodal_asymmetric_embedding_and_systemone_models() {
+        let nvidia = provider_seed("nvidia").expect("NVIDIA provider seed must exist");
+        assert_nvidia_provider_profile(nvidia);
+        assert_nvidia_embedding_seeds(nvidia);
+        assert_nvidia_decision_seeds(nvidia);
+        let litellm = provider_seed("litellm").expect("LiteLLM provider seed must exist");
+        assert_litellm_decision_profile(litellm);
+    }
+
+    fn assert_nvidia_provider_profile(nvidia: &ProviderSeed) {
+        let profile = provider_profile(nvidia);
+        assert_eq!(nvidia.default_base_url, Some("https://integrate.api.nvidia.com/v1"));
+        assert_eq!(profile["capabilities"]["chat"], "supported");
+        assert_eq!(profile["capabilities"]["embeddings"], "supported");
+        assert_eq!(profile["capabilities"]["vision"], "supported");
+        assert_eq!(profile["capabilities"]["tools"], "supported");
+        assert_eq!(profile["capabilities"]["decision"], "supported");
+        assert_eq!(profile["runtime"]["decisionPath"], "/systemone");
+        assert_eq!(profile["requestPolicy"]["reasoning"], "disable_with_none");
+    }
+
+    fn assert_nvidia_embedding_seeds(nvidia: &ProviderSeed) {
+        let embed_1b = nvidia
+            .models
+            .iter()
+            .find(|model| model.model_name == "nvidia/nemotron-3.5-embed-1b")
+            .expect("nemotron-3.5-embed-1b seed");
+        assert_eq!(embed_1b.embedding_dimensions, Some(2048));
+        assert_eq!(embed_1b.embedding_input_type_mode, Some("asymmetric_passage_query"));
+        assert_eq!(embed_1b.default_embedding_truncate, Some("END"));
+
+        let embed_8b = nvidia
+            .models
+            .iter()
+            .find(|model| model.model_name == "nvidia/nemotron-3.5-embed-8b")
+            .expect("nemotron-3.5-embed-8b seed");
+        assert_eq!(embed_8b.embedding_dimensions, Some(3072));
+        assert_eq!(embed_8b.default_embedding_dimensions, Some(3072));
+        assert_eq!(embed_8b.embedding_input_type_mode, Some("asymmetric_passage_query"));
+
+        let arctic = nvidia
+            .models
+            .iter()
+            .find(|model| model.model_name == "snowflake/arctic-embed-l")
+            .expect("arctic-embed-l seed");
+        assert_eq!(arctic.embedding_dimensions, Some(1024));
+        assert_eq!(arctic.embedding_input_type_mode, Some("asymmetric_passage_query"));
+    }
+
+    fn assert_nvidia_decision_seeds(nvidia: &ProviderSeed) {
+        for decision_id in ["nvidia/nemotron-3.5-decision-8b", "perplexity-ai/pplx-decider-v1.3"] {
+            let model = nvidia
+                .models
+                .iter()
+                .find(|entry| entry.model_name == decision_id)
+                .unwrap_or_else(|| panic!("{decision_id} must be seeded"));
+            assert_eq!(model.runtime_kind, Some("typesafe_system_one"));
+            assert_eq!(
+                model.binding_purposes.iter().map(|purpose| purpose.as_str()).collect::<Vec<_>>(),
+                ["graph_entity_type", "query_rerank"]
+            );
+        }
+    }
+
+    fn assert_litellm_decision_profile(litellm: &ProviderSeed) {
+        let litellm_profile = provider_profile(litellm);
+        assert_eq!(litellm_profile["capabilities"]["decision"], "supported");
+        assert_eq!(litellm_profile["runtime"]["decisionPath"], "/v1/systemone");
     }
 
     /// TypeSafe Jev (IRG-182) seeds a typed decision provider an operator opts

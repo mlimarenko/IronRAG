@@ -223,6 +223,25 @@ describe('graph preparation and stream', () => {
     )
     expect(vi.getTimerCount()).toBe(0)
   })
+  it('rechecks the receipt when the server closes an obsolete 200 stream', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new TypeError('network error'))
+      },
+    })
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(receipt))
+      .mockResolvedValueOnce(new Response(body))
+      .mockResolvedValueOnce(Response.json({ ...receipt, status: 'superseded' }))
+    await expect(knowledgeApi.getGraphTopology('library-1')).rejects.toMatchObject({
+      status: 'superseded',
+    })
+    expect(fetch.mock.calls[2]?.[0]).toBe(
+      '/v1/knowledge/libraries/library-1/graph/preparations/prep',
+    )
+  })
+
   it.each(['failed', 'expired', 'superseded'])(
     'stops on %s without re-admission',
     async (status) => {

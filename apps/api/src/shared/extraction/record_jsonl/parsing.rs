@@ -1,4 +1,4 @@
-use super::rendering::render_record_stream;
+use super::rendering::{render_record_stream, value_contains_timestamp};
 use super::*;
 
 /// Structural hint that narrows which structured-record parsers may attempt the
@@ -150,12 +150,22 @@ fn parse_toml_records(raw_text: &str) -> Option<Vec<Map<String, Value>>> {
 }
 
 /// Maps a single decoded structured value into zero or more record objects.
-/// An object becomes one record; an array becomes one record per object
-/// element. Any other shape (scalar, array of scalars/mixed) yields `None`,
-/// signalling a non-record payload that must degrade to the text path.
+///
+/// An unambiguous top-level envelope (an object holding exactly one
+/// timestamped array of >=2 record objects, such as chat or session exports)
+/// expands into per-element records preceded by any non-empty envelope
+/// metadata so every entry keeps its own ordinal and `occurred_at`.
+/// Otherwise an object becomes one record and an array becomes one record per
+/// object element. Any other shape (scalar, array of scalars/mixed) yields
+/// `None`, signalling a non-record payload that degrades to the text path.
 fn records_from_value(value: Value) -> Option<Vec<Map<String, Value>>> {
     match value {
-        Value::Object(object) => Some(vec![object]),
+        Value::Object(mut object) => {
+            if let Some(records) = unwrap_timestamped_envelope(&mut object) {
+                return Some(records);
+            }
+            Some(vec![object])
+        }
         Value::Array(items) => {
             if items.is_empty() {
                 return None;
@@ -170,6 +180,62 @@ fn records_from_value(value: Value) -> Option<Vec<Map<String, Value>>> {
             Some(records)
         }
         _ => None,
+    }
+}
+
+fn unwrap_timestamped_envelope(
+    envelope: &mut Map<String, Value>,
+) -> Option<Vec<Map<String, Value>>> {
+    let mut candidate_key: Option<String> = None;
+    for (key, value) in envelope.iter() {
+        let Some(items) = value.as_array() else {
+            continue;
+        };
+        if items.len() < 2 || !items.iter().all(Value::is_object) {
+            continue;
+        }
+        let timestamped_items =
+            items.iter().filter(|item| value_contains_timestamp(item, 0)).count();
+        if timestamped_items < 2 {
+            continue;
+        }
+        if candidate_key.is_some() {
+            // Multiple independent timestamped streams in one root object are
+            // ambiguous; keep the single-record view instead of guessing.
+            return None;
+        }
+        candidate_key = Some(key.clone());
+    }
+    let key = candidate_key?;
+    let Value::Array(items) = envelope.remove(&key)? else {
+        return None;
+    };
+    let mut records = Vec::with_capacity(items.len() + 1);
+    if has_renderable_scalar_content(&Value::Object(envelope.clone()), 0) {
+        records.push(std::mem::take(envelope));
+    }
+    for item in items {
+        if let Value::Object(record) = item {
+            records.push(record);
+        }
+    }
+    (!records.is_empty()).then_some(records)
+}
+
+fn has_renderable_scalar_content(value: &Value, depth: usize) -> bool {
+    if depth > RECORD_JSONL_OBJECT_DEPTH_LIMIT {
+        return false;
+    }
+    match value {
+        Value::String(text) => !text.is_empty(),
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::Array(items) => {
+            items.iter().any(|item| has_renderable_scalar_content(item, depth.saturating_add(1)))
+        }
+        Value::Object(map) => map
+            .values()
+            .any(|nested| has_renderable_scalar_content(nested, depth.saturating_add(1))),
+        Value::Null => false,
     }
 }
 

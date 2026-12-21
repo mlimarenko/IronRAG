@@ -31,7 +31,7 @@ function guestSession(): SessionResolveResponse {
     session: null,
     me: null,
     shellBootstrap: null,
-    bootstrapStatus: { setupRequired: false, ssoAvailable: false },
+    bootstrapStatus: { setupRequired: false, ssoAvailable: false, telemetryEnabled: true },
     message: null,
   }
 }

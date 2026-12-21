@@ -64,7 +64,6 @@ for (const scenario of scenarios) {
       await loadDocumentGrid(page, '/documents', (path) =>
         openMockedApp(page, path, {
           authenticated: true,
-          telemetryConsent: 'denied',
           documents: documentsWith(scenario.rows),
         }),
       )
@@ -145,7 +144,6 @@ test('a duplicate upload waits for an explicit replacement choice', async ({ pag
   await loadDocumentGrid(page, '/documents', (path) =>
     openMockedApp(page, path, {
       authenticated: true,
-      telemetryConsent: 'denied',
       documents: {
         ...documentsWith([existingDocument]),
         upload: {
@@ -194,7 +192,6 @@ for (const { status, code, guidance } of [
     await loadDocumentGrid(page, '/documents', (path) =>
       openMockedApp(page, path, {
         authenticated: true,
-        telemetryConsent: 'denied',
         documents: {
           ...documentsWith([]),
           upload: {

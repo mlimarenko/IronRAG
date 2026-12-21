@@ -62,6 +62,7 @@ pub fn password_verification_attempts() -> usize {
 pub struct BootstrapStatusOutcome {
     pub setup_required: bool,
     pub sso_available: bool,
+    pub telemetry_enabled: bool,
     pub ai_setup: Option<BootstrapAiSetupDescriptor>,
 }
 
@@ -410,7 +411,12 @@ impl IamService {
         } else {
             None
         };
-        Ok(BootstrapStatusOutcome { setup_required, sso_available: state.oidc.is_some(), ai_setup })
+        Ok(BootstrapStatusOutcome {
+            setup_required,
+            sso_available: state.oidc.is_some(),
+            telemetry_enabled: state.settings.telemetry_enabled,
+            ai_setup,
+        })
     }
 
     pub async fn setup_bootstrap_admin(

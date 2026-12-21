@@ -49,6 +49,10 @@ pub struct SystemOneBudget {
 pub struct SystemOneClientConfig {
     /// Base URL of the TypeSafe API; any path prefix is preserved.
     pub base_url: Url,
+    /// Optional provider-relative decision path (defaults to `/v1/systemone`).
+    /// When a base URL already ends with `/v1` and `decision_path` starts with
+    /// `/v1/`, the leading `/v1` is not duplicated.
+    pub decision_path: Option<String>,
     /// Provider credential. Kept in a `Zeroizing` buffer so the long-lived
     /// bearer token is wiped when the client is dropped, matching the crate's
     /// other secret-bearing fields.
@@ -130,7 +134,7 @@ impl SystemOneClient {
             return Err(SystemOneError::Config(SystemOneConfigError::EmptyApiKey));
         }
         let api_key = Zeroizing::new(api_key.to_string());
-        let endpoint = system_one_endpoint_url(&config.base_url);
+        let endpoint = system_one_endpoint_url(&config.base_url, config.decision_path.as_deref());
         let transport = ProviderHttpTransport::try_new(ProviderHttpTransportConfig::llm(
             config.request_timeout,
         ))
@@ -345,9 +349,63 @@ const SYSTEM_ONE_TARGET_CONTEXT: &str = "systemone provider target";
 /// URL policy (scheme, credentials, query, fragment) is enforced in one place by
 /// the shared provider transport's validated target, which runs before every
 /// request, so this is a pure path join rather than a second policy layer.
-fn system_one_endpoint_url(base_url: &Url) -> Url {
+fn system_one_endpoint_url(base_url: &Url, decision_path: Option<&str>) -> Url {
     let mut endpoint = base_url.clone();
     let base_path = endpoint.path().trim_end_matches('/');
-    endpoint.set_path(&format!("{base_path}{SYSTEM_ONE_DECISIONS_PATH}"));
+    let raw_path = decision_path
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or(SYSTEM_ONE_DECISIONS_PATH);
+    let normalized_path =
+        if raw_path.starts_with('/') { raw_path.to_string() } else { format!("/{raw_path}") };
+    let effective_path = if base_path.ends_with("/v1")
+        && let Some(stripped) = normalized_path.strip_prefix("/v1/")
+    {
+        format!("/{stripped}")
+    } else {
+        normalized_path
+    };
+    endpoint.set_path(&format!("{base_path}{effective_path}"));
     endpoint
+}
+
+#[cfg(test)]
+mod endpoint_url_tests {
+    use super::*;
+
+    #[test]
+    fn joins_custom_decision_paths_without_duplicating_v1() {
+        assert_eq!(
+            system_one_endpoint_url(
+                &Url::parse("https://api.typesafe.ai").expect("parse test URL"),
+                None,
+            )
+            .as_str(),
+            "https://api.typesafe.ai/v1/systemone"
+        );
+        assert_eq!(
+            system_one_endpoint_url(
+                &Url::parse("https://integrate.api.nvidia.com/v1").expect("parse test URL"),
+                Some("/systemone"),
+            )
+            .as_str(),
+            "https://integrate.api.nvidia.com/v1/systemone"
+        );
+        assert_eq!(
+            system_one_endpoint_url(
+                &Url::parse("https://llm.eu.piping.space/v1").expect("parse test URL"),
+                Some("/v1/systemone"),
+            )
+            .as_str(),
+            "https://llm.eu.piping.space/v1/systemone"
+        );
+        assert_eq!(
+            system_one_endpoint_url(
+                &Url::parse("https://llm.eu.piping.space").expect("parse test URL"),
+                Some("/v1/systemone"),
+            )
+            .as_str(),
+            "https://llm.eu.piping.space/v1/systemone"
+        );
+    }
 }

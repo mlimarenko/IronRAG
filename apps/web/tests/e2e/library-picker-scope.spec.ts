@@ -75,7 +75,6 @@ for (const theme of ['light', 'dark']) {
       catalogLibraries: [...fillers.slice(0, 99), sharedLibraries[0]!, sharedLibraries[1]!],
       catalogPageDelayMs: 1500,
       catalogWorkspaces: [{ id: workspaceId, name: 'Default Workspace', slug: 'default' }],
-      telemetryConsent: 'denied',
       tokens: [],
     })
     await page.getByRole('button', { name: 'Create token' }).click()
@@ -118,7 +117,6 @@ for (const width of [320, 1440]) {
           authenticated: true,
           catalogLibraries: [...fillers, target],
           libraries: [shellLibrary],
-          telemetryConsent: 'denied',
           webhooks: [subscription('hook-far', 'Far hook', target.id)],
         })
         const grid = page.getByRole('table', { name: 'Webhooks' })
@@ -148,7 +146,6 @@ for (const width of [320, 1440]) {
           authenticated: true,
           catalogLibraries: [shellLibrary],
           libraries: [shellLibrary],
-          telemetryConsent: 'denied',
           webhooks: [subscription('hook-ghost', 'Ghost hook', 'library-ghost')],
         })
         const grid = page.getByRole('table', { name: 'Webhooks' })
@@ -176,7 +173,6 @@ for (const width of [320, 1440]) {
         await openMockedApp(page, '/admin/webhooks', {
           authenticated: true,
           libraries: sharedLibraries,
-          telemetryConsent: 'denied',
           webhooks: [],
         })
         await page.getByRole('button', { name: 'Create webhook' }).click()
@@ -199,7 +195,6 @@ for (const width of [320, 1440]) {
           catalogLibraries: sharedLibraries,
           catalogWorkspaces: [{ id: workspaceId, name: 'Default Workspace', slug: 'default' }],
           libraries: sharedLibraries,
-          telemetryConsent: 'denied',
           tokens: [],
         })
         await page.getByRole('button', { name: 'Create token' }).click()
