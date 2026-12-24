@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.9
+
+### Changed
+
+- Backend release images compile the final five workspace binaries with two
+  Cargo jobs, shortening image builds while keeping the single-job bound for
+  cold dependency compilation.
+
 ## 0.6.8
 
 ### Added

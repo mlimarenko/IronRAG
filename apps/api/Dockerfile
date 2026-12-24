@@ -106,8 +106,8 @@ ENV APP_VERSION=${APP_VERSION}
 
 ARG CACHEBUST=0
 # No `target/` cache mount: the compiled dependencies must reach the image
-# layer, not the job container. CARGO_INCREMENTAL=0 + wild keep the relink of
-# the five binaries cheap once the workspace packages are cleaned.
+# layer, not the job container. Allow two jobs only for the final workspace
+# build; the cold third-party build retains its single-job memory bound.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,id=ironrag-cargo-git,sharing=locked \
     if [ -z "$(printf '%s' "${APP_VERSION}" | tr -d '[:space:]')" ]; then \
@@ -120,7 +120,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sha
     fi \
  && echo "Cache bust: ${CACHEBUST}" \
  && cargo clean --release -p ironrag-backend -p ironrag-contracts \
- && cargo build --locked --release -p ironrag-backend \
+ && cargo build --locked --release --jobs 2 -p ironrag-backend \
       $(if [ -n "${CARGO_FEATURES}" ]; then echo "--features ${CARGO_FEATURES}"; fi) \
       --bin ironrag-backend \
       --bin ironrag-cli \
