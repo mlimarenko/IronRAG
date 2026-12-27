@@ -1,4 +1,3 @@
-use chrono::Utc;
 use ironrag_contracts::assistant::{
     AssistantAnswerDisposition, AssistantChunkReference, AssistantContentSourceAccess,
     AssistantEntityReference, AssistantExecution, AssistantExecutionDetail, AssistantPolicySummary,
@@ -1739,7 +1738,7 @@ fn sample_execution_detail(ids: ExecutionDetailIds) -> AssistantExecutionDetail 
         node_id,
         edge_id,
     } = ids;
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let workspace_id = Uuid::from_u128(11);
     let library_id = Uuid::from_u128(12);
     let conversation_id = Uuid::from_u128(13);

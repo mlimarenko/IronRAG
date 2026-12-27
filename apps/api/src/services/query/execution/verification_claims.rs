@@ -1,5 +1,6 @@
 use std::{borrow::Cow, collections::HashSet};
 
+use super::technical_literals::iso_date_literal;
 use crate::services::query::latest_versions::prefixed_semver_like_literal_at;
 use uuid::Uuid;
 
@@ -32,90 +33,31 @@ impl FormalExactClaim {
     }
 }
 
-pub(super) fn extract_answer_literals(answer: &str) -> (Vec<String>, Vec<String>) {
-    let mut literals = AnswerLiterals::default();
-    let bytes = answer.as_bytes();
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        match answer_literal_at(answer, cursor) {
-            AnswerLiteralAt::Inline(next_cursor, literal) => {
-                literals.push_inline(literal);
-                cursor = next_cursor;
+pub(super) fn extract_answer_literals(mut answer: &str) -> (Vec<String>, Vec<String>) {
+    let mut inline = Vec::new();
+    let mut fenced = Vec::new();
+    let mut seen_inline = HashSet::new();
+    let mut seen_fenced = HashSet::new();
+    while let Some((_, rest)) = answer.split_once('`') {
+        if let Some(after_fence) = rest.strip_prefix("``") {
+            let Some((body, tail)) = after_fence.split_once("```") else { break };
+            // The first line is the optional info string, not evidence.
+            for line in body.lines().skip(1).map(str::trim) {
+                if !line.is_empty() && seen_fenced.insert(line) {
+                    fenced.push(line.to_owned());
+                }
             }
-            AnswerLiteralAt::Fenced(next_cursor, lines) => {
-                literals.extend_fenced(lines);
-                cursor = next_cursor;
+            answer = tail;
+        } else {
+            let Some((literal, tail)) = rest.split_once('`') else { break };
+            let literal = literal.trim();
+            if !literal.is_empty() && seen_inline.insert(literal) {
+                inline.push(literal.to_owned());
             }
-            AnswerLiteralAt::Unterminated => break,
-            AnswerLiteralAt::None => cursor += utf8_char_len(bytes[cursor]),
+            answer = tail;
         }
     }
-
-    literals.into_parts()
-}
-
-#[derive(Default)]
-struct AnswerLiterals {
-    inline: Vec<String>,
-    fenced_lines: Vec<String>,
-    seen_inline: HashSet<String>,
-    seen_fenced: HashSet<String>,
-}
-
-impl AnswerLiterals {
-    fn push_inline(&mut self, literal: String) {
-        if !literal.is_empty() && self.seen_inline.insert(literal.clone()) {
-            self.inline.push(literal);
-        }
-    }
-
-    fn extend_fenced(&mut self, lines: Vec<String>) {
-        for line in lines {
-            if self.seen_fenced.insert(line.clone()) {
-                self.fenced_lines.push(line);
-            }
-        }
-    }
-
-    fn into_parts(self) -> (Vec<String>, Vec<String>) {
-        (self.inline, self.fenced_lines)
-    }
-}
-
-enum AnswerLiteralAt {
-    Inline(usize, String),
-    Fenced(usize, Vec<String>),
-    Unterminated,
-    None,
-}
-
-fn answer_literal_at(answer: &str, cursor: usize) -> AnswerLiteralAt {
-    let bytes = answer.as_bytes();
-    if bytes[cursor..].starts_with(b"```") {
-        return fenced_answer_literal_at(answer, cursor);
-    }
-    if bytes[cursor] == b'`' {
-        return inline_answer_literal_at(answer, cursor);
-    }
-    AnswerLiteralAt::None
-}
-
-fn fenced_answer_literal_at(answer: &str, cursor: usize) -> AnswerLiteralAt {
-    let body_start = cursor + 3;
-    let Some(relative) = find_subslice(&answer.as_bytes()[body_start..], b"```") else {
-        return AnswerLiteralAt::Unterminated;
-    };
-    let body_end = body_start + relative;
-    AnswerLiteralAt::Fenced(body_end + 3, fenced_block_content_lines(&answer[body_start..body_end]))
-}
-
-fn inline_answer_literal_at(answer: &str, cursor: usize) -> AnswerLiteralAt {
-    let literal_start = cursor + 1;
-    let Some(relative) = find_byte(&answer.as_bytes()[literal_start..], b'`') else {
-        return AnswerLiteralAt::Unterminated;
-    };
-    let literal_end = literal_start + relative;
-    AnswerLiteralAt::Inline(literal_end + 1, answer[literal_start..literal_end].trim().to_string())
+    (inline, fenced)
 }
 
 pub(super) fn extract_formal_exact_claims(answer: &str) -> Vec<FormalExactClaim> {
@@ -272,7 +214,7 @@ fn numeric_claim_kind(candidate: &str) -> Option<FormalExactClaimKind> {
     if !is_exact_numeric_literal(candidate) {
         return None;
     }
-    Some(if is_exact_iso_date(candidate) {
+    Some(if iso_date_literal(candidate.as_bytes()).is_some() {
         FormalExactClaimKind::IsoDate
     } else {
         FormalExactClaimKind::Numeric
@@ -299,56 +241,8 @@ fn numeric_literal_starts_at(token: &str, bytes: &[u8], start: usize, ch: char) 
     }
 }
 
-fn has_claim_boundary_after(value: &str, end: usize) -> bool {
-    value[end..].chars().next().is_none_or(|ch| !is_claim_identifier_char(ch))
-}
-
 fn is_claim_identifier_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
-}
-
-fn valid_iso_date_end(value: &str, bytes: &[u8], start: usize) -> Option<usize> {
-    const ISO_DATE_LEN: usize = 10;
-    let end = start.checked_add(ISO_DATE_LEN)?;
-    let date = bytes.get(start..end)?;
-    if date[4] != b'-'
-        || date[7] != b'-'
-        || !date
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
-        || !has_claim_boundary_after(value, end)
-    {
-        return None;
-    }
-
-    let year = decimal_component(&date[0..4]);
-    let month = decimal_component(&date[5..7]);
-    let day = decimal_component(&date[8..10]);
-    is_valid_calendar_date(year, month, day).then_some(end)
-}
-
-fn decimal_component(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0, |value, byte| value * 10 + u32::from(byte - b'0'))
-}
-
-fn is_valid_calendar_date(year: u32, month: u32, day: u32) -> bool {
-    if !(1..=12).contains(&month) {
-        return false;
-    }
-    let leap_year =
-        year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let days_in_month = match month {
-        2 if leap_year => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    (1..=days_in_month).contains(&day)
-}
-
-fn is_exact_iso_date(candidate: &str) -> bool {
-    valid_iso_date_end(candidate, candidate.as_bytes(), 0) == Some(candidate.len())
 }
 
 pub(super) fn is_exact_numeric_literal(candidate: &str) -> bool {
@@ -358,42 +252,6 @@ pub(super) fn is_exact_numeric_literal(candidate: &str) -> bool {
         && candidate.bytes().all(|byte| {
             byte.is_ascii_digit() || matches!(byte, b'.' | b':' | b'/' | b'-' | b'+' | b'%')
         })
-}
-
-fn fenced_block_content_lines(body: &str) -> Vec<String> {
-    let content = if let Some(content) = body.strip_prefix("\r\n") {
-        content
-    } else if let Some(content) = body.strip_prefix('\n') {
-        content
-    } else {
-        body.split_once('\n').map(|(_, content)| content).unwrap_or_default()
-    };
-    content
-        .split('\n')
-        .map(|line| line.trim_end_matches('\r').trim().to_string())
-        .filter(|line| !line.is_empty())
-        .collect()
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|window| window == needle)
-}
-
-fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
-    haystack.iter().position(|byte| *byte == needle)
-}
-
-fn utf8_char_len(first_byte: u8) -> usize {
-    match first_byte {
-        b if b < 0x80 => 1,
-        b if b & 0xE0 == 0xC0 => 2,
-        b if b & 0xF0 == 0xE0 => 3,
-        b if b & 0xF8 == 0xF0 => 4,
-        _ => 1,
-    }
 }
 
 pub(super) fn decoded_verification_text(value: &str) -> Cow<'_, str> {
@@ -545,6 +403,15 @@ mod tests {
     #[test]
     fn exact_claim_extraction_does_not_classify_prose_by_case() {
         assert!(extract_formal_exact_claims("ExampleOwner ALPHA_STATUS BetaNode").is_empty());
+    }
+
+    #[test]
+    fn keeps_distinct_literals_in_source_order_and_ignores_unclosed_fences() {
+        let (inline, fenced) = extract_answer_literals(
+            "📌 `α` `β` `α`\n```text\r\n  α\r\nβ\r\nα\r\n```\n```text\n`γ`",
+        );
+        assert_eq!(inline, ["α", "β"]);
+        assert_eq!(fenced, ["α", "β"]);
     }
 
     #[test]

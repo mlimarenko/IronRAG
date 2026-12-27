@@ -16,8 +16,6 @@ colon separator never collides with content. `parse_external_key`
 inverts the encoding.
 """
 
-from __future__ import annotations
-
 from urllib.parse import quote, unquote
 
 CONNECTOR_NAME = "gitrepos"

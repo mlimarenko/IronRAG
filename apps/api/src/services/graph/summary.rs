@@ -733,7 +733,7 @@ fn classify_summary_confidence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
 
     #[test]
     fn pending_refresh_unions_targets_without_binding_a_generation() {
@@ -818,8 +818,8 @@ mod tests {
             metadata_json: serde_json::json!({}),
             support_count: 3,
             projection_version: 1,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         };
         let fragments = load_summary_fragments(&node.metadata_json, node.summary.as_deref());
         let (summary, status, warning) = build_node_summary(&node, &fragments, &[]);
@@ -844,8 +844,8 @@ mod tests {
             support_count: 1,
             metadata_json: serde_json::json!({}),
             projection_version: 1,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         };
         let fragments = load_summary_fragments(&edge.metadata_json, edge.summary.as_deref());
         let (summary, status, warning) = build_edge_summary(&edge, "Alex", "Sam", &fragments, &[]);

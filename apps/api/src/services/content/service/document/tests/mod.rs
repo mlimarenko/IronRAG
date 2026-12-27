@@ -14,13 +14,13 @@ use crate::{
         },
     },
 };
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use ironrag_contracts::documents::{DocumentReadiness, DocumentStatus};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
 fn list_row(job_queue_state: Option<&str>, mutation_state: Option<&str>) -> ContentDocumentListRow {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let document_id = Uuid::now_v7();
     let revision_id = Uuid::now_v7();
     ContentDocumentListRow {
@@ -91,7 +91,7 @@ fn revision(
     vector_state: &str,
     graph_state: &str,
 ) -> KnowledgeRevisionRow {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let revision_id =
         row.readable_revision_id.or(row.active_revision_id).unwrap_or_else(Uuid::now_v7);
     KnowledgeRevisionRow {
@@ -124,7 +124,7 @@ fn revision(
 }
 
 fn knowledge_document(row: &ContentDocumentListRow) -> KnowledgeDocumentRow {
-    let now = Utc::now();
+    let now = Timestamp::now();
     KnowledgeDocumentRow {
         document_id: row.id,
         workspace_id: row.workspace_id,
@@ -156,7 +156,7 @@ fn enrichment_job_row(job_kind: &str, job_queue_state: &str) -> ContentDocumentL
 }
 
 fn document_summary_with_active_revision(revision_id: Uuid) -> ContentDocumentSummary {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let document_id = Uuid::now_v7();
     ContentDocumentSummary {
         document: ContentDocument {

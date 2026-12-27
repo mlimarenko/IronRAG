@@ -422,7 +422,11 @@ async fn cancel_run_fences_an_already_waiting_page_handoff() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         };
         tokio::try_join!(
-            ingest_repository::request_web_run_cancellation(pool, run_id, chrono::Utc::now()),
+            ingest_repository::request_web_run_cancellation(
+                pool,
+                run_id,
+                ironrag_contracts::Timestamp::now()
+            ),
             race
         )?;
         let canceled: (i64, i64, i64) = sqlx::query_as(

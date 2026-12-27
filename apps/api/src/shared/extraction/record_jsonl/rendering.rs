@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDateTime, Utc};
+use time::{PlainDateTime, UtcDateTime, UtcOffset, macros::format_description};
 
 use super::*;
 
@@ -114,8 +114,8 @@ struct RecordSourceProfile {
     record_count: usize,
     text_record_count: usize,
     key_coverage: BTreeMap<String, usize>,
-    time_start: Option<DateTime<Utc>>,
-    time_end: Option<DateTime<Utc>>,
+    time_start: Option<Timestamp>,
+    time_end: Option<Timestamp>,
 }
 
 impl RecordSourceProfile {
@@ -211,7 +211,7 @@ pub(super) fn render_record_unit(
 }
 
 fn render_record_unit_from_fields(
-    occurred_at: Option<DateTime<Utc>>,
+    occurred_at: Option<Timestamp>,
     record_index: usize,
     fields: &[String],
 ) -> Result<String> {
@@ -251,29 +251,29 @@ pub(super) fn split_record_fields(fields_body: &str) -> Vec<&str> {
 /// (ISO-8601 / SQL) are never overridden by 10-digit numeric identifiers.
 #[derive(Clone, Copy)]
 enum TimestampPrecision {
-    Calendar(DateTime<Utc>),
-    PreciseEpoch(DateTime<Utc>),
-    IntegerSeconds(DateTime<Utc>),
+    Calendar(Timestamp),
+    PreciseEpoch(Timestamp),
+    IntegerSeconds(Timestamp),
 }
 
 /// The profile and unit header use the same earliest timestamp, independent of field names.
 #[derive(Default)]
 struct RecordShape {
-    calendar_occurred_at: Option<DateTime<Utc>>,
-    precise_epoch_occurred_at: Option<DateTime<Utc>>,
-    integer_seconds_occurred_at: Option<DateTime<Utc>>,
+    calendar_occurred_at: Option<Timestamp>,
+    precise_epoch_occurred_at: Option<Timestamp>,
+    integer_seconds_occurred_at: Option<Timestamp>,
     has_free_text: bool,
 }
 
 impl RecordShape {
-    fn occurred_at(&self) -> Option<DateTime<Utc>> {
+    fn occurred_at(&self) -> Option<Timestamp> {
         self.calendar_occurred_at
             .or(self.precise_epoch_occurred_at)
             .or(self.integer_seconds_occurred_at)
     }
 
     fn record_timestamp(&mut self, parsed: TimestampPrecision) {
-        let update_min = |slot: &mut Option<DateTime<Utc>>, ts: DateTime<Utc>| {
+        let update_min = |slot: &mut Option<Timestamp>, ts: Timestamp| {
             *slot = Some(slot.map_or(ts, |current| current.min(ts)));
         };
         match parsed {
@@ -337,7 +337,7 @@ fn parse_scalar_timestamp_with_tier(value: &Value) -> Option<TimestampPrecision>
 
 /// Parses an RFC3339, naive ISO-8601, SQL datetime, or subsecond/millisecond
 /// epoch string. Key-agnostic: only value shape decides.
-pub(super) fn parse_value_timestamp_string(value: &str) -> Option<DateTime<Utc>> {
+pub(super) fn parse_value_timestamp_string(value: &str) -> Option<Timestamp> {
     let trimmed = value.trim();
     if trimmed.len() < 10 {
         return None;
@@ -352,26 +352,39 @@ pub(super) fn parse_value_timestamp_string(value: &str) -> Option<DateTime<Utc>>
     }
 }
 
-fn parse_calendar_timestamp_string(trimmed: &str) -> Option<DateTime<Utc>> {
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(parsed.with_timezone(&Utc));
+fn parse_calendar_timestamp_string(trimmed: &str) -> Option<Timestamp> {
+    if let Ok(parsed) = trimmed.parse::<Timestamp>() {
+        return Some(parsed);
     }
-    for fmt in [
-        "%Y-%m-%d %H:%M:%S%.f%:z",
-        "%Y-%m-%d %H:%M:%S%.f%#z",
-        "%Y-%m-%dT%H:%M:%S%.f%#z",
-        "%Y-%m-%d %H:%M:%S%.fZ",
-    ] {
-        if let Ok(parsed) = DateTime::parse_from_str(trimmed, fmt) {
-            return Some(parsed.with_timezone(&Utc));
-        }
+    // Imported SQL and ISO timestamps may omit leading zeros or the zone.
+    if trimmed.as_bytes().get(4) != Some(&b'-') {
+        return None;
     }
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
-        if let Ok(parsed) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Some(parsed.and_utc());
-        }
+    let separator = trimmed.find(['T', ' '])?;
+    let zone_start = trimmed[separator..]
+        .find(['+', '-', 'Z', 'z'])
+        .map_or(trimmed.len(), |pos| separator + pos);
+    let (local, zone) = trimmed.split_at(zone_start);
+    let date_time = PlainDateTime::parse(
+        local,
+        format_description!(
+            "[year]-[month padding:none]-[day padding:none][first [T] [ ]][hour padding:none]:[minute padding:none]:[second padding:none][optional [.[subsecond]]]"
+        ),
+    ).ok()?;
+    let offset = match zone {
+        "" | "Z" | "z" => UtcOffset::UTC,
+        _ => UtcOffset::parse(
+            zone,
+            format_description!(
+                "[offset_hour sign:mandatory][optional [[optional [:]][offset_minute]]]"
+            ),
+        )
+        .ok()?,
+    };
+    if offset.whole_hours().unsigned_abs() >= 24 {
+        return None;
     }
-    None
+    date_time.assume_offset(offset).checked_to_utc().map(Timestamp::from)
 }
 
 fn parse_epoch_timestamp_string(trimmed: &str) -> Option<TimestampPrecision> {
@@ -383,13 +396,14 @@ fn parse_epoch_timestamp_string(trimmed: &str) -> Option<TimestampPrecision> {
         {
             let seconds = whole.parse::<i64>().ok()?;
             if (SANE_EPOCH_SECONDS_START..=SANE_EPOCH_SECONDS_END).contains(&seconds) {
-                let mut padded = frac.chars().take(9).collect::<String>();
-                while padded.len() < 9 {
-                    padded.push('0');
-                }
-                let nanos = padded.parse::<u32>().ok()?;
-                return DateTime::from_timestamp(seconds, nanos)
-                    .map(TimestampPrecision::PreciseEpoch);
+                let digits = &frac[..frac.len().min(9)];
+                let nanos = digits.parse::<u32>().ok()? * 10_u32.pow(9 - digits.len() as u32);
+                return UtcDateTime::from_unix_timestamp_nanos(
+                    i128::from(seconds) * 1_000_000_000 + i128::from(nanos),
+                )
+                .ok()
+                .map(Timestamp::from)
+                .map(TimestampPrecision::PreciseEpoch);
             }
         }
         return None;
@@ -402,7 +416,7 @@ fn parse_epoch_timestamp_string(trimmed: &str) -> Option<TimestampPrecision> {
             let seconds = trimmed.parse::<i64>().ok()?;
             (SANE_EPOCH_SECONDS_START..=SANE_EPOCH_SECONDS_END)
                 .contains(&seconds)
-                .then(|| DateTime::from_timestamp(seconds, 0))
+                .then(|| UtcDateTime::from_unix_timestamp(seconds).ok().map(Timestamp::from))
                 .flatten()
                 .map(TimestampPrecision::IntegerSeconds)
         }
@@ -410,7 +424,11 @@ fn parse_epoch_timestamp_string(trimmed: &str) -> Option<TimestampPrecision> {
             let millis = trimmed.parse::<i64>().ok()?;
             (SANE_EPOCH_MILLIS_START..=SANE_EPOCH_MILLIS_END)
                 .contains(&millis)
-                .then(|| DateTime::from_timestamp_millis(millis))
+                .then(|| {
+                    UtcDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+                        .ok()
+                        .map(Timestamp::from)
+                })
                 .flatten()
                 .map(TimestampPrecision::PreciseEpoch)
         }
@@ -426,10 +444,16 @@ fn parse_value_timestamp_epoch_with_tier(
     if let Some(int_val) = number.as_i64() {
         return match int_val {
             seconds @ SANE_EPOCH_SECONDS_START..=SANE_EPOCH_SECONDS_END => {
-                DateTime::from_timestamp(seconds, 0).map(TimestampPrecision::IntegerSeconds)
+                UtcDateTime::from_unix_timestamp(seconds)
+                    .ok()
+                    .map(Timestamp::from)
+                    .map(TimestampPrecision::IntegerSeconds)
             }
             millis @ SANE_EPOCH_MILLIS_START..=SANE_EPOCH_MILLIS_END => {
-                DateTime::from_timestamp_millis(millis).map(TimestampPrecision::PreciseEpoch)
+                UtcDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+                    .ok()
+                    .map(Timestamp::from)
+                    .map(TimestampPrecision::PreciseEpoch)
             }
             _ => None,
         };

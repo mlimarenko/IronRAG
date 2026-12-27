@@ -30,7 +30,8 @@ fn operator_audit_query_never_selects_secret_bearing_columns() {
 
 #[test]
 fn operator_audit_builds_sargable_keyset_predicates() {
-    let cursor = WebhookLifecycleOutboxAuditCursor { created_at: Utc::now(), id: Uuid::now_v7() };
+    let cursor =
+        WebhookLifecycleOutboxAuditCursor { created_at: Timestamp::now(), id: Uuid::now_v7() };
     let query = build_webhook_lifecycle_outbox_audit_query(
         Some(WebhookLifecycleOutboxDispatchState::DeadLetter),
         Some(Uuid::now_v7()),
@@ -441,7 +442,7 @@ async fn lifecycle_outbox_lease_renewal_uses_db_clock_and_token_fencing() -> Res
         let first = lease_webhook_lifecycle_outbox_batch(
             &postgres,
             "heartbeat-owner-one",
-            chrono::Duration::seconds(2),
+            time::SignedDuration::seconds(2),
             1,
         )
         .await?;
@@ -451,7 +452,7 @@ async fn lifecycle_outbox_lease_renewal_uses_db_clock_and_token_fencing() -> Res
                 &postgres,
                 outbox_id,
                 first.lease_token,
-                chrono::Duration::seconds(120),
+                time::SignedDuration::seconds(120),
             )
             .await?
         );
@@ -475,7 +476,7 @@ async fn lifecycle_outbox_lease_renewal_uses_db_clock_and_token_fencing() -> Res
         let replacement = lease_webhook_lifecycle_outbox_batch(
             &postgres,
             "heartbeat-owner-two",
-            chrono::Duration::seconds(120),
+            time::SignedDuration::seconds(120),
             1,
         )
         .await?;
@@ -486,7 +487,7 @@ async fn lifecycle_outbox_lease_renewal_uses_db_clock_and_token_fencing() -> Res
                 &postgres,
                 outbox_id,
                 first.lease_token,
-                chrono::Duration::seconds(120),
+                time::SignedDuration::seconds(120),
             )
             .await?,
             "stale owner must not renew the replacement token",
@@ -496,7 +497,7 @@ async fn lifecycle_outbox_lease_renewal_uses_db_clock_and_token_fencing() -> Res
                 &postgres,
                 outbox_id,
                 replacement.lease_token,
-                chrono::Duration::seconds(120),
+                time::SignedDuration::seconds(120),
             )
             .await?
         );
@@ -538,8 +539,8 @@ async fn retried_revision_ready_transition_reuses_the_persisted_event() -> Resul
     });
     // An interrupted attempt already reported the revision as ready; the retry
     // that finishes the same revision reports a later transition time.
-    let first_occurred_at = Utc::now();
-    let retried_occurred_at = first_occurred_at + chrono::TimeDelta::minutes(12);
+    let first_occurred_at = Timestamp::now();
+    let retried_occurred_at = first_occurred_at + time::SignedDuration::minutes(12);
 
     let test_result = async {
         sqlx::query(

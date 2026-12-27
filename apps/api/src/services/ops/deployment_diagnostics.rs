@@ -6,7 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::Row;
 use tokio::sync::{Mutex, RwLock};
@@ -74,7 +73,7 @@ pub struct WorkerRuntimeState {
 pub struct WorkerRuntimeSnapshot {
     pub status: &'static str,
     pub message: Option<String>,
-    pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub last_heartbeat_at: Option<ironrag_contracts::Timestamp>,
 }
 
 impl Default for WorkerRuntimeSnapshot {
@@ -88,26 +87,26 @@ impl WorkerRuntimeState {
         let mut snapshot = self.snapshot.write().await;
         snapshot.status = WORKER_STATUS_IDLE;
         snapshot.message = None;
-        snapshot.last_heartbeat_at = Some(Utc::now());
+        snapshot.last_heartbeat_at = Some(ironrag_contracts::Timestamp::now());
     }
 
     pub async fn mark_active(&self, message: impl Into<String>) {
         let mut snapshot = self.snapshot.write().await;
         snapshot.status = WORKER_STATUS_ACTIVE;
         snapshot.message = Some(message.into());
-        snapshot.last_heartbeat_at = Some(Utc::now());
+        snapshot.last_heartbeat_at = Some(ironrag_contracts::Timestamp::now());
     }
 
     pub async fn mark_error(&self, message: impl Into<String>) {
         let mut snapshot = self.snapshot.write().await;
         snapshot.status = WORKER_STATUS_ERROR;
         snapshot.message = Some(message.into());
-        snapshot.last_heartbeat_at = Some(Utc::now());
+        snapshot.last_heartbeat_at = Some(ironrag_contracts::Timestamp::now());
     }
 
     pub async fn touch(&self) {
         let mut snapshot = self.snapshot.write().await;
-        snapshot.last_heartbeat_at = Some(Utc::now());
+        snapshot.last_heartbeat_at = Some(ironrag_contracts::Timestamp::now());
     }
 
     pub async fn is_idle(&self) -> bool {
@@ -339,7 +338,7 @@ impl DeploymentDiagnosticsService {
                 storage,
                 topology,
                 message: readiness.message,
-                checked_at: Utc::now().to_rfc3339(),
+                checked_at: ironrag_contracts::Timestamp::now().to_rfc3339(),
             },
         )
     }

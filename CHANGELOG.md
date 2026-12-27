@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.6.10
+
+### Fixed
+
+- XLSX imports now read worksheet ranges and report a warning if a named
+  table has damaged metadata. Previously the import could panic.
+- Streaming answers now accept a frame exactly at the size limit even when
+  its terminating blank line arrives in separate network chunks.
+- BookStack and GitRepos now detect file types from filenames rather than
+  interpreting them as URLs.
+- Closing the AI setup wizard returns keyboard focus to its launch button.
+
+### Performance
+
+- IronRAG sends and reads embeddings in pgvector's binary format instead of
+  formatting and parsing each coordinate as text. Primary chunk searches
+  configure HNSW and the query plan in one database round trip.
+- The web client decodes complete graph frames directly from the incoming
+  bytes. Only frames split across chunks need a separate buffer.
+- The streaming client scans each chunk once, keeps incomplete frames and
+  borrows single-line payloads for both chat and tool calls.
+- Spreadsheet imports move cell text into rows instead of cloning whole
+  tables. PDF page selection no longer builds repeated page maps.
+- Graph extraction reads only the words needed to match an acronym
+  instead of copying and tokenizing the entire preceding passage.
+- Listing connectors no longer imports any vendor clients. Starting a
+  connector loads only the selected source.
+- Connectors validate typed responses directly from JSON bytes, reuse the
+  same request body on retries and check webhook access before reading the body.
+
+### Changed
+
+- Connector images now use Python 3.15.3 and uv 0.14.0, with FastAPI
+  0.168.5, Starlette 1.11.2, HTTPX 0.29.0 and Pydantic 2.14.4. Running
+  connectors from source requires Python 3.15 or later.
+- Backend builds now require Rust 1.101. Updated Tokio to 1.55, Calamine
+  to 0.41, lopdf to 0.48 and the PHP, C# and Scala parsers. The backend
+  image builds on Debian Trixie with Wild 0.11 and ships SQLite 3.55.
+- Updated the web client to React 19.3.1, React Router 7.18.8, Vite 8.4.6
+  and npm 12.2.3. Removed unused components and obsolete translation keys.
+- The optional CPU reranking benchmark uses Python 3.15, PyTorch 2.16.0
+  and Transformers 5.27.1.
+- Compose and Helm now use pgvector 1.0.0 on PostgreSQL 19, Redis 8.12.2
+  and S4Core `v1.4.1-post-auth-fix`. For existing databases, follow the
+  [pgvector upgrade steps](https://github.com/mlimarenko/IronRAG/blob/v0.6.10/docs/en/INSTALL.md#upgrade-bundled-postgresql-to-19)
+  after upgrading the database image.
+- For asynchronous index reads, tune `effective_io_concurrency` on bundled
+  PostgreSQL through Compose or Helm. The server default applies unless set.
+
 ## 0.6.9
 
 ### Changed

@@ -104,7 +104,7 @@ type SpanFetchResult =
  * jump and any other cursor walk share it, so a jump cannot carry a different
  * sort, filter or snapshot than the page it started from.
  */
-export function buildDocumentListParams({
+function buildDocumentListParams({
   cursor,
   pageSize,
   sortValue,

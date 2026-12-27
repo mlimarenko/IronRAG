@@ -1,4 +1,4 @@
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -28,7 +28,7 @@ fn total_subscription_quota_has_a_narrow_typed_classifier() {
 
 #[test]
 fn management_projection_debug_redacts_remote_urls_and_errors() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let subscription = WebhookSubscriptionViewRow {
         id: Uuid::now_v7(),
         workspace_id: Uuid::now_v7(),
@@ -69,7 +69,7 @@ fn delivery_attempt_debug_redacts_remote_and_payload_content() {
     let secret_response = "synthetic-response-secret";
     let secret_error = "synthetic-error-secret";
     let lease_token = Uuid::now_v7();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let row = WebhookDeliveryAttemptRow {
         id: Uuid::now_v7(),
         subscription_id: Uuid::now_v7(),

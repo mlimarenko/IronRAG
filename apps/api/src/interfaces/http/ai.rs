@@ -162,7 +162,7 @@ pub struct UpdateAiAccountRequest {
     pub base_url: Option<String>,
     pub credential_state: String,
     /// Optimistic-concurrency fence from the latest account detail response.
-    pub expected_updated_at: chrono::DateTime<chrono::Utc>,
+    pub expected_updated_at: ironrag_contracts::Timestamp,
 }
 
 impl Drop for UpdateAiAccountRequest {
@@ -289,8 +289,8 @@ pub struct AiAccountResponse {
     pub base_url: Option<String>,
     pub api_key_summary: String,
     pub credential_state: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
+    pub updated_at: ironrag_contracts::Timestamp,
 }
 
 crate::ai_binding_type! {
@@ -305,7 +305,7 @@ pub struct BindingValidationResponse {
     pub id: Uuid,
     pub binding_id: Uuid,
     pub validation_state: String,
-    pub checked_at: chrono::DateTime<chrono::Utc>,
+    pub checked_at: ironrag_contracts::Timestamp,
     pub failure_code: Option<String>,
     pub message: Option<String>,
 }

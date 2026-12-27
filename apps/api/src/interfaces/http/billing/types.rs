@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -83,18 +82,20 @@ pub struct DocumentCostPage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BillingKeysetCursor {
     #[serde(rename = "t")]
-    at: DateTime<Utc>,
+    at: ironrag_contracts::Timestamp,
     #[serde(rename = "i")]
     id: Uuid,
 }
 
-pub(super) fn encode_keyset_cursor(at: DateTime<Utc>, id: Uuid) -> String {
+pub(super) fn encode_keyset_cursor(at: ironrag_contracts::Timestamp, id: Uuid) -> String {
     use base64::Engine;
     let json = serde_json::to_vec(&BillingKeysetCursor { at, id }).unwrap_or_default();
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
 }
 
-pub(super) fn decode_keyset_cursor(token: &str) -> Result<(DateTime<Utc>, Uuid), ApiError> {
+pub(super) fn decode_keyset_cursor(
+    token: &str,
+) -> Result<(ironrag_contracts::Timestamp, Uuid), ApiError> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(token)

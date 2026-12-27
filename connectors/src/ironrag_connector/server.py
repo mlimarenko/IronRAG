@@ -20,8 +20,6 @@ In webhook-only mode, connectors with dependents share a background cleanup
 sweep across deliveries. They do not poll periodically.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hmac
 import json
@@ -183,9 +181,11 @@ async def _run_startup_sync(sync_manager: SyncManager) -> None:
 
 async def _cancel_background_tasks(tasks: tuple[asyncio.Task[None] | None, ...]) -> None:
     for task in tasks:
+        if task is not None:
+            task.cancel()
+    for task in tasks:
         if task is None:
             continue
-        task.cancel()
         with suppress(asyncio.CancelledError):
             await task
 
@@ -350,8 +350,8 @@ def _mount_webhook(
     name = handler.name
 
     async def _webhook(request: Request) -> JSONResponse:
-        body = await request.body()
         _require_admin_bearer(settings, request)
+        body = await request.body()
         if handler.extra_auth is not None:
             handler.extra_auth(request, body)
         await routing_reloader.reload_if_changed()

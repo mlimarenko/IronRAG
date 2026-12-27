@@ -261,7 +261,7 @@ async fn queue_actions_check_response_access_before_mutating_the_job() -> Result
         admit_unattributed_job(&fixture, "graph_refresh").await?;
         let id = admit_unattributed_job(&fixture, "content_mutation").await?;
         let stored = || {
-            sqlx::query_as::<_, (String, i64, chrono::DateTime<chrono::Utc>)>(
+            sqlx::query_as::<_, (String, i64, ironrag_contracts::Timestamp)>(
                 "select queue_state::text, queue_rank, available_at from ingest_job where id = $1",
             )
             .bind(id)

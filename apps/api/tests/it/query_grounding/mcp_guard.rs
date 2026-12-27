@@ -17,13 +17,13 @@ use std::{
     time::Duration,
 };
 
+use ::time::SignedDuration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use axum::{
     Router,
     http::{StatusCode, header},
 };
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use ironrag_contracts::assistant::AssistantExecutionDetail;
 use serde_json::{Value, json};
@@ -851,7 +851,7 @@ struct SourcePin {
 
 async fn seed_search(fixture: &QueryGroundingAppFixture, profile_key: String) -> Result<SourcePin> {
     let (document_id, revision_id) = (Uuid::now_v7(), Uuid::now_v7());
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let block = sample_structured_block_row(StructuredBlockRowSeed {
         workspace_id: fixture.workspace_id,
         library_id: fixture.library_id,
@@ -943,7 +943,7 @@ async fn seed_active_grant(
         provider_id,
         scope_id: Uuid::now_v7(),
         policy_fingerprint: String::new(),
-        cutoff: Utc::now() + ChronoDuration::hours(1),
+        cutoff: ironrag_contracts::Timestamp::now() + SignedDuration::hours(1),
         state: FinancialAdmissionState::Active,
         grant_microusd: 100,
         global_limit: 100,
@@ -1664,7 +1664,7 @@ async fn observe(
     let expires_at =
         offer["expiresAt"].as_str().context("repair offer expiresAt is not a string")?;
     ensure!(
-        DateTime::parse_from_rfc3339(expires_at)? > Utc::now(),
+        expires_at.parse::<ironrag_contracts::Timestamp>()? > ironrag_contracts::Timestamp::now(),
         "repair offer does not outlive the request"
     );
     ensure!(!token.is_empty(), "repair offer token is empty");
@@ -1680,7 +1680,7 @@ async fn observe(
     let root_runtime_id = uuid_from(&primary_structured["runtimeExecutionId"])?;
     assert_eq!(marker_count(pool, root_runtime_id, OFFER_MARKER).await?, 1);
     assert_eq!(marker_count(pool, root_runtime_id, CONSUMED_MARKER).await?, 0);
-    let (surface, parent, completed): (String, Option<Uuid>, Option<DateTime<Utc>>) =
+    let (surface, parent, completed): (String, Option<Uuid>, Option<ironrag_contracts::Timestamp>) =
         sqlx::query_as(
             "select surface_kind::text, parent_execution_id, completed_at \
              from runtime_execution where id=$1",
@@ -2092,7 +2092,7 @@ fn expired_offer(fixture: &QueryGroundingAppFixture, token: &str) -> Result<Stri
     let plaintext = cipher.decrypt(SecretPurpose::McpGroundedRepair, root_id, envelope)?;
     let mut payload: Value = serde_json::from_str(plaintext.expose_secret())?;
     anyhow::ensure!(payload.get("expires_at").is_some(), "missing sealed expiry");
-    payload["expires_at"] = json!(Utc::now() - ChronoDuration::seconds(1));
+    payload["expires_at"] = json!(ironrag_contracts::Timestamp::now() - SignedDuration::seconds(1));
     let expired =
         cipher.encrypt(SecretPurpose::McpGroundedRepair, root_id, &payload.to_string())?;
     Ok(format!("{root}.{}", expired.as_str()))

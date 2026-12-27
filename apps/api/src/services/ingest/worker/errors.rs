@@ -140,7 +140,7 @@ pub(super) struct ContentIngestFailureClassification {
     /// exhausted quota). The worker requeues the job after this delay without
     /// consuming its attempt budget, so a temporary provider outage can never
     /// permanently fail a revision. `None` for every ordinary failure.
-    pub(super) operational_defer: Option<chrono::Duration>,
+    pub(super) operational_defer: Option<time::SignedDuration>,
 }
 
 /// Cooldown applied to a provider rate-limit (HTTP 429) that carried no
@@ -153,11 +153,8 @@ const DEFAULT_PROVIDER_RATE_LIMIT_COOLDOWN: std::time::Duration =
 /// timescale instead of being terminally failed.
 const PROVIDER_QUOTA_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(900);
 
-/// Converts a provider cooldown to the domain's `chrono::Duration` at the one
-/// boundary where the two clocks meet, bounding a value that cannot be
-/// represented exactly (only reachable far beyond any sane cooldown).
-fn operational_defer_to_chrono(delay: std::time::Duration) -> chrono::Duration {
-    chrono::Duration::from_std(delay).unwrap_or_else(|_| chrono::Duration::days(1))
+fn operational_defer_from_std(delay: std::time::Duration) -> time::SignedDuration {
+    time::SignedDuration::try_from(delay).unwrap_or(time::SignedDuration::MAX)
 }
 
 impl ContentIngestFailureClassification {
@@ -188,7 +185,7 @@ pub(super) fn classify_content_ingest_failure(
             failure_class: "provider",
             failure_code: "provider_rate_limited".to_string(),
             failure_disposition: OpsFailureDisposition::RetryExhausted,
-            operational_defer: Some(operational_defer_to_chrono(
+            operational_defer: Some(operational_defer_from_std(
                 rate_limit
                     .retry_after
                     .filter(|delay| !delay.is_zero())
@@ -213,7 +210,7 @@ pub(super) fn classify_content_ingest_failure(
                     OpsFailureDisposition::OperationalTerminal
                 },
                 operational_defer: temporary
-                    .then(|| operational_defer_to_chrono(PROVIDER_QUOTA_COOLDOWN)),
+                    .then(|| operational_defer_from_std(PROVIDER_QUOTA_COOLDOWN)),
             };
         }
         return ContentIngestFailureClassification {
@@ -263,7 +260,7 @@ pub(super) fn classify_content_ingest_failure(
             failure_class: ContentProviderQuotaError::FAILURE_CLASS,
             failure_code: ContentProviderQuotaError::FAILURE_CODE.to_string(),
             failure_disposition: OpsFailureDisposition::RetryExhausted,
-            operational_defer: Some(operational_defer_to_chrono(PROVIDER_QUOTA_COOLDOWN)),
+            operational_defer: Some(operational_defer_from_std(PROVIDER_QUOTA_COOLDOWN)),
         };
     }
     if let Some(failure) = error.downcast_ref::<ProviderFailure>() {
@@ -273,7 +270,7 @@ pub(super) fn classify_content_ingest_failure(
                     failure_class: ContentProviderQuotaError::FAILURE_CLASS,
                     failure_code: "provider_allowance_exhausted".to_string(),
                     failure_disposition: OpsFailureDisposition::RetryExhausted,
-                    operational_defer: Some(operational_defer_to_chrono(PROVIDER_QUOTA_COOLDOWN)),
+                    operational_defer: Some(operational_defer_from_std(PROVIDER_QUOTA_COOLDOWN)),
                 };
             }
             ProviderFailureKind::RequestRejected => {

@@ -156,7 +156,7 @@ pub async fn list_webhook_delivery_attempts_by_subscription(
     subscription_id: Uuid,
     workspace_id: Uuid,
     state_filter: Option<&str>,
-    cursor: Option<(DateTime<Utc>, Uuid)>,
+    cursor: Option<(Timestamp, Uuid)>,
     limit: u32,
 ) -> Result<WebhookDeliveryAttemptViewPage, sqlx::Error> {
     let (cursor_created_at, cursor_id) = cursor.unzip();
@@ -346,7 +346,7 @@ pub(super) async fn find_compatible_linked_delivery_attempt(
     if existing.workspace_id != expected.workspace_id
         || existing.library_id != Some(expected.library_id)
         || existing.event_type != expected.event_type
-        || existing.occurred_at.timestamp_micros() != expected.occurred_at.timestamp_micros()
+        || existing.occurred_at.unix_micros() != expected.occurred_at.unix_micros()
         || existing.payload_json != expected.payload_json
     {
         return Err(sqlx::Error::Protocol(
@@ -450,7 +450,7 @@ pub async fn claim_attempt_for_delivery(
         });
     }
 
-    let current = sqlx::query_as::<_, (String, Option<DateTime<Utc>>)>(
+    let current = sqlx::query_as::<_, (String, Option<Timestamp>)>(
         "select delivery_state::text,
                 case
                     when delivery_state <> 'delivering' then null

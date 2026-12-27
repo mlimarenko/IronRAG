@@ -95,8 +95,8 @@ fn sample_document() -> DocumentRow {
         mutation_kind: None,
         mutation_status: None,
         deleted_at: None,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -109,7 +109,7 @@ fn sample_chunk() -> ChunkRow {
         content: "Provider Alpha supplies embeddings for the annual report graph.".to_string(),
         token_count: None,
         metadata_json: serde_json::json!({}),
-        created_at: chrono::Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 

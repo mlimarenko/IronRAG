@@ -10,6 +10,7 @@ publish = false
 [build-dependencies]
 hex = "0.4"
 sha2 = "0.11.3"
+utoipa-config.workspace = true
 
 [features]
 default = []
@@ -17,7 +18,7 @@ heap-profile = ["dep:dhat"]
 # Explicitly opt-in seams for integration tests that need an in-process
 # loopback transport. Production entry points remain fail-closed even when the
 # feature is enabled.
-# `rsa` signs the in-process mock IdP's ID tokens; production never needs it.
+# Only the mock IdP generates a key for signing test tokens.
 test-support = ["dep:rsa"]
 
 [lints.rust]
@@ -43,10 +44,10 @@ large_futures = "deny"
 
 [dependencies]
 xberg = { version = "1.5.5", default-features = false, features = ["pdf", "office", "excel", "html", "tokio-runtime"] }
-lopdf = { version = "=0.47.0", default-features = false }
+lopdf = { version = "=0.48.0", default-features = false }
 tiff = "=0.11.3"
 axum = { version = "0.8", features = ["macros", "json", "multipart"] }
-chrono.workspace = true
+time.workspace = true
 utoipa.workspace = true
 config = "0.15"
 http = "1"
@@ -63,11 +64,12 @@ opentelemetry-semantic-conventions = { version = "0.33", features = ["semconv_ex
 opentelemetry-appender-tracing = "0.33"
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "migrate", "macros", "rust_decimal"] }
-rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "time", "migrate", "macros", "rust_decimal"] }
+pgvector = { version = "0.4.2", features = ["sqlx"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal", "sync", "net", "time", "io-util", "process"] }
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "sync", "net", "time", "io-util", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.7", features = ["cors", "trace", "fs", "compression-gzip", "compression-br", "compression-zstd"] }
 axum-prometheus = "0.11.0"
@@ -76,27 +78,26 @@ tracing-appender = "0.2"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["fmt", "json", "env-filter"] }
 uuid = { workspace = true, features = ["v4", "v5"] }
-redis = { version = "1.8.4", features = ["tokio-rustls-comp"] }
+redis = { version = "1.8.5", features = ["tokio-rustls-comp"] }
 anyhow = "1.0"
 futures = "0.3"
 http-body-util = "0.1"
-roxmltree = "0.21.2"
+roxmltree = "0.21.3"
 sha2 = "0.11.3"
 hmac = "0.13.0"
 subtle = "2"
 hex = "0.4"
 async-trait = "0.1"
-aws-sdk-s3 = { version = "1.165.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio"] }
+aws-sdk-s3 = { version = "1.167.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio"] }
 rust_decimal.workspace = true
 cookie = "0.18"
 argon2 = "0.6"
-# Use the same workbook reader as Xberg.
-calamine = "0.39.0"
+calamine = "0.41.0"
 # Central-directory metadata only: the workbook guard bounds the declared
 # uncompressed size before calamine decompresses anything. calamine already
 # links the same crate for its own readers, so this adds no new dependency.
-zip = { version = "9.9.0", default-features = false }
-tree-sitter = "0.27.2"
+zip = { version = "9.10.1", default-features = false }
+tree-sitter = "0.27.3"
 # Tier 1: mainstream languages
 tree-sitter-python = "0.25.0"
 tree-sitter-javascript = "0.25.0"
@@ -106,19 +107,18 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-go = "0.25.0"
 tree-sitter-java = "0.23.5"
 tree-sitter-c = "0.24.2"
-tree-sitter-c-sharp = "0.24.0"
+tree-sitter-c-sharp = "0.25.1"
 tree-sitter-ruby = "0.23.1"
-tree-sitter-php = "0.25.2"
+tree-sitter-php = "0.26.0"
 # Tier 2: common in technical docs
 tree-sitter-swift = "0.7.4"
-# tree-sitter-kotlin removed: depends on tree-sitter 0.20, incompatible with 0.25
-tree-sitter-scala = "0.26.14"
+tree-sitter-scala = "0.26.15"
 tree-sitter-yaml = "0.7.2"
 tree-sitter-proto = "0.6"
 # Config parsing (structural, not tree-sitter)
-serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.2.0", default-features = false, features = ["deserialize"] }
 serde-value = "0.7.0"
-toml_edit = { version = "0.25.21", features = ["serde"] }
+toml_edit = { version = "0.25.22", features = ["serde"] }
 async-tar = { version = "0.7.0", default-features = false, features = ["runtime-tokio"] }
 async-compression = { version = "0.4", features = ["gzip", "zstd", "tokio"] }
 base64 = "0.23.1"
@@ -131,13 +131,13 @@ encoding_rs = "0.8.44"
 unicode-normalization = "0.1"
 unicode-segmentation = "1.14"
 url = "2"
-ironrag-contracts = { path = "../../crates/contracts" }
+ironrag-contracts = { path = "../../crates/contracts", features = ["postgres"] }
 clap = { version = "4", features = ["derive"] }
 rand = "0.10.5"
 zeroize = "1.9.2"
 dhat = { version = "0.3", optional = true }
 percent-encoding = "2"
-rsa = { version = "0.9.10", features = ["getrandom"], optional = true }
+rsa = { version = "0.10.0", optional = true }
 openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest", "rustls-tls"] }
 
 # Production memory allocator. The default glibc allocator retains freed
@@ -172,15 +172,16 @@ name = "ironrag-maintenance"
 path = "src/bin/ironrag_maintenance/main.rs"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["test-util"] }
+utoipa-config.workspace = true
+tokio = { version = "1.55.0", features = ["test-util"] }
 # `testing` unlocks `InMemoryMetricExporter`, which the IRG-204 metric-emission
 # tests use to assert exported instrument names, labels and values.
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 tower = { version = "0.5", features = ["util"] }
 yaml-rust2 = "0.13.2"
-zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 insta = { version = "1.49.0", features = ["json"] }
-rsa = { version = "0.9.10", features = ["getrandom"] }
+rsa = "0.10.0"
 # Ephemeral self-signed certificate for the dedicated issue-sender TLS fixture
 # only; the runtime sender keeps the product rustls stack.
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }

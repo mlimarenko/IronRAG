@@ -16,7 +16,7 @@ fn capture_completion(
         .with_target(false)
         .with_writer(sink)
         .finish();
-    let epoch = chrono::DateTime::from_timestamp(0, 0).expect("epoch");
+    let epoch = ironrag_contracts::Timestamp::UNIX_EPOCH;
     let run = MaintenanceJobRun {
         id: Uuid::from_u128(1),
         class: class.as_str().to_owned(),

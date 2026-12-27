@@ -18,15 +18,24 @@ use crate::{
 };
 use uuid::Uuid;
 
+fn projection_deadline(
+    timeout: std::time::Duration,
+) -> Result<ironrag_contracts::Timestamp, GraphServiceError> {
+    time::SignedDuration::try_from(timeout)
+        .ok()
+        .and_then(|duration| ironrag_contracts::Timestamp::now().checked_add(duration))
+        .ok_or_else(|| GraphServiceError::StateConflict {
+            message: "graph extraction timeout is out of range".to_string(),
+        })
+}
+
 /// Checks one leased library and reconstructs only an invalid published graph.
 /// Native statement and transaction deadlines cover the probe and rebuild;
 /// the scheduler owns retry, contention deferral and terminal failure reporting.
 pub async fn reconcile(state: &AppState, library_id: Uuid) -> Result<(), GraphServiceError> {
     let seconds = state.settings.runtime_graph_extract_stage_timeout_seconds.max(1);
     let timeout = std::time::Duration::from_secs(seconds);
-    let deadline = chrono::Utc::now()
-        + chrono::Duration::from_std(timeout)
-            .map_err(|error| GraphServiceError::StateConflict { message: error.to_string() })?;
+    let deadline = projection_deadline(timeout)?;
     let mut transaction = state.persistence.postgres.begin().await?;
     runtime_graph_repository::RuntimeGraphSqlDeadline::at(tokio::time::Instant::now() + timeout)
         .install(&mut transaction)
@@ -64,4 +73,14 @@ pub async fn reconcile(state: &AppState, library_id: Uuid) -> Result<(), GraphSe
             .await?;
     }
     Ok(())
+}
+
+#[test]
+fn projection_deadline_rejects_unrepresentable_timeouts() {
+    for seconds in [300_000_000_000, u64::MAX] {
+        assert!(matches!(
+            projection_deadline(std::time::Duration::from_secs(seconds)),
+            Err(GraphServiceError::StateConflict { .. })
+        ));
+    }
 }

@@ -12,7 +12,6 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, Request, StatusCode, header},
 };
-use chrono::Utc;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -1704,12 +1703,12 @@ async fn seed_search_at(
     profile_key: String,
     content: &str,
     text_checksum: &str,
-    occurred_at: Option<chrono::DateTime<Utc>>,
+    occurred_at: Option<ironrag_contracts::Timestamp>,
     search_text: Option<&str>,
 ) -> Result<SourcePin> {
     let search_text = search_text.unwrap_or(content);
     let (document_id, revision_id) = (Uuid::now_v7(), Uuid::now_v7());
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let block = sample_structured_block_row(StructuredBlockRowSeed {
         workspace_id: fixture.workspace_id,
         library_id: fixture.library_id,
@@ -3046,14 +3045,11 @@ async fn observe_event_window_boundaries(
     ];
     let mut sources = Vec::new();
     for (marker, timestamp, included) in cases {
-        let timestamp = timestamp
-            .map(chrono::DateTime::parse_from_rfc3339)
-            .transpose()?
-            .map(|value| value.with_timezone(&Utc));
+        let timestamp = timestamp.map(str::parse::<ironrag_contracts::Timestamp>).transpose()?;
         let content = format!("{CONTENT} Event marker {marker}.");
         let source =
             seed_search_at(fixture, profile.clone(), &content, marker, timestamp, None).await?;
-        let stored: (Option<chrono::DateTime<Utc>>,) =
+        let stored: (Option<ironrag_contracts::Timestamp>,) =
             sqlx::query_as("select occurred_at from knowledge_chunk where chunk_id = $1")
                 .bind(source.chunk_id)
                 .fetch_one(&fixture.state.persistence.postgres)
@@ -3089,15 +3085,8 @@ async fn observe_event_window_boundaries(
     let ir = result.query_ir.as_ref().context("missing typed query IR")?;
     let (start, end) = ir.resolved_temporal_bounds();
     ensure!(
-        start
-            == Some(
-                chrono::DateTime::parse_from_rfc3339("2025-01-02T00:00:00Z")?.with_timezone(&Utc)
-            )
-            && end
-                == Some(
-                    chrono::DateTime::parse_from_rfc3339("2025-01-03T00:00:00Z")?
-                        .with_timezone(&Utc)
-                ),
+        start == Some("2025-01-02T00:00:00Z".parse::<ironrag_contracts::Timestamp>()?)
+            && end == Some("2025-01-03T00:00:00Z".parse::<ironrag_contracts::Timestamp>()?),
         "typed event window did not resolve with timezone offset"
     );
     let report =

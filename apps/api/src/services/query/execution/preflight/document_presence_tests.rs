@@ -23,8 +23,8 @@ fn document_row(
         parent_document_id: None,
         document_role: crate::domains::content::DOCUMENT_ROLE_PRIMARY.to_string(),
         deleted_at: None,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     }
 }
 

@@ -73,6 +73,12 @@
           "type": "string",
           "pattern": "^[1-9][0-9]*(kB|MB|GB|TB)$"
         },
+        "effectiveIoConcurrency": {
+          "description": "Optional PostgreSQL effective_io_concurrency; null retains the server default",
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 1000
+        },
         "maxWalSize": {
           "description": "PostgreSQL max_wal_size value with an explicit binary unit",
           "type": "string",

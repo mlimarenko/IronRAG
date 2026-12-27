@@ -1,7 +1,6 @@
 use crate::temp_postgres_database;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
@@ -77,7 +76,7 @@ async fn seed_document_revision(
     external_key: &str,
     preparation_state: &str,
 ) -> Result<(Uuid, Uuid)> {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let document_id = Uuid::now_v7();
     let revision_id = Uuid::now_v7();
     store

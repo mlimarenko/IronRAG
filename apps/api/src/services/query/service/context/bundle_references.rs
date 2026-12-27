@@ -111,7 +111,7 @@ fn traversal_score(path_length: i64) -> f64 {
 pub(super) fn build_chunk_bundle_edges(
     bundle_id: Uuid,
     refs: &HashMap<Uuid, RankedBundleReference>,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> Vec<KnowledgeBundleChunkEdgeRow> {
     let mut items: Vec<(Uuid, &RankedBundleReference)> =
         refs.iter().map(|(id, value)| (*id, value)).collect();
@@ -137,7 +137,7 @@ pub(super) fn build_chunk_bundle_edges(
 pub(super) fn build_entity_bundle_edges(
     bundle_id: Uuid,
     refs: &HashMap<Uuid, RankedBundleReference>,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> Vec<KnowledgeBundleEntityEdgeRow> {
     let mut items: Vec<(Uuid, &RankedBundleReference)> =
         refs.iter().map(|(id, value)| (*id, value)).collect();
@@ -163,7 +163,7 @@ pub(super) fn build_entity_bundle_edges(
 pub(super) fn build_relation_bundle_edges(
     bundle_id: Uuid,
     refs: &HashMap<Uuid, RankedBundleReference>,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> Vec<KnowledgeBundleRelationEdgeRow> {
     let mut items: Vec<(Uuid, &RankedBundleReference)> =
         refs.iter().map(|(id, value)| (*id, value)).collect();
@@ -189,7 +189,7 @@ pub(super) fn build_relation_bundle_edges(
 pub(super) fn build_evidence_bundle_edges(
     bundle_id: Uuid,
     refs: &HashMap<Uuid, RankedBundleReference>,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> Vec<KnowledgeBundleEvidenceEdgeRow> {
     let mut items: Vec<(Uuid, &RankedBundleReference)> =
         refs.iter().map(|(id, value)| (*id, value)).collect();

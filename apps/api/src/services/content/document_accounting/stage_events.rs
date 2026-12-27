@@ -15,9 +15,8 @@ pub(super) fn merge_stages(
                 }
                 ex.status = row.stage_state.clone();
                 ex.finished_at = Some(row.recorded_at);
-                ex.elapsed_ms = row
-                    .elapsed_ms
-                    .or_else(|| Some((row.recorded_at - ex.started_at).num_milliseconds()));
+                ex.elapsed_ms =
+                    row.elapsed_ms.or_else(|| Some(row.recorded_at.millis_since(ex.started_at)));
                 ex.provider_kind = row
                     .provider_kind
                     .clone()
@@ -70,9 +69,9 @@ pub(super) fn merge_stages(
                 status: row.stage_state.clone(),
                 started_at,
                 finished_at: is_terminal.then_some(row.recorded_at),
-                elapsed_ms: row.elapsed_ms.or_else(|| {
-                    is_terminal.then_some((row.recorded_at - started_at).num_milliseconds())
-                }),
+                elapsed_ms: row
+                    .elapsed_ms
+                    .or_else(|| is_terminal.then_some(row.recorded_at.millis_since(started_at))),
                 provider_kind: row.provider_kind.clone().or_else(|| {
                     row.details_json.get("providerKind").and_then(|v| v.as_str()).map(String::from)
                 }),
@@ -156,7 +155,7 @@ pub(super) fn sort_attempt_entries_latest_first(attempts: &mut [(Uuid, DocumentA
 /// Newest-attempt-first ordering key: started time, attempt number, then queue
 /// start time, each reversed so `sort_by_key` yields the latest attempt first.
 type LatestAttemptSortKey =
-    (std::cmp::Reverse<DateTime<Utc>>, std::cmp::Reverse<i32>, std::cmp::Reverse<DateTime<Utc>>);
+    (std::cmp::Reverse<Timestamp>, std::cmp::Reverse<i32>, std::cmp::Reverse<Timestamp>);
 
 fn latest_attempt_sort_key(attempt: &DocumentAttempt) -> LatestAttemptSortKey {
     (

@@ -76,6 +76,27 @@ def _external_attachment(attachment_id: int, url: str) -> httpx.Response:
 
 
 @pytest.mark.asyncio
+async def test_attachment_mime_uses_filename_not_url_parsing() -> None:
+    transport = _Transport(
+        {
+            f"{BASE}/api/attachments/7": httpx.Response(
+                200,
+                json={"name": "archive:report.pdf?draft", "content": "Ynl0ZXM="},
+            )
+        }
+    )
+    async with _client(transport) as client:
+        payload, mime, name = await BookStackClient(
+            _settings(), client=client
+        ).get_attachment_payload(7)
+    assert (payload, mime, name) == (
+        b"bytes",
+        "application/octet-stream",
+        "archive:report.pdf?draft",
+    )
+
+
+@pytest.mark.asyncio
 async def test_external_attachment_on_another_origin_is_never_requested() -> None:
     transport = _Transport(
         {f"{BASE}/api/attachments/7": _external_attachment(7, "http://evil.example/steal")}

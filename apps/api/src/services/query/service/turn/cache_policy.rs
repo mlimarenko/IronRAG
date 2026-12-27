@@ -344,7 +344,7 @@ async fn build_query_result_binding_fingerprint(
                 binding.id,
                 binding.account_id,
                 binding.model_catalog_id,
-                binding.updated_at.timestamp_micros()
+                binding.updated_at.unix_micros()
             ),
             None => format!("{}:none", purpose.as_str()),
         };

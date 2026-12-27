@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -14,11 +14,11 @@ const INGEST_RETRY_BACKOFF_MAX_SECONDS: i64 = 600;
 
 /// Exponential retry delay for a 1-based attempt number, bounded so corrupted
 /// counters cannot defer a job indefinitely.
-pub(crate) fn retry_backoff_after_attempt(attempt_number: i32) -> chrono::Duration {
+pub(crate) fn retry_backoff_after_attempt(attempt_number: i32) -> time::SignedDuration {
     let exponent = attempt_number.saturating_sub(1).clamp(0, 16) as u32;
     let scaled = INGEST_RETRY_BACKOFF_BASE_SECONDS
         .saturating_mul(1_i64.checked_shl(exponent).unwrap_or(i64::MAX));
-    chrono::Duration::seconds(scaled.min(INGEST_RETRY_BACKOFF_MAX_SECONDS))
+    time::SignedDuration::seconds(scaled.min(INGEST_RETRY_BACKOFF_MAX_SECONDS))
 }
 
 #[must_use]
@@ -34,17 +34,20 @@ pub(crate) fn is_retry_budget_exhausted(
         && attempt_number >= MAX_INGEST_ATTEMPTS
 }
 
-/// Requeue delay for a failed attempt. An operational deferral (a provider
-/// rate-limit cooldown or an advertised `Retry-After`) is a floor, never a
-/// ceiling: the job is parked until the provider is expected to serve it again,
-/// even when that is longer than the ordinary exponential backoff.
+/// Honor the longer of the ordinary backoff and the provider's `Retry-After`.
+/// An unrepresentable cooldown defers the job for one day without burning its retry budget.
 #[must_use]
-pub(crate) fn retry_backoff_with_deferral(
+pub(crate) fn retry_available_at(
+    failed_at: Timestamp,
     attempt_number: i32,
-    operational_defer: Option<chrono::Duration>,
-) -> chrono::Duration {
+    operational_defer: Option<time::SignedDuration>,
+) -> Timestamp {
     let backoff = retry_backoff_after_attempt(attempt_number);
-    operational_defer.map_or(backoff, |defer| backoff.max(defer))
+    let delay = operational_defer.map_or(backoff, |defer| backoff.max(defer));
+    failed_at
+        .checked_add(delay)
+        .or_else(|| failed_at.checked_add(time::SignedDuration::days(1)))
+        .unwrap_or(Timestamp::MAX)
 }
 
 #[must_use]
@@ -74,9 +77,9 @@ pub struct IngestJob {
     pub queue_state: String,
     pub priority: i32,
     pub dedupe_key: Option<String>,
-    pub queued_at: DateTime<Utc>,
-    pub available_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub queued_at: Timestamp,
+    pub available_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -89,9 +92,9 @@ pub struct IngestAttempt {
     pub knowledge_generation_id: Option<Uuid>,
     pub attempt_state: String,
     pub current_stage: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub heartbeat_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub heartbeat_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
     pub failure_class: Option<String>,
     pub failure_code: Option<String>,
     pub failure_message: Option<String>,
@@ -108,7 +111,7 @@ pub struct IngestStageEvent {
     pub ordinal: i32,
     pub message: Option<String>,
     pub details_json: serde_json::Value,
-    pub recorded_at: DateTime<Utc>,
+    pub recorded_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -122,7 +125,7 @@ pub struct WebIngestRunReceipt {
     pub counts: WebRunCounts,
     #[schema(value_type = Option<WebRunFailureCode>)]
     pub failure_code: Option<String>,
-    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub cancel_requested_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
@@ -154,7 +157,7 @@ pub struct WebIngestRunSummary {
     pub run_state: String,
     pub seed_url: String,
     pub counts: WebRunCounts,
-    pub last_activity_at: Option<DateTime<Utc>>,
+    pub last_activity_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -175,13 +178,13 @@ pub struct WebIngestRun {
     pub materialization_filter: WebIngestUrlFilter,
     pub run_state: String,
     pub requested_by_principal_id: Option<Uuid>,
-    pub requested_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub requested_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     #[schema(value_type = Option<WebRunFailureCode>)]
     pub failure_code: Option<String>,
-    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub cancel_requested_at: Option<Timestamp>,
     pub counts: WebRunCounts,
-    pub last_activity_at: Option<DateTime<Utc>>,
+    pub last_activity_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -203,8 +206,8 @@ pub struct WebDiscoveredPage {
     pub classification_detail: Option<String>,
     pub content_type: Option<String>,
     pub http_status: Option<i32>,
-    pub discovered_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub discovered_at: Timestamp,
+    pub updated_at: Timestamp,
     pub document_id: Option<Uuid>,
     pub result_revision_id: Option<Uuid>,
     pub mutation_item_id: Option<Uuid>,

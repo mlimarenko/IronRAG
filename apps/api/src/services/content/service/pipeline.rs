@@ -10,7 +10,7 @@ use std::{
 use super::InlineMutationContext;
 use super::revision::InlineFileSourceInput;
 
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;

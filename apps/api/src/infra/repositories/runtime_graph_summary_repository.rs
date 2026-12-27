@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::{Executor, FromRow, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
@@ -16,9 +16,9 @@ pub struct RuntimeGraphTargetSummaryRow {
     pub source_truth_version: i64,
     pub generated_from_mutation_id: Option<Uuid>,
     pub warning_text: Option<String>,
-    pub generated_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]

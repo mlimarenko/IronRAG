@@ -1,6 +1,6 @@
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use time::SignedDuration;
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
@@ -16,14 +16,14 @@ use crate::{
 use super::*;
 
 const MAX_TOKEN_BYTES: usize = 2048;
-const REPAIR_WINDOW: Duration = Duration::minutes(3);
+const REPAIR_WINDOW: SignedDuration = SignedDuration::minutes(3);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SealedOffer {
     query_execution_id: Uuid,
     offer_id: Uuid,
-    expires_at: DateTime<Utc>,
+    expires_at: ironrag_contracts::Timestamp,
     binding: RepairBinding,
 }
 
@@ -294,7 +294,7 @@ mod tests {
         let payload = SealedOffer {
             query_execution_id: Uuid::now_v7(),
             offer_id: Uuid::now_v7(),
-            expires_at: Utc::now() + REPAIR_WINDOW,
+            expires_at: ironrag_contracts::Timestamp::now() + REPAIR_WINDOW,
             binding: RepairBinding {
                 provider_id: Uuid::now_v7(),
                 scope_id: Uuid::now_v7(),

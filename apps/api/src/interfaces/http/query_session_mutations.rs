@@ -216,8 +216,6 @@ async fn append_session_mutation_audit(
 mod tests {
     use std::collections::BTreeSet;
 
-    use chrono::Utc;
-
     use crate::{
         domains::{iam::PrincipalKind, query::QueryConversationState},
         infra::repositories::{iam_repository::SystemRole, query_repository::QueryConversationRow},
@@ -239,8 +237,8 @@ mod tests {
             title: Some("Session".to_string()),
             conversation_state: QueryConversationState::Active,
             request_surface: "ui".to_string(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
+            updated_at: ironrag_contracts::Timestamp::now(),
         }
     }
 

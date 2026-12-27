@@ -14,7 +14,7 @@ use crate::{
         map_attention_item, revision_admission_from_identity, revision_admission_subject,
     },
 };
-use chrono::Utc;
+
 use ironrag_contracts::{
     documents::{DocumentReadiness, DocumentStatus, DocumentSummary},
     graph::{GraphStatus, GraphSurface},
@@ -36,8 +36,8 @@ fn async_operation_serializes_using_expected_camel_case_fields() -> Result<(), s
         parent_async_operation_id: None,
         failure_code: None,
         failure_disposition: Some(OpsFailureDisposition::ContentUnsupported),
-        created_at: Utc::now(),
-        completed_at: Some(Utc::now()),
+        created_at: ironrag_contracts::Timestamp::now(),
+        completed_at: Some(ironrag_contracts::Timestamp::now()),
         result_json: Some(json!({ "blobsRestored": 0 })),
     };
 
@@ -75,8 +75,8 @@ fn get_async_operation_response_serializes_failure_disposition_as_camel_case()
             parent_async_operation_id: None,
             failure_code: Some("upload_extraction_failed".to_string()),
             failure_disposition: Some(OpsFailureDisposition::ContentUnsupported),
-            created_at: Utc::now(),
-            completed_at: Some(Utc::now()),
+            created_at: ironrag_contracts::Timestamp::now(),
+            completed_at: Some(ironrag_contracts::Timestamp::now()),
             result_json: None,
         },
         progress: OpsAsyncOperationProgress { total: 0, completed: 0, failed: 0, in_flight: 0 },
@@ -109,8 +109,8 @@ fn async_operation_without_terminal_proof_serializes_null_failure_disposition()
         parent_async_operation_id: None,
         failure_code: Some("library_deleting".to_string()),
         failure_disposition: None,
-        created_at: Utc::now(),
-        completed_at: Some(Utc::now()),
+        created_at: ironrag_contracts::Timestamp::now(),
+        completed_at: Some(ironrag_contracts::Timestamp::now()),
         result_json: None,
     };
 
@@ -137,8 +137,8 @@ fn unknown_failure_disposition_is_surfaced_as_absent_in_a_successful_read() {
             subject_kind: "content_mutation".to_string(),
             subject_id: Some(Uuid::now_v7()),
             parent_async_operation_id: None,
-            created_at: Utc::now(),
-            completed_at: Some(Utc::now()),
+            created_at: ironrag_contracts::Timestamp::now(),
+            completed_at: Some(ironrag_contracts::Timestamp::now()),
             failure_code: Some("future_code".to_string()),
             failure_disposition: Some("future_value".to_string()),
             result_json: None,
@@ -158,7 +158,7 @@ fn ops_state(overrides: impl FnOnce(&mut OpsLibraryState)) -> OpsLibraryState {
         degraded_state: "ready".to_string(),
         latest_knowledge_generation_id: None,
         knowledge_generation_state: None,
-        last_recomputed_at: Utc::now(),
+        last_recomputed_at: ironrag_contracts::Timestamp::now(),
     };
     overrides(&mut state);
     state
@@ -176,7 +176,7 @@ fn graph_surface(overrides: impl FnOnce(&mut GraphSurface)) -> GraphSurface {
         graph_ready_document_count: 0,
         graph_sparse_document_count: 0,
         typed_fact_document_count: 0,
-        updated_at: Some(Utc::now()),
+        updated_at: Some(ironrag_contracts::Timestamp::now()),
         nodes: Vec::new(),
         edges: Vec::new(),
         readiness_summary: None,
@@ -194,8 +194,8 @@ fn dashboard_graph_preserves_generation_and_distinguishes_snapshot_from_read_tim
     };
 
     let library_id = Uuid::now_v7();
-    let generation_at = chrono::DateTime::UNIX_EPOCH;
-    let published_at = generation_at + chrono::Duration::minutes(1);
+    let generation_at = ironrag_contracts::Timestamp::UNIX_EPOCH;
+    let published_at = generation_at + time::SignedDuration::minutes(1);
     let mut summary = KnowledgeLibrarySummary {
         library_id,
         document_counts_by_status: Default::default(),
@@ -207,7 +207,7 @@ fn dashboard_graph_preserves_generation_and_distinguishes_snapshot_from_read_tim
         graph_ready_document_count: 0,
         graph_sparse_document_count: 0,
         typed_fact_document_count: 0,
-        updated_at: published_at + chrono::Duration::minutes(1),
+        updated_at: published_at + time::SignedDuration::minutes(1),
         latest_generation: None,
     };
     let empty = super::map_graph_surface(summary.clone(), None);
@@ -240,7 +240,7 @@ fn dashboard_graph_preserves_generation_and_distinguishes_snapshot_from_read_tim
             summary.relation_count = 2;
         }
         for _ in 0..2 {
-            summary.updated_at += chrono::Duration::minutes(1);
+            summary.updated_at += time::SignedDuration::minutes(1);
             let graph = super::map_graph_surface(summary.clone(), None);
             let counts = (graph.node_count, graph.edge_count, graph.relation_count);
             assert_eq!(counts, if number > 0 { (4, 3, 2) } else { (0, 0, 0) });
@@ -264,7 +264,7 @@ fn recent_document(overrides: impl FnOnce(&mut DocumentSummary)) -> DocumentSumm
         file_name: Some("document.pdf".to_string()),
         file_type: Some("application/pdf".to_string()),
         file_size: Some(1024),
-        uploaded_at: Utc::now(),
+        uploaded_at: ironrag_contracts::Timestamp::now(),
         status: DocumentStatus::Failed,
         readiness: DocumentReadiness::Failed,
         stage_label: None,
@@ -286,7 +286,7 @@ fn warning(kind: &str, severity: &str) -> OpsLibraryWarning {
         library_id: Uuid::now_v7(),
         warning_kind: kind.to_string(),
         severity: severity.to_string(),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
         resolved_at: None,
     }
 }
@@ -400,8 +400,8 @@ fn content_mutation_operation() -> OpsAsyncOperation {
         parent_async_operation_id: None,
         failure_code: None,
         failure_disposition: None,
-        created_at: Utc::now(),
-        completed_at: Some(Utc::now()),
+        created_at: ironrag_contracts::Timestamp::now(),
+        completed_at: Some(ironrag_contracts::Timestamp::now()),
         result_json: None,
     }
 }

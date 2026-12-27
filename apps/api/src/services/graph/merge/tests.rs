@@ -47,8 +47,8 @@ fn changed_node_ids_include_edge_endpoints() {
             support_count: 1,
             metadata_json: serde_json::json!({}),
             projection_version: 1,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
+            updated_at: ironrag_contracts::Timestamp::now(),
         }],
     };
 
@@ -211,8 +211,8 @@ fn folds_duplicate_edge_occurrences_like_sequential_upserts() {
                 "summary_fragments": ["Existing relation summary"],
             }),
             projection_version: 1,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
+            updated_at: ironrag_contracts::Timestamp::now(),
         },
     )]);
 
@@ -244,8 +244,8 @@ fn test_graph_node(library_id: uuid::Uuid, identity_key: &str, label: &str) -> R
         metadata_json: serde_json::json!({}),
         support_count: 1,
         projection_version: 1,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -263,8 +263,8 @@ fn flags_projection_version_mismatch_as_graph_integrity_skip() {
         metadata_json: serde_json::json!({}),
         support_count: 1,
         projection_version: 3,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     };
     let to_node = RuntimeGraphNodeRow {
         id: uuid::Uuid::now_v7(),
@@ -277,8 +277,8 @@ fn flags_projection_version_mismatch_as_graph_integrity_skip() {
         metadata_json: serde_json::json!({}),
         support_count: 1,
         projection_version: 4,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     };
 
     assert_eq!(

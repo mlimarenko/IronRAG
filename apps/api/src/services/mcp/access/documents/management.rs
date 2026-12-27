@@ -474,9 +474,9 @@ struct DocumentInventoryCursor {
     status_filter: Option<ironrag_contracts::documents::DocumentStatus>,
     readable_only: Option<bool>,
     scope_fingerprint: String,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
     document_id: Uuid,
-    snapshot_at: chrono::DateTime<chrono::Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
 }
 
 impl DocumentInventoryCursor {
@@ -551,7 +551,8 @@ pub(crate) async fn list_documents(
         .as_deref()
         .map(|token| DocumentInventoryCursor::decode(token, auth.principal_id, library_id, request))
         .transpose()?;
-    let snapshot_at = cursor.as_ref().map_or_else(chrono::Utc::now, |value| value.snapshot_at);
+    let snapshot_at =
+        cursor.as_ref().map_or_else(ironrag_contracts::Timestamp::now, |value| value.snapshot_at);
     let limit = u32::try_from(request.limit.unwrap_or(50).clamp(1, 200))
         .map_err(|_| ApiError::invalid_mcp_tool_call("invalid document list limit"))?;
     let page = state
@@ -710,9 +711,9 @@ mod tests {
             status_filter: request.status_filter,
             readable_only: request.readable_only,
             scope_fingerprint: "same-snapshot".to_owned(),
-            created_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
             document_id: Uuid::from_u128(3),
-            snapshot_at: chrono::Utc::now(),
+            snapshot_at: ironrag_contracts::Timestamp::now(),
         };
         let token = cursor.encode().expect("encode inventory continuation");
         let decoded = DocumentInventoryCursor::decode(&token, principal_id, library_id, &request)

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
 use futures::{future::join_all, stream};
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use super::chunk_support::chunk_answer_source_text;
@@ -367,7 +367,6 @@ use versioned_update::{
 
 #[cfg(test)]
 mod test_prelude {
-    pub(super) use chrono::TimeZone;
     pub(super) use serde_json::json;
 
     pub(super) use super::super::graph_retrieval::graph_target_entity_profiles;
@@ -383,7 +382,7 @@ mod test_prelude {
         RetrievalBundle, RetrievalContentAnchorModel, RuntimeChunkScoreKind, RuntimeMatchedChunk,
         RuntimeMatchedEntity, RuntimeMatchedRelationship, RuntimeQueryPlan,
         SETUP_FOCUS_DOCUMENT_CANDIDATE_CAP, SETUP_FOCUS_DOCUMENT_CHUNK_CAP,
-        SETUP_FOCUS_DOCUMENT_SCORE_BASE, SETUP_VARIANT_CHUNKS_PER_DOCUMENT, Utc, Uuid,
+        SETUP_FOCUS_DOCUMENT_SCORE_BASE, SETUP_VARIANT_CHUNKS_PER_DOCUMENT, Timestamp, Uuid,
         artifact_sibling_source_chunk_score, artifact_sibling_source_document_ids,
         artifact_sibling_source_revision_ids, build_lexical_queries, chunk_answer_source_text,
         combine_chunk_retrieval_lanes, combine_lexical_query_results,

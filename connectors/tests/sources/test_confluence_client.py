@@ -516,6 +516,28 @@ async def test_list_attachment_index_skips_the_one_unmaterializable_offset() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prefix_status", [200, 503])
+async def test_search_rejects_an_unreadable_poison_prefix(prefix_status: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        start = int(request.url.params["start"])
+        limit = int(request.url.params["limit"])
+        if start <= 3 < start + limit:
+            return httpx.Response(400, text="is not ContentConvertible or API available")
+        if start == 0 and limit == 3:
+            return httpx.Response(prefix_status, json={"results": []})
+        return httpx.Response(200, json={"results": []})
+
+    async with httpx.AsyncClient(
+        base_url="https://wiki.example.com", transport=httpx.MockTransport(handler)
+    ) as client:
+        api = ConfluenceClient(
+            _settings(confluence_page_size=4, confluence_retry_max=0), client=client
+        )
+        with pytest.raises(ConfluenceError, match=r"incomplete prefix|search failed"):
+            [item async for item in api.list_attachment_index()]
+
+
+@pytest.mark.asyncio
 async def test_search_escalates_a_failure_that_is_not_a_single_offset() -> None:
     """A 400 without the unmaterializable marker is an outage, not a poison
     entity: it must raise instead of being skipped."""
@@ -556,7 +578,7 @@ async def test_search_gives_up_when_offsets_stay_unmaterializable() -> None:
         base_url="https://wiki.example.com", transport=transport
     ) as client:
         api = ConfluenceClient(_settings(confluence_page_size=4), client=client)
-        with pytest.raises(ConfluenceError, match="cannot be walked"):
+        with pytest.raises(ConfluenceError, match="search failed"):
             [item async for item in api.list_attachment_index()]
 
     await api.aclose()

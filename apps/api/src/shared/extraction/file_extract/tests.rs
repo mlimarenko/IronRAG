@@ -2180,7 +2180,7 @@ fn pptx_native_tables_survive_plan_and_structured_consumer_without_duplicates() 
                 normalized_text: normalized,
                 structure_hints: plan.structure_hints,
                 typed_fact_count: 0,
-                prepared_at: chrono::Utc::now(),
+                prepared_at: ironrag_contracts::Timestamp::now(),
             },
             &tokio_util::sync::CancellationToken::new(),
         )

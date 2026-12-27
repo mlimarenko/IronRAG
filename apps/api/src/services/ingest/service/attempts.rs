@@ -88,7 +88,7 @@ impl IngestService {
             attempt_state: "leased".to_string(),
             current_stage,
             started_at: None,
-            heartbeat_at: Some(Utc::now()),
+            heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
             finished_at: None,
             failure_class: None,
             failure_code: None,
@@ -176,7 +176,7 @@ impl IngestService {
                     .or(existing.knowledge_generation_id),
                 attempt_state: existing.attempt_state,
                 current_stage: current_stage.or(existing.current_stage),
-                heartbeat_at: Some(Utc::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
                 finished_at: existing.finished_at,
                 failure_class: existing.failure_class,
                 failure_code: existing.failure_code,
@@ -195,7 +195,7 @@ impl IngestService {
         &self,
         state: &AppState,
         job_id: Uuid,
-        available_at: Option<chrono::DateTime<chrono::Utc>>,
+        available_at: Option<ironrag_contracts::Timestamp>,
     ) -> Result<IngestJob, ApiError> {
         let existing = ingest_repository::get_ingest_job_by_id(&state.persistence.postgres, job_id)
             .await
@@ -210,8 +210,8 @@ impl IngestService {
         let row = ingest_repository::retry_or_requeue_ingest_job(
             &state.persistence.postgres,
             job_id,
-            chrono::Duration::seconds(QUEUE_STALE_LEASE_SECONDS),
-            available_at.unwrap_or_else(Utc::now),
+            time::SignedDuration::seconds(QUEUE_STALE_LEASE_SECONDS),
+            available_at.unwrap_or_else(ironrag_contracts::Timestamp::now),
         )
         .await
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?

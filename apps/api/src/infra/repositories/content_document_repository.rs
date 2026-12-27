@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{Executor, FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -10,8 +10,8 @@ pub struct ContentDocumentRow {
     pub external_key: String,
     pub document_state: String,
     pub created_by_principal_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub deleted_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub deleted_at: Option<Timestamp>,
     pub parent_document_id: Option<Uuid>,
     pub parent_external_key: Option<String>,
     pub document_role: String,
@@ -244,7 +244,7 @@ pub async fn update_document_state(
     postgres: &PgPool,
     document_id: Uuid,
     document_state: &str,
-    deleted_at: Option<DateTime<Utc>>,
+    deleted_at: Option<Timestamp>,
 ) -> Result<Option<ContentDocumentRow>, sqlx::Error> {
     let mut transaction = postgres.begin().await?;
     // Read scope without a child lock, then acquire the library parent before
@@ -312,7 +312,7 @@ pub(crate) async fn update_document_state_with_executor<'e, E>(
     executor: E,
     document_id: Uuid,
     document_state: &str,
-    deleted_at: Option<DateTime<Utc>>,
+    deleted_at: Option<Timestamp>,
 ) -> Result<Option<ContentDocumentRow>, sqlx::Error>
 where
     E: Executor<'e, Database = Postgres>,

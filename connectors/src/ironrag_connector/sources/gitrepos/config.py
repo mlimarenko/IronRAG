@@ -17,8 +17,6 @@ credentials helper at runtime — no connector-level secrets to
 manage.
 """
 
-from __future__ import annotations
-
 from pathlib import Path
 
 from pydantic import Field

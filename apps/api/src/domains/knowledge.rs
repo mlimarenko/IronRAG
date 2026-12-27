@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -22,8 +22,8 @@ pub struct KnowledgeDocument {
     pub document_state: String,
     pub active_revision_id: Option<Uuid>,
     pub readable_revision_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -43,10 +43,10 @@ pub struct KnowledgeRevision {
     pub text_state: String,
     pub vector_state: String,
     pub graph_state: String,
-    pub text_readable_at: Option<DateTime<Utc>>,
-    pub vector_ready_at: Option<DateTime<Utc>>,
-    pub graph_ready_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    pub text_readable_at: Option<Timestamp>,
+    pub vector_ready_at: Option<Timestamp>,
+    pub graph_ready_at: Option<Timestamp>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -71,8 +71,8 @@ pub struct KnowledgeLibraryGeneration {
     #[schema(ignore)]
     pub(crate) degraded_state: Option<String>,
     pub source_revision_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -83,7 +83,7 @@ pub struct KnowledgeLibrarySummary {
     pub graph_status: ironrag_contracts::graph::GraphStatus,
     #[serde(skip)]
     #[schema(ignore)]
-    pub(crate) graph_updated_at: Option<DateTime<Utc>>,
+    pub(crate) graph_updated_at: Option<Timestamp>,
     pub node_count: i64,
     pub edge_count: i64,
     #[serde(skip)]
@@ -92,7 +92,7 @@ pub struct KnowledgeLibrarySummary {
     pub graph_ready_document_count: i64,
     pub graph_sparse_document_count: i64,
     pub typed_fact_document_count: i64,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub latest_generation: Option<KnowledgeLibraryGeneration>,
 }
 
@@ -102,7 +102,7 @@ pub struct KnowledgeContextBundle {
     pub library_id: Uuid,
     pub query_execution_id: Option<Uuid>,
     pub bundle_state: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -120,7 +120,7 @@ pub struct StructuredDocumentRevision {
     pub chunk_count: i32,
     pub typed_fact_count: i32,
     pub outline: Vec<StructuredOutlineEntry>,
-    pub prepared_at: DateTime<Utc>,
+    pub prepared_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -159,7 +159,7 @@ pub struct TypedTechnicalFact {
     pub confidence: Option<f64>,
     pub extraction_kind: String,
     pub conflict_group_id: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -183,7 +183,7 @@ pub struct GraphEvidenceRecord {
     pub literal_spans: Vec<GraphEvidenceLiteralSpan>,
     pub confidence: Option<f64>,
     pub evidence_kind: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

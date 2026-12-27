@@ -226,12 +226,7 @@ fn log_expected_lookup_miss(
     debug!(%status, latency_ms, request_id, matched_path, "http request completed with expected miss");
 }
 
-fn log_probe_success(
-    status: StatusCode,
-    latency_ms: u128,
-    request_id: &str,
-    matched_path: &str,
-) {
+fn log_probe_success(status: StatusCode, latency_ms: u128, request_id: &str, matched_path: &str) {
     debug!(%status, latency_ms, request_id, matched_path, "http probe completed");
 }
 

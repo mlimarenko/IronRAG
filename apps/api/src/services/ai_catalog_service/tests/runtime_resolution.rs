@@ -148,8 +148,8 @@ fn disabled_provider_or_model_cannot_be_resolved_or_bound() {
         api_key: None,
         base_url: None,
         credential_state: "active".to_string(),
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     };
 
     for disable_provider in [false, true] {

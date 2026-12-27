@@ -524,8 +524,8 @@ fn retrieved_document_briefs_only_use_retained_readable_source_text() {
         latest_revision_no: Some(1),
         parent_document_id: None,
         document_role: crate::domains::content::DOCUMENT_ROLE_PRIMARY.into(),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
         deleted_at: None,
     };
     let mut unselected = retained.clone();

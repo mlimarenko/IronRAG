@@ -11,9 +11,9 @@ pub(super) struct LexicalStoreUnavailable;
 use super::{
     AppState, BTreeSet, DOCUMENT_IDENTITY_CHUNKS_PER_DOCUMENT,
     DOCUMENT_IDENTITY_FOCUS_PREFIX_CHARS, DOCUMENT_IDENTITY_FOCUSED_CHUNKS_PER_DOCUMENT,
-    DOCUMENT_IDENTITY_SCORE_FLOOR, DateTime, HashMap, HashSet, KnowledgeDocumentRow,
-    LexicalQueryOrigin, MAX_CONCURRENT_LEXICAL_QUERIES, QueryIR, QueryServiceError,
-    RuntimeChunkScoreKind, RuntimeMatchedChunk, RuntimeVectorSearchContext, Utc, Uuid,
+    DOCUMENT_IDENTITY_SCORE_FLOOR, HashMap, HashSet, KnowledgeDocumentRow, LexicalQueryOrigin,
+    MAX_CONCURRENT_LEXICAL_QUERIES, QueryIR, QueryServiceError, RuntimeChunkScoreKind,
+    RuntimeMatchedChunk, RuntimeVectorSearchContext, Timestamp, Uuid,
     VERSIONED_UPDATE_PROCEDURE_SCORE_BASE, batch_hydrate_hits, combine_lexical_query_results,
     current_document_revision_id, map_chunk_hit, normalized_alnum_tokens, stream,
     validate_embedding_vector_dimensions, validate_runtime_vector_search_context,
@@ -45,8 +45,8 @@ pub(super) struct PrimaryRetrievalRequest<'a> {
     pub(super) lexical_queries: Vec<String>,
     pub(super) lexical_limit: usize,
     pub(super) text_search_config: &'a str,
-    pub(super) temporal_start: Option<DateTime<Utc>>,
-    pub(super) temporal_end: Option<DateTime<Utc>>,
+    pub(super) temporal_start: Option<Timestamp>,
+    pub(super) temporal_end: Option<Timestamp>,
 }
 
 pub(super) async fn execute_primary_retrieval(

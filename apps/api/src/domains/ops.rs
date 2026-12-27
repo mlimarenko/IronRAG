@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -149,8 +149,8 @@ pub struct OpsAsyncOperation {
     pub failure_code: Option<String>,
     /// `null` if the server has no confirmed classification for this operation.
     pub failure_disposition: Option<OpsFailureDisposition>,
-    pub created_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     /// Result by `operationKind`, or `null` if no result has been published.
     /// For snapshot imports, check this report for the number of rows restored.
     #[schema(value_type = Option<Object>)]
@@ -178,7 +178,7 @@ pub struct OpsLibraryState {
     pub degraded_state: String,
     pub latest_knowledge_generation_id: Option<Uuid>,
     pub knowledge_generation_state: Option<String>,
-    pub last_recomputed_at: DateTime<Utc>,
+    pub last_recomputed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -187,6 +187,6 @@ pub struct OpsLibraryWarning {
     pub library_id: Uuid,
     pub warning_kind: String,
     pub severity: String,
-    pub created_at: DateTime<Utc>,
-    pub resolved_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub resolved_at: Option<Timestamp>,
 }

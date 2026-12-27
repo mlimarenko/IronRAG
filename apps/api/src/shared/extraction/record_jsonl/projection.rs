@@ -4,7 +4,7 @@ use super::*;
 /// Inclusive bounds of the rendered record headers. A field or a quoted
 /// example in the body can contain `occurred_at=` without dating the record.
 #[must_use]
-pub fn extract_chunk_temporal_bounds(text: &str) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+pub fn extract_chunk_temporal_bounds(text: &str) -> Option<(Timestamp, Timestamp)> {
     let mut times = text.lines().filter_map(|line| {
         let (header, _) = line.trim_start().strip_prefix('[')?.split_once(']')?;
         header

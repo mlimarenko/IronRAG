@@ -26,8 +26,12 @@ pub(super) async fn map_session_detail(
     let turn_count = turns.len();
     let evidence_by_turn_id =
         hydrate_session_message_evidence(state, &turns, workspace_id, library_id).await?;
-    let messages =
-        conversation_messages_from_turns(turns, evidence_by_turn_id, executions, Utc::now());
+    let messages = conversation_messages_from_turns(
+        turns,
+        evidence_by_turn_id,
+        executions,
+        ironrag_contracts::Timestamp::now(),
+    );
     Ok(ironrag_contracts::assistant::AssistantHydratedConversation {
         session: map_session_list_item_with_turn_count(conversation, turn_count),
         messages,
@@ -38,7 +42,7 @@ pub(super) fn conversation_messages_from_turns(
     turns: Vec<QueryTurn>,
     mut evidence_by_turn_id: HashMap<Uuid, ironrag_contracts::assistant::AssistantEvidenceBundle>,
     executions: Vec<QueryExecution>,
-    observed_at: chrono::DateTime<Utc>,
+    observed_at: ironrag_contracts::Timestamp,
 ) -> Vec<ironrag_contracts::assistant::AssistantConversationMessage> {
     let mut pending_execution_by_request_turn_id = HashMap::new();
     let mut unanswered_terminal_by_request_turn_id = HashMap::new();
@@ -402,7 +406,7 @@ pub(super) fn map_unanswered_terminal_execution_to_message(
 
 pub(super) fn map_pending_execution_to_message(
     execution: &QueryExecution,
-    observed_at: chrono::DateTime<Utc>,
+    observed_at: ironrag_contracts::Timestamp,
 ) -> ironrag_contracts::assistant::AssistantConversationMessage {
     ironrag_contracts::assistant::AssistantConversationMessage {
         id: execution.id,
@@ -410,10 +414,7 @@ pub(super) fn map_pending_execution_to_message(
         content: String::new(),
         timestamp: execution.started_at,
         elapsed_ms: Some(
-            u64::try_from(
-                observed_at.signed_duration_since(execution.started_at).num_milliseconds(),
-            )
-            .unwrap_or_default(),
+            u64::try_from(observed_at.millis_since(execution.started_at)).unwrap_or_default(),
         ),
         execution_id: Some(execution.id),
         evidence: None,
@@ -504,7 +505,7 @@ pub(super) fn map_runtime_stage_summary(
 
 pub(super) fn map_policy_summary(
     policy_summary: RuntimePolicySummary,
-    decision_timestamp: chrono::DateTime<Utc>,
+    decision_timestamp: ironrag_contracts::Timestamp,
 ) -> ironrag_contracts::assistant::AssistantPolicySummary {
     ironrag_contracts::assistant::AssistantPolicySummary {
         allow_count: policy_summary.allow_count.try_into().unwrap_or(i32::MAX),
@@ -520,7 +521,7 @@ pub(super) fn map_policy_summary(
 
 pub(super) fn map_policy_decision_summary(
     policy_decision: RuntimePolicyDecisionSummary,
-    decision_timestamp: chrono::DateTime<Utc>,
+    decision_timestamp: ironrag_contracts::Timestamp,
 ) -> ironrag_contracts::assistant::AssistantPolicyDecisionSummary {
     ironrag_contracts::assistant::AssistantPolicyDecisionSummary {
         target_kind: policy_decision.target_kind.as_str().to_string(),

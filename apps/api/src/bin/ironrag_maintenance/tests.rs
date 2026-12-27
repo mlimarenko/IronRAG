@@ -76,7 +76,7 @@ fn xberg_schema_migration_defaults_to_dry_run_and_requires_explicit_apply() {
 
 #[test]
 fn accepts_complete_webhook_outbox_audit_cursor() {
-    let created_at = chrono::DateTime::UNIX_EPOCH;
+    let created_at = ironrag_contracts::Timestamp::UNIX_EPOCH;
     let id = Uuid::nil();
 
     let cursor = webhook_outbox_audit_cursor(Some(created_at), Some(id));
@@ -86,7 +86,7 @@ fn accepts_complete_webhook_outbox_audit_cursor() {
 
 #[test]
 fn rejects_partial_webhook_outbox_audit_cursor() {
-    let created_at = chrono::DateTime::UNIX_EPOCH;
+    let created_at = ironrag_contracts::Timestamp::UNIX_EPOCH;
 
     let error = webhook_outbox_audit_cursor(Some(created_at), None);
 

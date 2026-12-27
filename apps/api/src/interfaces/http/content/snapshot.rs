@@ -194,7 +194,7 @@ pub(crate) async fn mark_snapshot_import_operation_ready(
             SettleAsyncOperationCommand {
                 operation_id,
                 status: ASYNC_OP_STATUS_READY.to_string(),
-                completed_at: Some(chrono::Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_code: None,
                 result_json: Some(result_json),
             },
@@ -257,7 +257,7 @@ pub(crate) async fn mark_snapshot_import_operation_failed(
             UpdateAsyncOperationCommand {
                 operation_id,
                 status: ASYNC_OP_STATUS_FAILED.to_string(),
-                completed_at: Some(chrono::Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_code: Some(failure_code.to_string()),
             },
         )
@@ -424,8 +424,7 @@ pub async fn export_library_snapshot(
     let stream = tokio_util::io::ReaderStream::new(reader);
     let body = Body::from_stream(stream);
 
-    let filename =
-        format!("library-{}-{}.tar.zst", library.slug, chrono::Utc::now().format("%Y%m%dT%H%M%S"));
+    let filename = format!("library-{}-{}.tar.zst", library.slug, snapshot_timestamp()?);
     let disposition = format!("attachment; filename=\"{filename}\"");
     // Content-Encoding: identity opts out of the global CompressionLayer —
     // the body is already compressed (zstd) and double-compressing would
@@ -521,6 +520,12 @@ pub async fn import_library_snapshot(
             archive_bytes,
         }),
     ))
+}
+
+pub(crate) fn snapshot_timestamp() -> Result<String, ApiError> {
+    time::UtcDateTime::now()
+        .format(time::macros::format_description!("[year][month][day]T[hour][minute][second]"))
+        .map_err(|error| ApiError::internal_with_log(error, "format snapshot timestamp"))
 }
 
 /// The snapshot spool enforces its own ingress limit for large archives.

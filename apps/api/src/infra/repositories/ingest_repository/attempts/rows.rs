@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -12,9 +12,9 @@ pub struct IngestAttemptRow {
     pub knowledge_generation_id: Option<Uuid>,
     pub attempt_state: String,
     pub current_stage: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub heartbeat_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub heartbeat_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
     pub failure_class: Option<String>,
     pub failure_code: Option<String>,
     pub failure_message: Option<String>,
@@ -31,9 +31,9 @@ pub struct NewIngestAttempt {
     pub knowledge_generation_id: Option<Uuid>,
     pub attempt_state: String,
     pub current_stage: Option<String>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub heartbeat_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
+    pub heartbeat_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
     pub failure_class: Option<String>,
     pub failure_code: Option<String>,
     pub failure_message: Option<String>,
@@ -48,8 +48,8 @@ pub struct UpdateIngestAttempt {
     pub knowledge_generation_id: Option<Uuid>,
     pub attempt_state: String,
     pub current_stage: Option<String>,
-    pub heartbeat_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub heartbeat_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
     pub failure_class: Option<String>,
     pub failure_code: Option<String>,
     pub failure_message: Option<String>,

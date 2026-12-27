@@ -158,7 +158,7 @@ class MockProviderHandler(BaseHTTPRequestHandler):
 
         try:
             payload = json.loads(self.rfile.read(length))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except UnicodeDecodeError, json.JSONDecodeError:
             self._send_error(HTTPStatus.BAD_REQUEST, "request body must be valid JSON")
             return None
         if not isinstance(payload, dict):

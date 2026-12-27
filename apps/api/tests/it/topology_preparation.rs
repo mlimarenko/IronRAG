@@ -192,14 +192,14 @@ async fn expired_attempts_are_fenced_and_eventually_fail() -> Result<()> {
         let first = preparation::claim_next(&fixture.state).await?.context("initial claim")?;
         for attempt in 1..=3 {
             sqlx::query("update maintenance_job_run set cursor_json=jsonb_set(cursor_json,'{active,heartbeat_at}',to_jsonb($2::text)) where id=$1")
-                .bind(first.row_id).bind((chrono::Utc::now()-chrono::Duration::minutes(3)).to_rfc3339()).execute(&fixture.state.persistence.postgres).await?;
+                .bind(first.row_id).bind((ironrag_contracts::Timestamp::now()-time::SignedDuration::minutes(3)).to_rfc3339()).execute(&fixture.state.persistence.postgres).await?;
             let _ = preparation::claim_next(&fixture.state).await?;
             let status = preparation::status(&fixture.state, fixture.library_id, admitted.id).await?;
             ensure!(status.attempts == attempt);
             if attempt == 3 { ensure!(status.status == PreparationStatus::Failed); break; }
             ensure!(status.status == PreparationStatus::Retrying);
             sqlx::query("update maintenance_job_run set cursor_json=jsonb_set(cursor_json,'{records,1,retry_at}',to_jsonb($2::text)) where id=$1")
-                .bind(first.row_id).bind((chrono::Utc::now()-chrono::Duration::seconds(1)).to_rfc3339()).execute(&fixture.state.persistence.postgres).await?;
+                .bind(first.row_id).bind((ironrag_contracts::Timestamp::now()-time::SignedDuration::seconds(1)).to_rfc3339()).execute(&fixture.state.persistence.postgres).await?;
             ensure!(preparation::claim_next(&fixture.state).await?.is_some());
         }
         ensure!(!preparation::finish_success(&fixture.state, &first, artifact).await?);
@@ -256,7 +256,7 @@ async fn real_readiness_loss_and_restoration_supersede_ready_receipt() -> Result
         let auth = graph_auth(&fixture).await?;
         let descriptor = prepare_graph(&fixture, auth.clone()).await?;
         let revision = ironrag_backend::infra::repositories::content_fingerprint_repository::get_current_revision_id(&fixture.state.persistence.postgres, document).await?.context("current revision")?;
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         fixture.state.document_store.update_revision_readiness(ironrag_backend::infra::knowledge_plane::RevisionReadinessUpdate {
             revision_id: revision, text_state: "accepted", vector_state: "ready", graph_state: "ready",
             text_readable_at: None, vector_ready_at: Some(now), graph_ready_at: Some(now), superseded_by_revision_id: None,
@@ -311,14 +311,14 @@ async fn cleanup_retries_owned_debt_after_storage_failure() -> Result<()> {
         tokio::fs::create_dir(&path).await?;
         let pg = &fixture.state.persistence.postgres;
         sqlx::query("update maintenance_job_run set cursor_json=jsonb_set(jsonb_set(cursor_json,'{records,0,expires_at}',to_jsonb($2::text)),'{debts,0,not_before}',to_jsonb($2::text)) where scope_id=$1 and class='graph.topology-preparation'")
-            .bind(fixture.library_id).bind((chrono::Utc::now()-chrono::Duration::minutes(1)).to_rfc3339()).execute(pg).await?;
+            .bind(fixture.library_id).bind((ironrag_contracts::Timestamp::now()-time::SignedDuration::minutes(1)).to_rfc3339()).execute(pg).await?;
         preparation::cleanup_due(&fixture.state).await?;
         let debt: i64 = sqlx::query_scalar("select jsonb_array_length(cursor_json->'debts')::bigint from maintenance_job_run where scope_id=$1 and class='graph.topology-preparation'").bind(fixture.library_id).fetch_one(pg).await?;
         ensure!(debt == 1, "failed deletion must retain its debt");
         tokio::fs::remove_dir(&path).await?;
         tokio::fs::rename(&saved, &path).await?;
         sqlx::query("update maintenance_job_run set cursor_json=jsonb_set(cursor_json,'{debts,0,not_before}',to_jsonb($2::text)) where scope_id=$1 and class='graph.topology-preparation'")
-            .bind(fixture.library_id).bind((chrono::Utc::now()-chrono::Duration::minutes(1)).to_rfc3339()).execute(pg).await?;
+            .bind(fixture.library_id).bind((ironrag_contracts::Timestamp::now()-time::SignedDuration::minutes(1)).to_rfc3339()).execute(pg).await?;
         preparation::cleanup_due(&fixture.state).await?;
         let debt: i64 = sqlx::query_scalar("select jsonb_array_length(cursor_json->'debts')::bigint from maintenance_job_run where scope_id=$1 and class='graph.topology-preparation'").bind(fixture.library_id).fetch_one(pg).await?;
         ensure!(debt == 0 && !tokio::fs::try_exists(path).await?);
@@ -343,7 +343,7 @@ async fn full_cleanup_debt_returns_retryable_503_until_reclaimed() -> Result<()>
         ).bind(fixture.library_id).fetch_one(pg).await?;
         cursor["records"][0]["status"] = serde_json::json!("failed");
         cursor["records"][0]["error_code"] = serde_json::json!("injected_failure");
-        let due = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        let due = (ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(1)).to_rfc3339();
         let debts: Vec<serde_json::Value> = (0..32).map(|_| {
             let attempt = Uuid::now_v7();
             serde_json::json!({

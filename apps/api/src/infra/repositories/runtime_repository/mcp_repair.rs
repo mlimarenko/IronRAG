@@ -1,5 +1,6 @@
-use chrono::{DateTime, Duration, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{PgPool, Postgres, Transaction};
+use time::SignedDuration;
 use uuid::Uuid;
 
 use crate::infra::repositories::ai_repository::pricing::{
@@ -22,7 +23,7 @@ pub(crate) struct McpRepairRoot {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct McpRepairOffer {
     pub id: Uuid,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 #[derive(Debug)]
@@ -157,9 +158,9 @@ pub(crate) async fn issue(
     scope: &RequiredFinancialScope,
     session_fingerprint: [u8; 32],
     root: McpRepairRoot,
-    window: Duration,
+    window: SignedDuration,
 ) -> Result<McpRepairOffer, McpRepairError> {
-    if window <= Duration::zero() {
+    if window <= SignedDuration::ZERO {
         return Err(McpRepairError::Refused);
     }
     let mut tx = begin_repair_transaction(pool).await?;
@@ -176,10 +177,8 @@ pub(crate) async fn issue(
     {
         return Err(McpRepairError::Refused);
     }
-    let now: DateTime<Utc> =
-        sqlx::query_scalar("select clock_timestamp()").fetch_one(&mut *tx).await?;
-    let expires_at =
-        now.checked_add_signed(window).ok_or(McpRepairError::Refused)?.min(grant.cutoff);
+    let now: Timestamp = sqlx::query_scalar("select clock_timestamp()").fetch_one(&mut *tx).await?;
+    let expires_at = now.checked_add(window).ok_or(McpRepairError::Refused)?.min(grant.cutoff);
     if expires_at <= now {
         return Err(McpRepairError::Refused);
     }
@@ -211,8 +210,7 @@ pub(crate) async fn consume(
     {
         return Err(McpRepairError::Refused);
     }
-    let now: DateTime<Utc> =
-        sqlx::query_scalar("select clock_timestamp()").fetch_one(&mut *tx).await?;
+    let now: Timestamp = sqlx::query_scalar("select clock_timestamp()").fetch_one(&mut *tx).await?;
     if offer.expires_at <= now || grant.cutoff <= now || offer.expires_at > grant.cutoff {
         return Err(McpRepairError::Refused);
     }

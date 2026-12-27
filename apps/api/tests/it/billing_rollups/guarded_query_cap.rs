@@ -178,7 +178,7 @@ async fn exercise(runtime_surface: RuntimeSurfaceKind, embedding: bool) -> Resul
             provider_id: catalog.provider_catalog_id,
             scope_id: Uuid::now_v7(),
             policy_fingerprint: String::new(),
-            cutoff: Utc::now() + chrono::Duration::hours(1),
+            cutoff: ironrag_contracts::Timestamp::now() + time::SignedDuration::hours(1),
             state: FinancialAdmissionState::Active,
             grant_microusd: 20,
             global_limit: 2,

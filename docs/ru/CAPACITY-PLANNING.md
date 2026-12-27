@@ -147,7 +147,8 @@ docker compose exec -T worker cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/m
 
 ```sql
 SELECT name, setting, unit, source FROM pg_settings
-WHERE name IN ('shared_buffers', 'work_mem', 'max_connections', 'maintenance_work_mem');
+WHERE name IN ('shared_buffers', 'work_mem', 'max_connections', 'maintenance_work_mem',
+               'io_method', 'effective_io_concurrency', 'maintenance_io_concurrency');
 
 SELECT round(100.0 * sum(heap_blks_hit)
              / nullif(sum(heap_blks_hit + heap_blks_read), 0), 1) AS hit_pct
@@ -165,6 +166,12 @@ FROM pg_statio_user_tables;
   и `io_max_workers`, а не `io_workers`. После `REINDEX INDEX CONCURRENTLY`
   индекса по выражению выполните `ANALYZE` его таблицы и сравните оценки строк
   с фактическим планом.
+- pgvector 1.0 поддерживает асинхронное чтение индексов. Для встроенной БД
+  задайте `IRONRAG_POSTGRES_EFFECTIVE_IO_CONCURRENCY` в Compose или
+  `dependencies.postgres.effectiveIoConcurrency` в Helm (0–1000). Без настройки
+  действует значение сервера. Ноль отключает упреждающее чтение. Подбирайте
+  значение на целевых дисках с индексом больше кеша: замера на прогретом
+  кеше недостаточно. Внешнюю БД настраивайте отдельно.
 
 Для векторов умножьте число строк на размерность и на 4 байта для `vector`
 до 2000 компонент включительно или на 2 байта для `halfvec` выше 2000.
@@ -195,3 +202,11 @@ FROM pg_statio_user_tables;
 Если приближенный поиск недобрал результаты, для небольшого набора возможен
 точный повтор. Последний параметр ограничивает размер набора по манифесту;
 `0` отключает повтор. Сравнивайте полноту выдачи, задержки и память вместе.
+
+Для типичных запросов чтения используйте `EXPLAIN (ANALYZE, BUFFERS, SETTINGS)`.
+Проверьте имя индекса, сколько строк отбросили фильтры и насколько оценки числа
+строк отличаются от факта. IronRAG локально задает `hnsw.iterative_scan = strict_order`.
+Это сохраняет порядок по расстоянию, но не гарантирует точный набор результатов.
+Сравните идентификаторы первых k результатов с точным поиском при тех же
+фильтрах библиотеки, модели, времени и видимости. На тех же запросах измерьте
+p95, p99 и загрузку CPU. Полная страница сама по себе не доказывает полноту поиска.

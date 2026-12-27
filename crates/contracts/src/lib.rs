@@ -3,6 +3,9 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod timestamp;
+pub use timestamp::Timestamp;
+
 /// Administration and operator-facing transport contracts.
 pub mod admin;
 /// Shared AI binding purpose contracts.

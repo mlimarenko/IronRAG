@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{Executor, FromRow, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -130,11 +130,11 @@ struct PgChunkVectorRow {
     embedding_model_key: String,
     vector_kind: String,
     dimensions: i32,
-    vector_text: String,
+    embedding: pgvector::Vector,
     freshness_generation: i64,
-    created_at: DateTime<Utc>,
-    occurred_at: Option<DateTime<Utc>>,
-    occurred_until: Option<DateTime<Utc>>,
+    created_at: Timestamp,
+    occurred_at: Option<Timestamp>,
+    occurred_until: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -146,9 +146,9 @@ struct PgEntityVectorRow {
     embedding_model_key: String,
     vector_kind: String,
     dimensions: i32,
-    vector_text: String,
+    embedding: pgvector::Vector,
     freshness_generation: i64,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]

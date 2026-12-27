@@ -6,7 +6,6 @@ mod repair;
 mod transport;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::Utc;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -125,7 +124,7 @@ impl QueryGroundingFixture {
             chunk_id,
             content_text,
         } = seed;
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         self.document_store
             .upsert_document(&KnowledgeDocumentRow {
@@ -498,7 +497,7 @@ fn admitted_query_turns_fit_the_default_worker_stack() -> Result<()> {
                     technical_facts: vec![fact],
                 };
                 let revisions = fixture
-                    .seed_authoritative_document_revisions(&seed, Utc::now(), seed.chunk_ids.len())
+                    .seed_authoritative_document_revisions(&seed, ironrag_contracts::Timestamp::now(), seed.chunk_ids.len())
                     .await?;
                 fixture.seed_authoritative_chunks(&seed, &revisions).await?;
                 let fingerprint = repositories::content_fingerprint_repository::get_library_readable_content_fingerprint(
@@ -894,7 +893,7 @@ impl QueryGroundingAppFixture {
         .await
         .context("failed to create grounded execution with authoritative evidence")?;
 
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let revision_document_ids =
             self.seed_authoritative_document_revisions(&seed, now, seed.chunk_ids.len()).await?;
         self.seed_authoritative_chunks(&seed, &revision_document_ids).await?;
@@ -929,7 +928,7 @@ impl QueryGroundingAppFixture {
     async fn seed_authoritative_document_revisions(
         &self,
         seed: &AuthoritativeEvidenceSeed<'_>,
-        now: chrono::DateTime<Utc>,
+        now: ironrag_contracts::Timestamp,
         chunk_count: usize,
     ) -> Result<std::collections::BTreeMap<Uuid, Uuid>> {
         let AuthoritativeEvidenceSeed { query_text, structured_blocks, technical_facts, .. } = seed;
@@ -1529,7 +1528,7 @@ fn sample_query_execution(
         active_stage: Some(RuntimeStageKind::Retrieve),
         query_text: query_text.to_string(),
         failure_code: None,
-        started_at: Utc::now(),
+        started_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -1538,7 +1537,7 @@ fn sample_context_bundle(
     library_id: Uuid,
     execution: &QueryExecution,
 ) -> KnowledgeContextBundleRow {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     KnowledgeContextBundleRow {
         bundle_id: deterministic_context_bundle_id(execution.id),
         workspace_id,
@@ -1617,7 +1616,7 @@ fn sample_trace(
     execution_id: Uuid,
     bundle_id: Uuid,
 ) -> KnowledgeRetrievalTraceRow {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     KnowledgeRetrievalTraceRow {
         trace_id: Uuid::now_v7(),
         workspace_id,
@@ -1676,14 +1675,14 @@ fn sample_async_operation(
         // A query execution never runs the ingest failure finalisation, so the
         // server holds no terminal disposition for it.
         failure_disposition: None,
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
         completed_at: matches!(
             status,
             OpsAsyncOperationStatus::Ready
                 | OpsAsyncOperationStatus::Failed
                 | OpsAsyncOperationStatus::Canceled
         )
-        .then(Utc::now),
+        .then(ironrag_contracts::Timestamp::now),
         // A query execution publishes its answer through its own surface, not
         // through the operation envelope.
         result_json: None,
@@ -1719,7 +1718,7 @@ fn sample_chunk_edge(bundle_id: Uuid, chunk_id: Uuid) -> KnowledgeBundleChunkEdg
         rank: 1,
         score: 0.91,
         inclusion_reason: Some("lexical_grounding".to_string()),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -1730,7 +1729,7 @@ fn sample_entity_edge(bundle_id: Uuid, entity_id: Uuid) -> KnowledgeBundleEntity
         rank: 1,
         score: 0.87,
         inclusion_reason: Some("entity_grounding".to_string()),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -1741,7 +1740,7 @@ fn sample_relation_edge(bundle_id: Uuid, relation_id: Uuid) -> KnowledgeBundleRe
         rank: 1,
         score: 0.84,
         inclusion_reason: Some("relation_grounding".to_string()),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -1752,7 +1751,7 @@ fn sample_evidence_edge(bundle_id: Uuid, evidence_id: Uuid) -> KnowledgeBundleEv
         rank: 1,
         score: 0.83,
         inclusion_reason: Some("evidence_grounding".to_string()),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -1763,7 +1762,7 @@ fn sample_chunk_reference(bundle_id: Uuid, chunk_id: Uuid) -> KnowledgeBundleChu
         rank: 1,
         score: 0.91,
         inclusion_reason: Some("lexical_grounding".to_string()),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -1774,7 +1773,7 @@ fn sample_entity_reference(bundle_id: Uuid, entity_id: Uuid) -> KnowledgeBundleE
         rank: 1,
         score: 0.87,
         inclusion_reason: Some("entity_grounding".to_string()),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -1788,7 +1787,7 @@ fn sample_relation_reference(
         rank: 1,
         score: 0.84,
         inclusion_reason: Some("relation_grounding".to_string()),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -1802,7 +1801,7 @@ fn sample_evidence_reference(
         rank: 1,
         score: 0.83,
         inclusion_reason: Some("evidence_grounding".to_string()),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -1830,7 +1829,7 @@ fn sample_structured_block_row(seed: StructuredBlockRowSeed<'_>) -> KnowledgeStr
         heading_trail,
         section_path,
     } = seed;
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let block_id = Uuid::now_v7();
     KnowledgeStructuredBlockRow {
         block_id,
@@ -1879,7 +1878,7 @@ fn sample_technical_fact_row(seed: TechnicalFactRowSeed<'_>) -> KnowledgeTechnic
         support_block_ids,
         support_chunk_ids,
     } = seed;
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let fact_id = Uuid::now_v7();
     KnowledgeTechnicalFactRow {
         fact_id,
@@ -1978,8 +1977,8 @@ fn typed_bundle_reference_rows_cover_all_grounding_kinds() {
                 "answerable": true,
                 "grounding_kind": "hybrid"
             }),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
+            updated_at: ironrag_contracts::Timestamp::now(),
         },
         chunk_references: vec![chunk_reference],
         entity_references: vec![entity_reference],
@@ -2297,7 +2296,7 @@ async fn setup_structured_block_repository_bounds_and_deduplicates_lanes() -> Re
                 section_path: Vec::new(),
             }),
         ];
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         fixture
             .document_store
             .replace_structured_revision_artifact(
@@ -4474,7 +4473,7 @@ async fn ui_conversation_rename_and_delete_are_owner_guarded_and_durable() -> Re
                 turn_count: 0,
                 failure_code: None,
                 failure_summary_redacted: None,
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await?;
@@ -4822,14 +4821,14 @@ async fn interrupted_query_execution_cleanup_is_atomic_and_idempotent() -> Resul
 
         sqlx::query("update runtime_execution set accepted_at = $2 where id = $1")
             .bind(runtime_execution_id)
-            .bind(Utc::now() - chrono::Duration::minutes(10))
+            .bind(ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(10))
             .execute(&fixture.postgres)
             .await?;
 
         assert_eq!(
             query_repository::reap_stale_query_executions(
                 &fixture.postgres,
-                Utc::now() - chrono::Duration::minutes(5),
+                ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(5),
                 10,
             )
             .await?,
@@ -4838,7 +4837,7 @@ async fn interrupted_query_execution_cleanup_is_atomic_and_idempotent() -> Resul
         assert_eq!(
             query_repository::reap_stale_query_executions(
                 &fixture.postgres,
-                Utc::now() - chrono::Duration::minutes(5),
+                ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(5),
                 10,
             )
             .await?,
@@ -4951,8 +4950,8 @@ async fn entity_neighborhood_filters_out_context_bundle_vertices() -> Result<()>
                 support_count: 1,
                 freshness_generation: 1,
                 entity_state: "active".to_string(),
-                created_at: Some(Utc::now()),
-                updated_at: Some(Utc::now()),
+                created_at: Some(ironrag_contracts::Timestamp::now()),
+                updated_at: Some(ironrag_contracts::Timestamp::now()),
             })
             .await
             .context("failed to seed entity for traversal regression")?;

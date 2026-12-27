@@ -75,8 +75,8 @@ fn make_block(
         parent_block_id,
         table_coordinates_json: None,
         code_language: None,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -97,8 +97,8 @@ fn make_structured_revision(
         chunk_count: 0,
         typed_fact_count: 0,
         outline_json: serde_json::json!({}),
-        prepared_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        prepared_at: ironrag_contracts::Timestamp::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     }
 }
 

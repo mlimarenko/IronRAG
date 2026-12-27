@@ -490,7 +490,8 @@ async fn fenced_admission_releases_the_api_connection_before_the_rebuild_finishe
                 pool,
                 fixture.library_id,
                 RuntimeGraphRebuildCoordination::FenceWriters {
-                    deadline: chrono::Utc::now() + chrono::Duration::minutes(1),
+                    deadline: ironrag_contracts::Timestamp::now()
+                        + time::SignedDuration::minutes(1),
                 },
             )
             .await?
@@ -1947,7 +1948,7 @@ async fn check_pending_intent_replacement(fixture: &ContentLifecycleFixture) -> 
         pool,
         copy.id,
         "deleted",
-        Some(chrono::Utc::now()),
+        Some(ironrag_contracts::Timestamp::now()),
     )
     .await?
     .context("second copy")?;

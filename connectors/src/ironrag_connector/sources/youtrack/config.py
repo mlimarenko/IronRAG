@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import Field, SecretStr, field_validator
@@ -14,6 +12,7 @@ class YouTrackSettings(BaseConnectorSettings):
     youtrack_base_url: str
     youtrack_token: SecretStr
 
+    sync_concurrency: int = Field(default=16, ge=1, le=64)
     youtrack_page_size: int = Field(default=100, ge=1, le=500)
     youtrack_retry_max: int = Field(default=5, ge=0, le=20)
     youtrack_retry_backoff_seconds: float = Field(default=1.0, ge=0.1)

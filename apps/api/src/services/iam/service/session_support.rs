@@ -2,7 +2,6 @@ use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
-use chrono::Utc;
 
 use super::*;
 use crate::shared::auth_tokens::{hash_session_secret, mint_plaintext_session_secret};
@@ -43,7 +42,8 @@ pub(super) async fn issue_session_for_user(
     email: &str,
     display_name: &str,
 ) -> Result<AuthenticateSessionOutcome, ApiError> {
-    let expires_at = state.ui_session_cookie.lifetime.absolute_expiry_at(Utc::now());
+    let expires_at =
+        state.ui_session_cookie.lifetime.absolute_expiry_at(ironrag_contracts::Timestamp::now());
     let session_secret = Zeroizing::new(mint_plaintext_session_secret());
     let session = iam_repository::create_session(
         &state.persistence.postgres,

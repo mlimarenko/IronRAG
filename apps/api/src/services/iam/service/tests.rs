@@ -1,4 +1,3 @@
-use chrono::Utc;
 use uuid::Uuid;
 
 use super::bootstrap_support::validate_email;
@@ -38,7 +37,7 @@ fn iam_commands_and_outcomes_redact_all_plaintext_credentials() {
         login: "owner".into(),
         email: "owner@example.com".into(),
         display_name: "Owner".into(),
-        expires_at: Utc::now(),
+        expires_at: ironrag_contracts::Timestamp::now(),
     };
     let token = MintApiTokenOutcome {
         token: "raw-api-token-regression".into(),

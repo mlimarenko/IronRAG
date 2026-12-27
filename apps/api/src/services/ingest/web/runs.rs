@@ -177,7 +177,7 @@ impl WebIngestService {
         ingest_repository::settle_web_ingest_mutation_item(
             &state.persistence.postgres,
             mutation_item_id,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await
         .map_err(|error| ApiError::internal_with_log(error, "settle materialized web page"))
@@ -215,7 +215,7 @@ impl WebIngestService {
         ingest_repository::request_web_run_cancellation(
             &state.persistence.postgres,
             run_id,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await
         .map_err(|e| ApiError::internal_with_log(e, "request web run cancellation"))?;

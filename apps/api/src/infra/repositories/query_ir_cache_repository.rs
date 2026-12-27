@@ -10,7 +10,7 @@
 //! (`QUERY_IR_CACHE_MAX_AGE_DAYS`) keeps cold rows from accumulating
 //! indefinitely.
 
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
@@ -23,7 +23,7 @@ pub struct QueryIrCacheRow {
     pub provider_kind: Option<String>,
     pub model_name: Option<String>,
     pub usage_json: Value,
-    pub compiled_at: DateTime<Utc>,
+    pub compiled_at: Timestamp,
 }
 
 /// Compiled result and provenance persisted under one library-scoped cache key.

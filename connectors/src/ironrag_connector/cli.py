@@ -17,8 +17,6 @@ configured credential and exits. It selects no source item and starts no
 server, so it lives on the same entry point rather than in a second binary.
 """
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import json
@@ -26,8 +24,6 @@ import sys
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, redirect_stdout
 from uuid import UUID
-
-import uvicorn
 
 from .config import BaseConnectorSettings
 from .ironrag import IngestJobExecution, IronRagClient, OperationHandle
@@ -274,6 +270,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             return [make_handler(settings, adapter, orchestrator)]
 
     app = build_app(settings, plugin.adapter_factory, webhook_factory=webhook_factory)
+    import uvicorn
+
     uvicorn.run(
         app,
         host=settings.host,

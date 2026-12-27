@@ -1,7 +1,7 @@
 # PostgreSQL image
 
 The database image extends a pinned pgvector image with PostgreSQL 19.0 and
-vector 0.8.7. The Dockerfile lists the Debian security pins once. The build
+vector 1.0.0. The Dockerfile lists the Debian security pins once. The build
 upgrades only installed packages, checks every installed version against its
 pin, and rejects changes outside that list and the explicit purge list.
 

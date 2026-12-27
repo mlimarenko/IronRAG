@@ -1,7 +1,5 @@
 """Translate BookStack page events into policy-controlled updates and deletes."""
 
-from __future__ import annotations
-
 import hmac
 from enum import StrEnum
 from hashlib import sha256

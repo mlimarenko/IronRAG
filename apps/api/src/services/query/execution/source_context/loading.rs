@@ -42,8 +42,8 @@ pub(super) struct SourceContextLoadScope<'a> {
 
 /// Time and focus bounds of the fallback structured search.
 pub(super) struct FallbackStructuredSearchInput {
-    pub(super) temporal_start: Option<chrono::DateTime<chrono::Utc>>,
-    pub(super) temporal_end: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) temporal_start: Option<ironrag_contracts::Timestamp>,
+    pub(super) temporal_end: Option<ironrag_contracts::Timestamp>,
     pub(super) include_long_focus_terms: bool,
 }
 

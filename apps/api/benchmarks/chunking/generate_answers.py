@@ -156,7 +156,7 @@ def run(args: argparse.Namespace) -> None:
         root,
         local_files_only=True,
         trust_remote_code=False,
-        torch_dtype=torch.float32,
+        dtype=torch.float32,
         attn_implementation="eager",
     )
     model.eval()

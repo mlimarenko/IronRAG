@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use anyhow::Context;
-use chrono::Utc;
+
 use tracing::warn;
 use uuid::Uuid;
 
@@ -247,7 +247,7 @@ pub(super) async fn run_graph_refresh(
         return Err(cancellation.error(job.id));
     }
 
-    let completed_at = Utc::now();
+    let completed_at = ironrag_contracts::Timestamp::now();
     let publication = ingest_repository::publish_graph_refresh_success_with_graph_guard(
         publication_guard,
         &ingest_repository::PublishGraphRefreshSuccess {
@@ -497,7 +497,7 @@ async fn finalize_superseded_graph_refresh(
     started_at: Instant,
 ) -> anyhow::Result<GraphRefreshOutcome> {
     let IngestStageContext { state, job, document_id, revision_id, attempt_id, .. } = *context;
-    let completed_at = Utc::now();
+    let completed_at = ironrag_contracts::Timestamp::now();
     let terminal_event = ingest_repository::NewIngestStageEvent::from(
         RecordStageEventCommand::for_graph_materialization(
             attempt_id,

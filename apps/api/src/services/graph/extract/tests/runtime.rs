@@ -115,7 +115,7 @@ async fn graph_runtime_stage_failure_summary_does_not_persist_diagnostic_text() 
             stage_state: RuntimeStageState::Failed,
             deterministic: false,
             failure: Some(&failure),
-            started_at: Some(chrono::Utc::now()),
+            started_at: Some(ironrag_contracts::Timestamp::now()),
         },
     );
 

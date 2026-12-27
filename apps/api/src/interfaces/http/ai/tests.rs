@@ -34,7 +34,7 @@ fn account_request_debug_redacts_key_and_untrusted_base_url() {
         api_key: Some("updated-key-regression".into()),
         base_url: Some("https://host.example/?token=updated-query-secret".into()),
         credential_state: "active".into(),
-        expected_updated_at: chrono::Utc::now(),
+        expected_updated_at: ironrag_contracts::Timestamp::now(),
     };
 
     let debug = format!("{create:?} {update:?}");

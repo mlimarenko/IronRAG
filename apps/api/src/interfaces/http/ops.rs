@@ -61,7 +61,7 @@ pub struct OpsLibraryStateSummaryResponse {
     pub degraded_state: String,
     pub latest_knowledge_generation_id: Option<Uuid>,
     pub knowledge_generation_state: Option<String>,
-    pub last_recomputed_at: chrono::DateTime<chrono::Utc>,
+    pub last_recomputed_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -71,8 +71,8 @@ pub struct OpsLibraryWarningResponse {
     pub library_id: Uuid,
     pub warning_kind: String,
     pub severity: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: ironrag_contracts::Timestamp,
+    pub resolved_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -83,8 +83,8 @@ pub struct KnowledgeGenerationResponse {
     pub generation_kind: String,
     pub generation_state: String,
     pub source_revision_id: Option<Uuid>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: ironrag_contracts::Timestamp,
+    pub completed_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -938,7 +938,7 @@ pub async fn get_library_dashboard(
         search_statuses: Vec::new(),
         filters: Default::default(),
         search_ranges: Default::default(),
-        snapshot_at: chrono::Utc::now(),
+        snapshot_at: ironrag_contracts::Timestamp::now(),
         sort: crate::infra::repositories::content_document_list_repository::DocumentListSortColumn::CreatedAt,
         sort_desc: true,
         status_filter: Vec::new(),

@@ -360,7 +360,7 @@ pub async fn update_service_identity_metadata_with_transaction(
     transaction: &mut PgConnection,
     principal_id: Uuid,
     label: Option<&str>,
-    expires_at: Option<Option<DateTime<Utc>>>,
+    expires_at: Option<Option<Timestamp>>,
 ) -> Result<(), sqlx::Error> {
     let has_expires_at = expires_at.is_some();
     let expires_at_value = expires_at.flatten();

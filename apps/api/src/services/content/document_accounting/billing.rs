@@ -103,8 +103,8 @@ pub(super) struct PipelineStageBilling {
     pub(super) currency: Option<String>,
     pub(super) provider_kind: Option<String>,
     pub(super) model_name: Option<String>,
-    pub(super) started_at: Option<DateTime<Utc>>,
-    pub(super) finished_at: Option<DateTime<Utc>>,
+    pub(super) started_at: Option<Timestamp>,
+    pub(super) finished_at: Option<Timestamp>,
     pub(super) elapsed_ms: Option<i64>,
     pub(super) call_counts: PipelineCallCounts,
 }
@@ -119,8 +119,8 @@ pub(super) struct PipelineBillingRow {
     pub(super) mixed_currency: bool,
     pub(super) provider_kind: Option<String>,
     pub(super) model_name: Option<String>,
-    pub(super) stage_started_at: Option<DateTime<Utc>>,
-    pub(super) stage_finished_at: Option<DateTime<Utc>>,
+    pub(super) stage_started_at: Option<Timestamp>,
+    pub(super) stage_finished_at: Option<Timestamp>,
     pub(super) total_provider_call_count: i64,
     pub(super) provider_call_count: i64,
     pub(super) priced_provider_call_count: i64,
@@ -329,7 +329,7 @@ fn finalize_stage_billing(
         .map(|mut stage| {
             stage.elapsed_ms = match (stage.started_at.as_ref(), stage.finished_at.as_ref()) {
                 (Some(started_at), Some(finished_at)) => {
-                    Some((*finished_at - *started_at).num_milliseconds())
+                    Some(finished_at.millis_since(*started_at))
                 }
                 _ => None,
             };
@@ -375,8 +375,8 @@ fn merge_stage_billing_group(
 
 fn merge_stage_bounds(
     stage: &mut PipelineStageBilling,
-    started_at: Option<DateTime<Utc>>,
-    finished_at: Option<DateTime<Utc>>,
+    started_at: Option<Timestamp>,
+    finished_at: Option<Timestamp>,
 ) {
     if let Some(started_at) = started_at
         && stage.started_at.as_ref().is_none_or(|existing| started_at < *existing)

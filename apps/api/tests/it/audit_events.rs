@@ -11,7 +11,6 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use base64::Engine as _;
-use chrono::Utc;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -301,7 +300,7 @@ impl AuditEventsFixture {
             self.pool(),
             user.principal_id,
             &hash_session_secret(&secret),
-            Utc::now() + chrono::Duration::hours(1),
+            ironrag_contracts::Timestamp::now() + time::SignedDuration::hours(1),
         )
         .await
         .with_context(|| format!("failed to create admin session for {label}"))?;
@@ -348,7 +347,7 @@ impl AuditEventsFixture {
             self.pool(),
             user.principal_id,
             &hash_session_secret(&secret),
-            Utc::now() + chrono::Duration::hours(1),
+            ironrag_contracts::Timestamp::now() + time::SignedDuration::hours(1),
         )
         .await
         .with_context(|| format!("failed to create OIDC admin session for {label}"))?;
@@ -588,7 +587,7 @@ impl AuditEventsFixture {
                 model_catalog_id: model_catalog.id,
                 call_kind: "chat_completion",
                 call_state: "completed",
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -913,7 +912,7 @@ async fn integration_provisioner_owns_catalog_and_mints_only_bounded_child_keys(
                 subject_kind: "catalog_library",
                 subject_id: Some(foreign_library.id),
                 parent_async_operation_id: None,
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_code: None,
             },
         )
@@ -948,7 +947,7 @@ async fn integration_provisioner_owns_catalog_and_mints_only_bounded_child_keys(
                 subject_kind: "catalog_library",
                 subject_id: Some(replay_library_id),
                 parent_async_operation_id: None,
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_code: None,
             },
         )
@@ -1023,7 +1022,7 @@ async fn integration_provisioner_owns_catalog_and_mints_only_bounded_child_keys(
                 subject_kind: "catalog_library",
                 subject_id: Some(retry_library_id),
                 parent_async_operation_id: None,
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_code: Some("planted_delete_failure"),
             },
         )

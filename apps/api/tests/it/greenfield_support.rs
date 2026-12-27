@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -10,8 +9,8 @@ pub(crate) struct GreenfieldWorkspace {
     pub(crate) slug: String,
     pub(crate) name: String,
     pub(crate) status: String,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) updated_at: DateTime<Utc>,
+    pub(crate) created_at: ironrag_contracts::Timestamp,
+    pub(crate) updated_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,8 +21,8 @@ pub(crate) struct GreenfieldLibrary {
     pub(crate) slug: String,
     pub(crate) name: String,
     pub(crate) status: String,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) updated_at: DateTime<Utc>,
+    pub(crate) created_at: ironrag_contracts::Timestamp,
+    pub(crate) updated_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,8 +34,8 @@ pub(crate) struct GreenfieldPrincipal {
     pub(crate) email: String,
     pub(crate) display_name: String,
     pub(crate) status: String,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) updated_at: DateTime<Utc>,
+    pub(crate) created_at: ironrag_contracts::Timestamp,
+    pub(crate) updated_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +57,7 @@ pub(crate) struct GreenfieldGrant {
     pub(crate) target_kind: GreenfieldGrantTargetKind,
     pub(crate) target_id: Uuid,
     pub(crate) permission: String,
-    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,8 +70,8 @@ pub(crate) struct GreenfieldDocument {
     pub(crate) title: String,
     pub(crate) mime_type: String,
     pub(crate) status: String,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) updated_at: DateTime<Utc>,
+    pub(crate) created_at: ironrag_contracts::Timestamp,
+    pub(crate) updated_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +82,7 @@ pub(crate) struct GreenfieldRevision {
     pub(crate) revision_no: i64,
     pub(crate) checksum: String,
     pub(crate) body_text: String,
-    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,10 +94,10 @@ pub(crate) struct GreenfieldAttempt {
     pub(crate) status: String,
     pub(crate) stage: String,
     pub(crate) retry_count: i32,
-    pub(crate) started_at: Option<DateTime<Utc>>,
-    pub(crate) finished_at: Option<DateTime<Utc>>,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) updated_at: DateTime<Utc>,
+    pub(crate) started_at: Option<ironrag_contracts::Timestamp>,
+    pub(crate) finished_at: Option<ironrag_contracts::Timestamp>,
+    pub(crate) created_at: ironrag_contracts::Timestamp,
+    pub(crate) updated_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,7 +111,7 @@ pub(crate) struct GreenfieldAuditEvent {
     pub(crate) subject_id: Option<Uuid>,
     pub(crate) result_kind: String,
     pub(crate) details: Value,
-    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -130,7 +129,7 @@ pub(crate) struct GreenfieldFixtureBundle {
 
 #[must_use]
 pub(crate) fn sample_workspace() -> GreenfieldWorkspace {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     GreenfieldWorkspace {
         id: Uuid::now_v7(),
         slug: "agent-workspace".to_string(),
@@ -143,7 +142,7 @@ pub(crate) fn sample_workspace() -> GreenfieldWorkspace {
 
 #[must_use]
 pub(crate) fn sample_library(workspace_id: Uuid) -> GreenfieldLibrary {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     GreenfieldLibrary {
         id: Uuid::now_v7(),
         workspace_id,
@@ -157,7 +156,7 @@ pub(crate) fn sample_library(workspace_id: Uuid) -> GreenfieldLibrary {
 
 #[must_use]
 pub(crate) fn sample_principal() -> GreenfieldPrincipal {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     GreenfieldPrincipal {
         id: Uuid::now_v7(),
         kind: "user".to_string(),
@@ -182,13 +181,13 @@ pub(crate) fn sample_grant(
         target_kind,
         target_id,
         permission: "read".to_string(),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
 #[must_use]
 pub(crate) fn sample_document(workspace_id: Uuid, library_id: Uuid) -> GreenfieldDocument {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     GreenfieldDocument {
         id: Uuid::now_v7(),
         workspace_id,
@@ -210,13 +209,13 @@ pub(crate) fn sample_revision(document_id: Uuid) -> GreenfieldRevision {
         revision_no: 1,
         checksum: "sha256:sample".to_string(),
         body_text: "Greenfield fixture revision body.".to_string(),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
 #[must_use]
 pub(crate) fn sample_attempt(document_id: Uuid) -> GreenfieldAttempt {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     GreenfieldAttempt {
         id: Uuid::now_v7(),
         document_id,
@@ -247,7 +246,7 @@ pub(crate) fn sample_audit_event(
         details: serde_json::json!({
             "source": "greenfield-fixture",
         }),
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     }
 }
 

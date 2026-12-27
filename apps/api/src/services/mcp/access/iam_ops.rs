@@ -177,7 +177,7 @@ fn map_workspace_membership(membership: &WorkspaceMembership) -> McpIamMembershi
 mod tests {
     use std::collections::BTreeSet;
 
-    use chrono::{DateTime, Utc};
+    use ironrag_contracts::Timestamp;
     use serde_json::json;
     use uuid::Uuid;
 
@@ -196,8 +196,8 @@ mod tests {
         mcp_types::{McpMintIamTokenRequest, McpUpdateIamTokenRequest},
     };
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(seconds)
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + time::SignedDuration::seconds(seconds)
     }
 
     fn auth(is_system_admin: bool) -> AuthContext {

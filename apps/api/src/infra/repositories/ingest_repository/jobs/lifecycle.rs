@@ -115,10 +115,10 @@ pub async fn resume_ingest_job(postgres: &PgPool, job_id: Uuid) -> Result<Option
 pub async fn retry_or_requeue_ingest_job(
     postgres: &PgPool,
     job_id: Uuid,
-    stale_threshold: chrono::Duration,
-    available_at: DateTime<Utc>,
+    stale_threshold: time::SignedDuration,
+    available_at: Timestamp,
 ) -> Result<Option<IngestJobRow>, sqlx::Error> {
-    let stale_seconds = stale_threshold.num_seconds().max(1);
+    let stale_seconds = stale_threshold.whole_seconds().max(1);
     let Some(mut tx) = begin_job_control(postgres, job_id).await? else {
         return Ok(None);
     };
@@ -314,9 +314,9 @@ pub struct StaleIngestLeaseRecovery {
 
 pub async fn recover_stale_ingest_leases(
     postgres: &PgPool,
-    stale_threshold: chrono::Duration,
+    stale_threshold: time::SignedDuration,
 ) -> Result<StaleIngestLeaseRecovery, sqlx::Error> {
-    let stale_seconds = stale_threshold.num_seconds().max(1);
+    let stale_seconds = stale_threshold.whole_seconds().max(1);
 
     // Two classes of stale-lease recovery in one statement:
     //

@@ -66,6 +66,10 @@ spec:
             - {{ printf "shared_buffers=%s" .Values.dependencies.postgres.sharedBuffers | quote }}
             - -c
             - {{ printf "work_mem=%s" .Values.dependencies.postgres.workMem | quote }}
+            {{- if ne .Values.dependencies.postgres.effectiveIoConcurrency nil }}
+            - -c
+            - {{ printf "effective_io_concurrency=%v" .Values.dependencies.postgres.effectiveIoConcurrency | quote }}
+            {{- end }}
             - -c
             - {{ printf "max_wal_size=%s" .Values.dependencies.postgres.maxWalSize | quote }}
             - -c

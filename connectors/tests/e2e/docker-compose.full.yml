@@ -31,11 +31,11 @@ services:
         APP_VERSION: ${IRONRAG_VERSION:-0.0.0-e2e}
     image: ${CONNECTOR_E2E_IMAGE:-ironrag-youtrack:full-e2e}
     env_file:
-      - ${CONNECTOR_E2E_ENV_FILE:-${CONNECTOR_E2E_TMP:-../../../tmp-connector-e2e}/connector.env}
+      - ${CONNECTOR_E2E_ENV_FILE:-${IRONRAG_CONNECTOR_E2E_TMP:-../../../tmp-connector-e2e}/connector.env}
     ports:
       - "127.0.0.1:${CONNECTOR_E2E_PORT:-18188}:8088"
     volumes:
-      - ${CONNECTOR_E2E_ROUTING_FILE:-${CONNECTOR_E2E_TMP:-../../../tmp-connector-e2e}/routing.yaml}:/app/routing.yaml:ro
+      - ${CONNECTOR_E2E_ROUTING_FILE:-${IRONRAG_CONNECTOR_E2E_TMP:-../../../tmp-connector-e2e}/routing.yaml}:/app/routing.yaml:ro
       - connector-state:/var/lib/ironrag-connector
     depends_on:
       mock-provider:

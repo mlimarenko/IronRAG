@@ -23,8 +23,8 @@ fn build_prepared_segment_references_prioritizes_query_matching_headings_and_lim
             freshness_snapshot: json!({}),
             candidate_summary: json!({}),
             assembly_diagnostics: json!({}),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
         chunk_references: Vec::new(),
         entity_references: Vec::new(),
@@ -53,8 +53,8 @@ fn build_prepared_segment_references_prioritizes_query_matching_headings_and_lim
             parent_block_id: None,
             table_coordinates_json: None,
             code_language: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         });
         block_rank_refs.insert(
             block_id,
@@ -84,8 +84,8 @@ fn build_prepared_segment_references_prioritizes_query_matching_headings_and_lim
         parent_block_id: None,
         table_coordinates_json: None,
         code_language: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     });
     block_rank_refs.insert(
         control_heading_id,
@@ -142,8 +142,8 @@ fn build_prepared_segment_references_prefers_rare_query_terms_over_generic_rank(
             freshness_snapshot: json!({}),
             candidate_summary: json!({}),
             assembly_diagnostics: json!({}),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
         chunk_references: Vec::new(),
         entity_references: Vec::new(),
@@ -172,8 +172,8 @@ fn build_prepared_segment_references_prefers_rare_query_terms_over_generic_rank(
             parent_block_id: None,
             table_coordinates_json: None,
             code_language: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
         KnowledgeStructuredBlockRow {
             block_id: focused_block_id,
@@ -193,8 +193,8 @@ fn build_prepared_segment_references_prefers_rare_query_terms_over_generic_rank(
             parent_block_id: None,
             table_coordinates_json: None,
             code_language: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
     ];
     let mut block_rank_refs = HashMap::new();
@@ -253,8 +253,8 @@ fn build_prepared_segment_references_prefers_answer_supported_blocks_over_generi
             freshness_snapshot: json!({}),
             candidate_summary: json!({}),
             assembly_diagnostics: json!({}),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
         chunk_references: Vec::new(),
         entity_references: Vec::new(),
@@ -283,8 +283,8 @@ fn build_prepared_segment_references_prefers_answer_supported_blocks_over_generi
             parent_block_id: None,
             table_coordinates_json: None,
             code_language: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
         KnowledgeStructuredBlockRow {
             block_id: focused_block_id,
@@ -304,8 +304,8 @@ fn build_prepared_segment_references_prefers_answer_supported_blocks_over_generi
             parent_block_id: None,
             table_coordinates_json: None,
             code_language: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
     ];
     let mut block_rank_refs = HashMap::new();

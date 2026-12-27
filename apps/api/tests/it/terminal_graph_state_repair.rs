@@ -13,7 +13,6 @@
 use crate::temp_postgres_database;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -199,7 +198,7 @@ impl TerminalGraphStateFixture {
         graph_contribution_count: i64,
         graph_ready: bool,
     ) -> Result<Uuid> {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let job = ingest_repository::create_ingest_job(
             &self.pool,
             &ingest_repository::NewIngestJob {
@@ -276,7 +275,7 @@ impl TerminalGraphStateFixture {
 
     /// Adds a live `graph_refresh` job so the revision looks in flight.
     async fn plant_queued_job(&self, document_id: Uuid, revision_id: Uuid) -> Result<()> {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let job = ingest_repository::create_ingest_job(
             &self.pool,
             &ingest_repository::NewIngestJob {

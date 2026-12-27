@@ -401,41 +401,22 @@ pub(crate) fn literal_revision_targets(
     targets
 }
 
-pub(super) fn fenced_code_blocks(answer: &str) -> Vec<String> {
-    let mut blocks = Vec::new();
-    let bytes = answer.as_bytes();
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        if !bytes[cursor..].starts_with(b"```") {
-            cursor += utf8_char_len(bytes[cursor]);
-            continue;
+fn fenced_code_blocks(mut answer: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::from_fn(move || {
+        let (_, rest) = answer.split_once("```")?;
+        let (body, tail) = rest.split_once("```")?;
+        answer = tail;
+        let body = body.strip_prefix('\n').or_else(|| body.strip_prefix("\r\n")).unwrap_or(body);
+        let mut lines = body.lines().peekable();
+        lines.next_if(|line| is_fenced_language_hint(line.trim()));
+        let mut normalized = String::new();
+        for line in lines {
+            normalized.push_str(line.trim_end_matches('\r'));
+            normalized.push('\n');
         }
-        let body_start = cursor + 3;
-        let Some(relative_end) = find_subslice(&bytes[body_start..], b"```") else {
-            break;
-        };
-        let body_end = body_start + relative_end;
-        let body = answer[body_start..body_end]
-            .strip_prefix('\n')
-            .or_else(|| answer[body_start..body_end].strip_prefix("\r\n"))
-            .unwrap_or(&answer[body_start..body_end]);
-        let mut lines = body.lines().collect::<Vec<_>>();
-        if lines.first().is_some_and(|line| is_fenced_language_hint(line.trim())) {
-            lines.remove(0);
-        }
-        let normalized = lines
-            .into_iter()
-            .map(|line| line.trim_end_matches('\r'))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string();
-        if !normalized.is_empty() {
-            blocks.push(normalized);
-        }
-        cursor = body_end + 3;
-    }
-    blocks
+        Some(normalized.trim().to_owned())
+    })
+    .filter(|block| !block.is_empty())
 }
 
 pub(super) fn fenced_block_contains_literal(block: &str, literal: &str) -> bool {
@@ -450,25 +431,6 @@ pub(super) fn is_fenced_language_hint(candidate: &str) -> bool {
         && candidate
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '+' | '_' | '.'))
-}
-
-pub(super) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|window| window == needle)
-}
-
-pub(super) fn utf8_char_len(byte: u8) -> usize {
-    if byte < 0x80 {
-        1
-    } else if byte < 0xE0 {
-        2
-    } else if byte < 0xF0 {
-        3
-    } else {
-        4
-    }
 }
 
 pub(super) fn answer_question_for_disposition<'a>(

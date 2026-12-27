@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -630,7 +630,7 @@ pub struct DocumentSummary {
     #[schema(required = true)]
     pub file_size: Option<i64>,
     /// Time at which the document mutation was accepted.
-    pub uploaded_at: DateTime<Utc>,
+    pub uploaded_at: Timestamp,
     /// Operational state of the current ingestion attempt.
     pub status: DocumentStatus,
     /// Highest query capability currently available.
@@ -692,7 +692,7 @@ pub struct LibraryDocumentMetrics {
     /// has paused or failed while a prior revision remains available.
     pub readable: i64,
     /// Time at which the aggregate was recomputed.
-    pub recomputed_at: DateTime<Utc>,
+    pub recomputed_at: Timestamp,
 }
 
 impl LibraryDocumentMetrics {
@@ -814,7 +814,7 @@ pub struct WebIngestRunSummary {
     /// Current candidate-state counters.
     pub counts: WebRunCounts,
     /// Latest observed progress or terminal-state transition.
-    pub last_activity_at: Option<DateTime<Utc>>,
+    pub last_activity_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -836,7 +836,7 @@ pub struct WebIngestRunReceipt {
     /// Machine-stable reason when the mutation or run failed.
     pub failure_code: Option<String>,
     /// Time at which cancellation was accepted, if requested.
-    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub cancel_requested_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]

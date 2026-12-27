@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
@@ -20,8 +20,8 @@ pub struct WebDiscoveredPageRow {
     pub content_type: Option<String>,
     pub http_status: Option<i32>,
     pub snapshot_storage_key: Option<String>,
-    pub discovered_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub discovered_at: Timestamp,
+    pub updated_at: Timestamp,
     pub document_id: Option<Uuid>,
     pub result_revision_id: Option<Uuid>,
     pub mutation_item_id: Option<Uuid>,
@@ -44,8 +44,8 @@ pub struct NewWebDiscoveredPage<'a> {
     pub content_type: Option<&'a str>,
     pub http_status: Option<i32>,
     pub snapshot_storage_key: Option<&'a str>,
-    pub discovered_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub discovered_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
     pub document_id: Option<Uuid>,
     pub result_revision_id: Option<Uuid>,
     pub mutation_item_id: Option<Uuid>,
@@ -61,7 +61,7 @@ pub struct TransitionWebDiscoveredPage<'a> {
     pub classification_detail: Option<&'a str>,
     pub content_type: Option<&'a str>,
     pub http_status: Option<i32>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,7 +78,7 @@ pub struct AssignWebDiscoveredPage<'a> {
     pub document_id: Option<Uuid>,
     pub result_revision_id: Option<Uuid>,
     pub mutation_item_id: Option<Uuid>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
 }
 
 pub async fn create_web_discovered_page(

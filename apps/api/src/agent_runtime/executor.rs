@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde_json::json;
 use std::{future::Future, sync::Arc};
 use tokio::sync::Semaphore;
@@ -73,7 +73,7 @@ pub struct StageCompletion {
     pub deterministic: bool,
     pub failure_code: Option<String>,
     pub failure_summary_redacted: Option<String>,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
 }
 
 impl RuntimeExecutionSession {
@@ -103,7 +103,7 @@ impl RuntimeExecutionSession {
     /// [`RuntimeExecutor::begin_stage`]) and threaded through to
     /// this call; `completed_at` is stamped here, at the moment the
     /// trace row is actually written. The previous behaviour stamped
-    /// both timestamps with the same `Utc::now()` — the runtime
+    /// both timestamps with the same `Timestamp::now()` — the runtime
     /// trace viewer consequently showed every stage as taking ~0 ms,
     /// which made per-stage perf investigation impossible.
     pub fn record_stage(
@@ -111,7 +111,7 @@ impl RuntimeExecutionSession {
         stage_kind: RuntimeStageKind,
         stage_state: RuntimeStageState,
         deterministic: bool,
-        started_at: DateTime<Utc>,
+        started_at: Timestamp,
     ) -> Uuid {
         let record_id = Uuid::now_v7();
         self.trace.stages.push(RuntimeStageRecord {
@@ -123,7 +123,7 @@ impl RuntimeExecutionSession {
             stage_state,
             deterministic,
             started_at,
-            completed_at: Some(Utc::now()),
+            completed_at: Some(Timestamp::now()),
             input_summary_json: json!({}),
             output_summary_json: json!({}),
             failure_code: None,
@@ -152,7 +152,7 @@ impl RuntimeExecutionSession {
             tool_name: None,
             usage_json: None,
             summary_json: json!({}),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         });
         action_id
     }
@@ -174,7 +174,7 @@ fn build_policy_decision(execution_id: Uuid, entry: PolicyDecisionEntry) -> Runt
         reason_summary_redacted: entry
             .reason_summary_redacted
             .unwrap_or_else(|| "runtime policy decision".to_string()),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     }
 }
 
@@ -277,7 +277,7 @@ impl RuntimeExecutor {
         &self,
         session: &mut RuntimeExecutionSession,
         stage_kind: RuntimeStageKind,
-    ) -> Result<DateTime<Utc>, RuntimeExecutionError> {
+    ) -> Result<Timestamp, RuntimeExecutionError> {
         if session.execution.lifecycle_state.is_terminal() {
             let reason_code = session
                 .execution
@@ -300,7 +300,7 @@ impl RuntimeExecutor {
         // policies, and attributing that setup cost to the stage
         // itself is exactly the kind of fudge the old "zero-diff"
         // trace row was hiding.
-        let started_at = Utc::now();
+        let started_at = Timestamp::now();
         let decision = self
             .evaluate_target(TargetEvaluation {
                 execution_id: session.execution.id,
@@ -333,7 +333,7 @@ impl RuntimeExecutor {
                 session.execution.failure_summary_redacted = Some(reason_summary_redacted.clone());
                 session.execution.lifecycle_state = RuntimeLifecycleState::Canceled;
                 session.execution.active_stage = None;
-                session.execution.completed_at = Some(Utc::now());
+                session.execution.completed_at = Some(Timestamp::now());
                 Err(RuntimeExecutionError::PolicyBlocked {
                     decision_kind: decision.decision_kind,
                     reason_code,
@@ -409,7 +409,7 @@ impl RuntimeExecutor {
                         Some(reason_summary_redacted.clone());
                     session.execution.lifecycle_state = RuntimeLifecycleState::Canceled;
                     session.execution.active_stage = None;
-                    session.execution.completed_at = Some(Utc::now());
+                    session.execution.completed_at = Some(Timestamp::now());
                     Err(RuntimeExecutionError::PolicyBlocked {
                         decision_kind: decision.decision_kind,
                         reason_code,
@@ -511,8 +511,8 @@ impl RuntimeExecutor {
                 parallel_action_limit: i32::from(parallel_action_limit),
                 failure_code,
                 failure_summary_redacted,
-                accepted_at: Utc::now(),
-                completed_at: lifecycle_state.is_terminal().then(Utc::now),
+                accepted_at: Timestamp::now(),
+                completed_at: lifecycle_state.is_terminal().then(Timestamp::now),
             },
             decision,
         ))
@@ -590,7 +590,7 @@ impl RuntimeExecutor {
             }
         };
         if session.execution.lifecycle_state.is_terminal() {
-            session.execution.completed_at = Some(Utc::now());
+            session.execution.completed_at = Some(Timestamp::now());
             session.execution.active_stage = None;
         }
     }

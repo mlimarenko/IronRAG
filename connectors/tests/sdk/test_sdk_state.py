@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
@@ -38,6 +39,71 @@ def _observe_materialization(store: StateStore, token: str | None = "A", **chang
         **changes,
     }
     return store.observe_materialization(**args)
+
+
+def test_state_transaction_rolls_back_consumer_transition(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite"
+    store = StateStore(path)
+    library_id = str(UUID(int=1))
+    store.upsert(
+        kind="page",
+        item_id="1",
+        change_token="A",
+        external_key="echo:page:1",
+        ironrag_document_id=str(UUID(int=2)),
+        ironrag_library_id=library_id,
+    )
+    cursor = store.get("page", "1")
+    location = store.get_location("page", "1", library_id)
+    assert cursor is not None and location is not None
+    with closing(sqlite3.connect(path, autocommit=True)) as db:
+        db.execute(
+            "CREATE TRIGGER reject_cursor_delete BEFORE DELETE ON cursor "
+            "BEGIN SELECT RAISE(ABORT, 'rejected'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="rejected"):
+        store.confirm_library_absence(
+            kind="page",
+            item_id="1",
+            ironrag_library_id=library_id,
+            expected_cursor=cursor,
+            expected_location=location,
+        )
+    assert store.get("page", "1") == cursor
+    assert store.get_location("page", "1", library_id) == location
+    store.close()
+    reopened = StateStore(path)
+    assert reopened.get_location("page", "1", library_id) == location
+    reopened.close()
+
+
+def test_transaction_recovers_from_interrupt_and_busy_begin(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite"
+    store = StateStore(path)
+    with pytest.raises(KeyboardInterrupt), store._transaction() as cur:
+        cur.execute("DELETE FROM cursor")
+        raise KeyboardInterrupt
+    with closing(sqlite3.connect(path, autocommit=True)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        store._conn.execute("PRAGMA busy_timeout=0")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            store.confirm_library_absence(
+                kind="page",
+                item_id="1",
+                ironrag_library_id=str(UUID(int=1)),
+                expected_cursor=None,
+                expected_location=None,
+            )
+        other.execute("ROLLBACK")
+    store.record_empty_fetch(
+        kind="page",
+        item_id="1",
+        change_token="A",
+        external_key="echo:page:1",
+        scope_fingerprint="scope",
+    )
+    assert store.get_empty_fetch("page", "1") is not None
+    store.close()
 
 
 def test_visibility_contract_observation_cycles_and_retransmission(tmp_path: Path) -> None:

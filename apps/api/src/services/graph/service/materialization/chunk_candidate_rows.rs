@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use crate::{
@@ -276,8 +276,8 @@ impl GraphService {
             confidence: None,
             extraction_method: "graph_extract".to_string(),
             candidate_state: "active".to_string(),
-            created_at: Some(Utc::now()),
-            updated_at: Some(Utc::now()),
+            created_at: Some(Timestamp::now()),
+            updated_at: Some(Timestamp::now()),
         }
     }
 
@@ -323,8 +323,8 @@ impl GraphService {
             confidence: None,
             extraction_method: "graph_extract".to_string(),
             candidate_state: "active".to_string(),
-            created_at: Some(Utc::now()),
-            updated_at: Some(Utc::now()),
+            created_at: Some(Timestamp::now()),
+            updated_at: Some(Timestamp::now()),
         }
     }
 }

@@ -20,7 +20,12 @@ import { AccountFields, type AccountInput } from './AccountsSection'
 import { AiScopeField, DataBoundary } from './common'
 import { aiScopeLabel } from './labels'
 import { useAiAdminMutations, type useAiAdminData } from './api'
-import { errorText, isProviderSelectableForAccount, providerBaseUrlIsEditable, scopeBody } from './utils'
+import {
+  errorText,
+  isProviderSelectableForAccount,
+  providerBaseUrlIsEditable,
+  scopeBody,
+} from './utils'
 
 type AccountMode = 'existing' | 'new'
 
@@ -96,6 +101,7 @@ function buildWizardModelOptions({
 export function AiWizard({
   data,
   onOpenChange,
+  fallbackFocus,
   selectedScope,
   onScopeChange,
   scopeContext,
@@ -105,6 +111,7 @@ export function AiWizard({
     'availableAccounts' | 'providers' | 'models' | 'isLoading' | 'error' | 'refetch'
   >
   onOpenChange: (open: boolean) => void
+  fallbackFocus?: () => HTMLElement | null
   selectedScope: AIScopeKind
   onScopeChange: (scope: AIScopeKind) => void
   scopeContext: AiScopeContext
@@ -309,6 +316,7 @@ export function AiWizard({
     <Modal
       open
       onOpenChange={onOpenChange}
+      fallbackFocus={fallbackFocus}
       title={t('admin.aiWizard.title')}
       initialFocus={heading}
       wide={currentStep === 'model'}

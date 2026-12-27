@@ -28,6 +28,7 @@ pub(crate) const ANSWER_SOURCE_ROOTS: &[&str] = &[
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    utoipa_config::Config::new().alias_for("Timestamp", "time::OffsetDateTime").write_to_file();
     let migrations_dir = Path::new("migrations");
     let mut migration_files = Vec::new();
 

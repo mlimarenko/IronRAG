@@ -8,7 +8,6 @@ use std::{
 use anyhow::{Context, anyhow, ensure};
 use async_trait::async_trait;
 use axum::Router;
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::Barrier;
@@ -156,7 +155,7 @@ struct SearchChunkProjection<'a> {
     revision_id: Uuid,
     external_key: &'a str,
     matching_chunks: &'a [&'a str],
-    now: DateTime<Utc>,
+    now: ironrag_contracts::Timestamp,
 }
 
 struct McpSearchFixture {
@@ -472,7 +471,7 @@ impl McpSearchFixture {
             )
             .await
             .with_context(|| format!("failed to create knowledge shell for {external_key}"))?;
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let graph_state = if status == "failed" { "failed" } else { "accepted" };
         self.state
             .application_services
@@ -706,7 +705,7 @@ impl McpSearchFixture {
         )
         .await
         .context("failed to create replacement content revision")?;
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         self.state
             .application_services
             .knowledge
@@ -1519,7 +1518,7 @@ async fn extracted_text_matches_are_searchable_without_chunk_rows_and_after_grap
             )
             .await?;
 
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let mut next_span_start = 0i32;
         let ready_blocks = ready_block_texts
             .iter()

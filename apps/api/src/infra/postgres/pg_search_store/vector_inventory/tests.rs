@@ -554,7 +554,7 @@ async fn vector_gc_success_survives_skips_failure_and_reconnect() -> Result<()> 
         assert_eq!(success.last_completed_at, Some(at));
         let observed =
             sample(&pool).await?.gc_last_success_unix_seconds.context("missing sample")?;
-        assert!((observed - at.timestamp_micros() as f64 / 1e6).abs() < 1e-6);
+        assert!((observed - at.unix_micros() as f64 / 1e6).abs() < 1e-6);
         let deferred = complete(lease::Completion::Deferred).await?;
         assert!(deferred.last_completed_at > Some(at));
         assert_eq!(deferred.last_success_at, Some(at));

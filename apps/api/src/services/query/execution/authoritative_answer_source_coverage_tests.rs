@@ -374,7 +374,7 @@ fn coverage_reserves_the_quota_for_events_in_the_requested_window() {
         end: Some("2026-04-01T00:00:00Z".into()),
     });
     let (start, end) = ir.resolved_event_window().unwrap();
-    let before = start - chrono::TimeDelta::hours(1);
+    let before = start - time::SignedDuration::hours(1);
     let events = [
         (None, Some(start)),
         (Some(before), Some(before)),
@@ -579,7 +579,7 @@ fn bundle_reload_restores_rank_before_source_coverage_planning() {
             rank: 1,
             score: 9.0,
             inclusion_reason: Some("answer_context".to_string()),
-            created_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
         },
         KnowledgeBundleChunkReferenceRow {
             bundle_id,
@@ -587,7 +587,7 @@ fn bundle_reload_restores_rank_before_source_coverage_planning() {
             rank: 2,
             score: 8.0,
             inclusion_reason: Some("answer_context".to_string()),
-            created_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
         },
     ];
 

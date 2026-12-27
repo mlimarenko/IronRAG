@@ -384,8 +384,8 @@ impl SearchStore for PgSearchStore {
         &self,
         input: VectorSimilaritySearchInput<'_>,
         limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
+        temporal_start: Option<Timestamp>,
+        temporal_end: Option<Timestamp>,
     ) -> anyhow::Result<Vec<KnowledgeChunkVectorSearchRow>> {
         let span =
             search_span("db.search.vector", "chunk_vector", input.library_id, Some(input.dim));
@@ -405,8 +405,8 @@ impl SearchStore for PgSearchStore {
         &self,
         input: VectorSimilaritySearchInput<'_>,
         document_limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
+        temporal_start: Option<Timestamp>,
+        temporal_end: Option<Timestamp>,
     ) -> anyhow::Result<Vec<KnowledgeChunkVectorSearchRow>> {
         let span = search_span(
             "db.search.vector_document",

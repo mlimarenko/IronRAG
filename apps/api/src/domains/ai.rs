@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -242,8 +242,8 @@ pub struct AiAccount {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub credential_state: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 impl Drop for AiAccount {
@@ -278,14 +278,14 @@ pub struct BindingValidation {
     pub id: Uuid,
     pub binding_id: Uuid,
     pub validation_state: String,
-    pub checked_at: DateTime<Utc>,
+    pub checked_at: Timestamp,
     pub failure_code: Option<String>,
     pub message: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
     use uuid::Uuid;
 
     use super::{AiAccount, AiBindingPurpose, AiScopeKind};
@@ -310,8 +310,8 @@ mod tests {
             api_key: Some("serialization-regression-secret".to_string()),
             base_url: None,
             credential_state: "active".to_string(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         };
 
         let serialized = serde_json::to_value(account).expect("account should serialize");

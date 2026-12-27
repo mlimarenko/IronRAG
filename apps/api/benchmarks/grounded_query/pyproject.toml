@@ -1,0 +1,10 @@
+[project]
+name = "ironrag-grounded-query-benchmark"
+version = "0.1.0"
+requires-python = ">=3.15,<3.16"
+dependencies = [
+    "requests==2.34.2",
+]
+
+[dependency-groups]
+coverage = ["coverage==7.18.0"]

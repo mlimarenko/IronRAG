@@ -375,7 +375,7 @@ mod tests {
     use super::*;
     use crate::domains::query_ir::QueryLanguage;
     use crate::infra::knowledge_rows::KnowledgeChunkRow;
-    use chrono::{DateTime, Utc};
+    use ironrag_contracts::Timestamp;
 
     fn table_row(
         chunk_id: Uuid,
@@ -633,8 +633,8 @@ mod tests {
         assert_eq!(selected.rows[0].1.chunk_id, last_id);
     }
 
-    fn utc(value: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(value).expect("valid timestamp").with_timezone(&Utc)
+    fn utc(value: &str) -> Timestamp {
+        value.parse().expect("valid timestamp")
     }
 
     #[test]

@@ -1,7 +1,5 @@
 """Shared vendor retry backoff and request pacing with injectable clocks."""
 
-from __future__ import annotations
-
 import asyncio
 import time
 from collections.abc import Callable
@@ -41,7 +39,7 @@ def retry_delay(
                 target = target.replace(tzinfo=UTC)
             delta = max(0.0, target.timestamp() - wall_clock())
             return min(delta, max_sleep_seconds)
-        except (TypeError, ValueError, OverflowError):
+        except TypeError, ValueError, OverflowError:
             pass
     return backoff_delay(
         attempt, backoff_seconds=backoff_seconds, max_sleep_seconds=max_sleep_seconds

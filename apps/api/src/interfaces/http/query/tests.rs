@@ -22,7 +22,7 @@ fn activity_event() -> AssistantActivityEvent {
 }
 
 fn assistant_runtime_summary() -> ironrag_contracts::assistant::AssistantRuntimeSummary {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     ironrag_contracts::assistant::AssistantRuntimeSummary {
         runtime_execution_id: Uuid::new_v4(),
         lifecycle_state: "completed".to_string(),
@@ -183,7 +183,7 @@ fn evidence_bundle_with_references(
 fn execution_detail_from_evidence(
     evidence: ironrag_contracts::assistant::AssistantEvidenceBundle,
 ) -> ironrag_contracts::assistant::AssistantExecutionDetail {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let context_bundle_id = Uuid::new_v4();
     let execution_id = Uuid::new_v4();
     ironrag_contracts::assistant::AssistantExecutionDetail {
@@ -313,7 +313,7 @@ fn semantic_report_not_run()
 }
 
 fn query_execution_detail_with_chunks(count: usize) -> QueryExecutionDetail {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let execution = query_execution_with_state(
         crate::domains::agent_runtime::RuntimeLifecycleState::Completed,
         None,
@@ -385,20 +385,20 @@ fn query_execution_with_state(
         active_stage: None,
         query_text: "neutral question".to_string(),
         failure_code: None,
-        started_at: Utc::now(),
+        started_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
 #[test]
 fn pending_session_execution_maps_to_empty_assistant_message() {
     let request_turn_id = Uuid::new_v4();
-    let observed_at = Utc::now();
+    let observed_at = ironrag_contracts::Timestamp::now();
     let mut execution = query_execution_with_state(
         crate::domains::agent_runtime::RuntimeLifecycleState::Running,
         Some(request_turn_id),
         None,
     );
-    execution.started_at = observed_at - chrono::Duration::milliseconds(12_345);
+    execution.started_at = observed_at - time::SignedDuration::milliseconds(12_345);
 
     assert!(is_pending_session_execution(&execution));
 
@@ -443,7 +443,7 @@ fn repair_exhausted_stream_and_history_have_the_same_safe_failure() {
 fn conversation_messages_insert_followups_after_the_request_turn() {
     let conversation_id = Uuid::new_v4();
     let user_turn_id = Uuid::new_v4();
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let turns = vec![QueryTurn {
         id: user_turn_id,
         conversation_id,
@@ -528,7 +528,7 @@ async fn assistant_activity_stream_reserves_terminal_capacity() {
 
 #[test]
 fn map_turn_to_message_preserves_hydrated_evidence() {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let execution_id = Uuid::new_v4();
     let evidence = ironrag_contracts::assistant::AssistantEvidenceBundle {
         chunk_references: Vec::new(),

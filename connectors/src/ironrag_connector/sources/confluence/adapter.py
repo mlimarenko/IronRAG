@@ -15,8 +15,6 @@ attachment out of the set and so proves that no copy of it is expected:
 today that is exceeding ``confluence_attachment_max_bytes``.
 """
 
-from __future__ import annotations
-
 import re
 from collections.abc import AsyncIterator
 from typing import Any

@@ -8,11 +8,11 @@ mod sessions;
 mod users;
 
 pub use self::{
-    api_tokens::*, bootstrap::*, grants::*, memberships::*, principals::*,
-    service_identities::*, sessions::*, users::*,
+    api_tokens::*, bootstrap::*, grants::*, memberships::*, principals::*, service_identities::*,
+    sessions::*, users::*,
 };
 
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{Executor, FromRow, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
 
@@ -57,8 +57,8 @@ pub struct IamPrincipalRow {
     pub principal_kind: String,
     pub status: String,
     pub display_label: String,
-    pub created_at: DateTime<Utc>,
-    pub disabled_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub disabled_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -116,10 +116,10 @@ pub struct IamSessionRow {
     pub id: Uuid,
     pub principal_id: Uuid,
     pub session_secret_hash: String,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
-    pub last_seen_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub revoked_at: Option<Timestamp>,
+    pub last_seen_at: Timestamp,
 }
 
 impl std::fmt::Debug for IamSessionRow {
@@ -144,10 +144,10 @@ pub struct IamApiTokenRow {
     pub label: String,
     pub token_prefix: String,
     pub status: String,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
+    pub revoked_at: Option<Timestamp>,
     pub issued_by_principal_id: Option<Uuid>,
-    pub last_used_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -157,15 +157,15 @@ pub struct IamServiceIdentityRow {
     pub label: String,
     pub token_prefix: String,
     pub status: String,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
+    pub revoked_at: Option<Timestamp>,
     pub issued_by_principal_id: Option<Uuid>,
-    pub last_used_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<Timestamp>,
     pub owner_auth_provider_kind: String,
     pub owner_external_subject: String,
     pub created_by_principal_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub deleted_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub deleted_at: Option<Timestamp>,
     pub parent_principal_id: Option<Uuid>,
     pub provisioning_authority: Option<String>,
 }
@@ -199,8 +199,8 @@ pub struct IamServiceIdentityOperationRow {
     pub request_fingerprint: String,
     pub credential_secret_version: Option<i32>,
     pub encrypted_credential: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub superseded_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub superseded_at: Option<Timestamp>,
 }
 
 impl std::fmt::Debug for IamServiceIdentityOperationRow {
@@ -231,8 +231,8 @@ pub struct IamApiTokenSecretRow {
     pub token_principal_id: Uuid,
     pub secret_version: i32,
     pub secret_hash: String,
-    pub issued_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub issued_at: Timestamp,
+    pub revoked_at: Option<Timestamp>,
 }
 
 impl std::fmt::Debug for IamApiTokenSecretRow {
@@ -253,8 +253,8 @@ pub struct IamWorkspaceMembershipRow {
     pub workspace_id: Uuid,
     pub principal_id: Uuid,
     pub membership_state: String,
-    pub joined_at: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub joined_at: Timestamp,
+    pub ended_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -264,9 +264,9 @@ pub struct IamGrantRow {
     pub resource_kind: String,
     pub resource_id: Uuid,
     pub permission_kind: String,
-    pub granted_at: DateTime<Utc>,
+    pub granted_at: Timestamp,
     pub granted_by_principal_id: Option<Uuid>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -280,8 +280,8 @@ pub struct AuthenticatedApiTokenRow {
     pub label: String,
     pub token_prefix: String,
     pub token_status: String,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
+    pub last_used_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -291,9 +291,9 @@ pub struct ResolvedIamGrantScopeRow {
     pub resource_kind: String,
     pub resource_id: Uuid,
     pub permission_kind: String,
-    pub granted_at: DateTime<Utc>,
+    pub granted_at: Timestamp,
     pub granted_by_principal_id: Option<Uuid>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
     pub workspace_id: Option<Uuid>,
     pub library_id: Option<Uuid>,
     pub document_id: Option<Uuid>,
@@ -305,7 +305,7 @@ pub struct BootstrapClaimRow {
     pub login: String,
     pub email: String,
     pub display_name: String,
-    pub claimed_at: DateTime<Utc>,
+    pub claimed_at: Timestamp,
 }
 
 #[cfg(test)]

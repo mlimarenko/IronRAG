@@ -5,7 +5,7 @@ struct FinalizeDecision {
     effective_retryable: bool,
     failure_message: Option<String>,
     next_queue_state: String,
-    completed_at: Option<chrono::DateTime<Utc>>,
+    completed_at: Option<ironrag_contracts::Timestamp>,
 }
 
 async fn load_leased_finalize_rows(
@@ -57,7 +57,8 @@ fn finalize_decision(
     let next_queue_state =
         next_job_queue_state_after_finalize(&command.attempt_state, effective_retryable)
             .to_string();
-    let completed_at = matches!(next_queue_state.as_str(), "completed" | "failed").then(Utc::now);
+    let completed_at = matches!(next_queue_state.as_str(), "completed" | "failed")
+        .then(ironrag_contracts::Timestamp::now);
     FinalizeDecision { effective_retryable, failure_message, next_queue_state, completed_at }
 }
 
@@ -122,7 +123,7 @@ async fn build_finalize_lifecycle_event(
     Ok(Some(WebhookEvent {
         event_type: "revision.ready".to_string(),
         event_id: revision_ready_event_id(revision_id),
-        occurred_at: Utc::now(),
+        occurred_at: ironrag_contracts::Timestamp::now(),
         workspace_id: job.workspace_id,
         library_id: job.library_id,
         payload_json: serde_json::json!({
@@ -160,8 +161,8 @@ async fn persist_finalized_attempt(
                 .or(attempt.knowledge_generation_id),
             attempt_state: command.attempt_state.clone(),
             current_stage,
-            heartbeat_at: Some(Utc::now()),
-            finished_at: Some(Utc::now()),
+            heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
+            finished_at: Some(ironrag_contracts::Timestamp::now()),
             failure_class: command.failure_class.clone(),
             failure_code: command.failure_code.clone(),
             failure_message: decision.failure_message.clone(),
@@ -183,8 +184,11 @@ async fn persist_finalized_attempt(
             priority: job.priority,
             dedupe_key: job.dedupe_key.clone(),
             available_at: if decision.effective_retryable {
-                Utc::now()
-                    + retry_backoff_with_deferral(attempt.attempt_number, command.operational_defer)
+                retry_available_at(
+                    ironrag_contracts::Timestamp::now(),
+                    attempt.attempt_number,
+                    command.operational_defer,
+                )
             } else {
                 job.available_at
             },
@@ -222,7 +226,7 @@ impl IngestService {
             lifecycle_event.as_ref(),
         )
         .await?;
-        let finished_at = row.finished_at.unwrap_or_else(Utc::now);
+        let finished_at = row.finished_at.unwrap_or_else(ironrag_contracts::Timestamp::now);
         crate::observability::metrics::record_ingest_attempt(
             &job.job_kind,
             crate::observability::metrics::classify_ingest_outcome(

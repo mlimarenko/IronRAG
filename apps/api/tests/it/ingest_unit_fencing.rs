@@ -1,7 +1,6 @@
 use crate::temp_postgres_database;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::Utc;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
@@ -74,7 +73,7 @@ fn unit_artifact(
             "extractionIdentity": extraction_identity(),
         }),
         elapsed_ms: Some(7),
-        started_at: Some(Utc::now()),
+        started_at: Some(ironrag_contracts::Timestamp::now()),
     }
 }
 
@@ -162,8 +161,8 @@ async fn completed_history_is_visible_and_immutable_across_attempts_and_progress
                 queue_state: "leased".to_string(),
                 priority: 10,
                 dedupe_key: Some(format!("unit-fence:{suffix}")),
-                queued_at: Some(Utc::now()),
-                available_at: Some(Utc::now()),
+                queued_at: Some(ironrag_contracts::Timestamp::now()),
+                available_at: Some(ironrag_contracts::Timestamp::now()),
                 completed_at: None,
             },
         )
@@ -178,8 +177,8 @@ async fn completed_history_is_visible_and_immutable_across_attempts_and_progress
                 knowledge_generation_id: None,
                 attempt_state: "leased".to_string(),
                 current_stage: Some(STAGE_NAME.to_string()),
-                started_at: Some(Utc::now()),
-                heartbeat_at: Some(Utc::now()),
+                started_at: Some(ironrag_contracts::Timestamp::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
                 finished_at: None,
                 failure_class: None,
                 failure_code: None,
@@ -210,8 +209,8 @@ async fn completed_history_is_visible_and_immutable_across_attempts_and_progress
                 knowledge_generation_id: None,
                 attempt_state: "leased".to_string(),
                 current_stage: Some(STAGE_NAME.to_string()),
-                started_at: Some(Utc::now()),
-                heartbeat_at: Some(Utc::now()),
+                started_at: Some(ironrag_contracts::Timestamp::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
                 finished_at: None,
                 failure_class: None,
                 failure_code: None,

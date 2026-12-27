@@ -16,8 +16,6 @@ when they stay on the configured origin, and only BookStack's own entity
 markers identify a book, chapter, page or attachment.
 """
 
-from __future__ import annotations
-
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -679,7 +677,7 @@ def _same_origin_parts(origin: Origin, base_url: str, href: str | None) -> Split
         if parts.scheme not in {"http", "https"} or parts.username is not None:
             return None
         target = Origin.of(absolute)
-    except (DownloadPolicyError, ValueError):
+    except DownloadPolicyError, ValueError:
         return None
     if target != origin:
         return None

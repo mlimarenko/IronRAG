@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -139,8 +139,8 @@ pub struct QueryResultCacheRow {
     pub graph_topology_generation: i64,
     pub binding_fingerprint: String,
     pub hit_count: i32,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
     /// Remaining absolute lifetime computed by `PostgreSQL`'s clock.
     pub remaining_ttl_seconds: i64,
 }
@@ -173,7 +173,7 @@ pub struct QueryExecutionReplayRow {
     pub response_turn_id: Uuid,
     pub source_execution_id: Uuid,
     pub cache_key: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use ironrag_contracts::documents::{DocumentReadiness, DocumentStatus};
 use uuid::Uuid;
 
@@ -155,7 +155,7 @@ pub struct ListDocumentsPageCommand {
     /// Typed range hints, OR alternatives to the text/status search.
     pub search_ranges: content_document_list_repository::DocumentListSearchRanges,
     /// Snapshot instant captured once for the whole cursor chain.
-    pub snapshot_at: DateTime<Utc>,
+    pub snapshot_at: Timestamp,
     pub sort: DocumentListSortColumn,
     pub sort_desc: bool,
     /// Server-side status filter. Empty = no filter. Values must be one of the
@@ -186,14 +186,14 @@ pub struct ContentDocumentListEntry {
     pub file_name: Option<String>,
     pub file_type: Option<String>,
     pub file_size: Option<i64>,
-    pub uploaded_at: DateTime<Utc>,
+    pub uploaded_at: Timestamp,
     pub document_state: String,
     pub status: DocumentStatus,
     pub readiness: DocumentReadiness,
     pub stage: Option<String>,
     pub progress_percent: Option<i32>,
-    pub processing_started_at: Option<DateTime<Utc>>,
-    pub processing_finished_at: Option<DateTime<Utc>>,
+    pub processing_started_at: Option<Timestamp>,
+    pub processing_finished_at: Option<Timestamp>,
     pub failure_code: Option<String>,
     pub failure_message: Option<String>,
     pub retryable: bool,
@@ -218,11 +218,11 @@ pub struct ContentDocumentListEntry {
 
 #[derive(Debug, Clone)]
 pub struct DocumentListCursorValue {
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub document_id: Uuid,
     pub text_value: Option<String>,
     pub number_value: Option<i64>,
-    pub finished_value: Option<DateTime<Utc>>,
+    pub finished_value: Option<Timestamp>,
     pub value_is_null: bool,
 }
 

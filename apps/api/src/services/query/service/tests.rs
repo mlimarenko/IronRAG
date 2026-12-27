@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use serde_json::json;
 use uuid::Uuid;
 

@@ -14,7 +14,6 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use chrono::Utc;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -124,7 +123,7 @@ async fn seed_library(fixture: &ContentLifecycleFixture, library_id: Uuid) -> Re
             dimensions: 2,
             vector: vec![0.25, 0.75],
             freshness_generation: 1,
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
             occurred_at: None,
             occurred_until: None,
         })
@@ -1078,7 +1077,7 @@ async fn snapshot_transfer_keeps_the_current_only_vector_invariant() -> Result<(
                 dimensions: 2,
                 vector: vec![0.5, 0.5],
                 freshness_generation: 1,
-                created_at: Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
                 occurred_at: None,
                 occurred_until: None,
             })

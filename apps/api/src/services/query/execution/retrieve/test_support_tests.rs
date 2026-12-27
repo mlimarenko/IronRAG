@@ -26,8 +26,8 @@ pub(super) fn document_row_with_source(
         latest_revision_no: Some(1),
         parent_document_id: None,
         document_role: crate::domains::content::DOCUMENT_ROLE_PRIMARY.to_string(),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
         deleted_at: None,
     }
 }
@@ -38,7 +38,7 @@ pub(super) fn revision_row(
     revision_number: i64,
     text_state: &str,
 ) -> KnowledgeRevisionRow {
-    let now = Utc::now();
+    let now = Timestamp::now();
     KnowledgeRevisionRow {
         revision_id,
         workspace_id: Uuid::now_v7(),

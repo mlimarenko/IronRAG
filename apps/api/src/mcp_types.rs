@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -36,7 +35,7 @@ pub struct McpCapabilitySnapshot {
     /// SHA-256 of the ordered tool names, descriptions and input schemas visible to the caller.
     pub tool_contract_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub generated_at: Option<DateTime<Utc>>,
+    pub generated_at: Option<ironrag_contracts::Timestamp>,
 }
 
 /// Selects the amount of grounded-answer execution detail returned to an MCP
@@ -683,8 +682,8 @@ pub struct McpRuntimeExecutionSummary {
     pub failure_code: Option<String>,
     pub failure_summary: Option<String>,
     pub policy_summary: RuntimePolicySummary,
-    pub accepted_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub accepted_at: ironrag_contracts::Timestamp,
+    pub completed_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -696,8 +695,8 @@ pub struct McpRuntimeStageSummary {
     pub attempt_no: i32,
     pub stage_state: RuntimeStageState,
     pub deterministic: bool,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: ironrag_contracts::Timestamp,
+    pub completed_at: Option<ironrag_contracts::Timestamp>,
     pub failure_code: Option<String>,
     pub input_summary: serde_json::Value,
     pub output_summary: serde_json::Value,
@@ -715,7 +714,7 @@ pub struct McpRuntimeActionSummary {
     pub tool_name: Option<String>,
     pub usage: Option<serde_json::Value>,
     pub summary: serde_json::Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -728,7 +727,7 @@ pub struct McpRuntimePolicySummary {
     pub decision_kind: RuntimeDecisionKind,
     pub reason_code: String,
     pub reason_summary: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1096,8 +1095,8 @@ pub struct McpMutationReceipt {
     pub operation_kind: McpMutationOperationKind,
     pub idempotency_key: String,
     pub status: McpMutationReceiptStatus,
-    pub accepted_at: DateTime<Utc>,
-    pub last_status_at: DateTime<Utc>,
+    pub accepted_at: ironrag_contracts::Timestamp,
+    pub last_status_at: ironrag_contracts::Timestamp,
     pub failure_kind: Option<String>,
 }
 
@@ -1168,8 +1167,8 @@ pub struct McpIngestAttempt {
     pub failure_message: Option<String>,
     pub progress_percent: i32,
     pub retryable: bool,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub started_at: ironrag_contracts::Timestamp,
+    pub finished_at: Option<ironrag_contracts::Timestamp>,
 }
 
 /// One recorded ingest stage transition.
@@ -1180,7 +1179,7 @@ pub struct McpIngestStageEvent {
     pub stage_state: String,
     pub ordinal: i32,
     pub message: Option<String>,
-    pub recorded_at: DateTime<Utc>,
+    pub recorded_at: ironrag_contracts::Timestamp,
 }
 
 /// Compact ingest job row shared by the list, retry, and cancel tools.
@@ -1195,9 +1194,9 @@ pub struct McpIngestJobSummary {
     pub priority: i32,
     pub dedupe_key: Option<String>,
     pub async_operation_id: Option<Uuid>,
-    pub queued_at: DateTime<Utc>,
-    pub available_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub queued_at: ironrag_contracts::Timestamp,
+    pub available_at: ironrag_contracts::Timestamp,
+    pub completed_at: Option<ironrag_contracts::Timestamp>,
     pub latest_attempt: Option<McpIngestAttempt>,
 }
 
@@ -1255,7 +1254,7 @@ pub struct McpIamToken {
     pub label: String,
     pub token_prefix: String,
     pub status: String,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
 }
 
 /// One page of API tokens.
@@ -1287,7 +1286,7 @@ pub struct McpIamGrant {
     pub workspace_id: Option<Uuid>,
     pub library_id: Option<Uuid>,
     pub document_id: Option<Uuid>,
-    pub granted_at: DateTime<Utc>,
+    pub granted_at: ironrag_contracts::Timestamp,
 }
 
 /// One workspace membership state for a principal.
@@ -1332,7 +1331,7 @@ where
 pub struct McpMintIamTokenRequest {
     pub workspace_id: Option<Uuid>,
     pub label: String,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
     #[serde(default)]
     pub library_ids: Vec<Uuid>,
     #[serde(default)]
@@ -1348,7 +1347,7 @@ pub struct McpUpdateIamTokenRequest {
     pub token_id: Uuid,
     pub label: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub expires_at: Option<Option<DateTime<Utc>>>,
+    pub expires_at: Option<Option<ironrag_contracts::Timestamp>>,
 }
 
 /// A freshly minted API token together with its plaintext secret.

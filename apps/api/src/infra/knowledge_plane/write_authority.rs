@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 /// Formal identifier protocol for an unpromoted vector rebuild lane. The
@@ -76,7 +76,7 @@ pub enum IngestRevisionExtractArtifact<'a> {
     Replace {
         normalized_text: &'a str,
         text_checksum: &'a str,
-        text_readable_at: Option<DateTime<Utc>>,
+        text_readable_at: Option<Timestamp>,
         image_checksum: Option<&'a str>,
     },
 }

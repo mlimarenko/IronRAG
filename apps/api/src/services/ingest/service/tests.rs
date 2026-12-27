@@ -8,13 +8,13 @@ use super::{
     INGEST_STAGE_EXTRACT_GRAPH, INGEST_STAGE_EXTRACT_TECHNICAL_FACTS, INGEST_STAGE_FINALIZING,
     INGEST_STAGE_PREPARE_STRUCTURE, INGEST_STAGE_WEB_DISCOVERY, INGEST_STAGE_WEB_MATERIALIZE_PAGE,
     ingest_stage_metadata, is_retry_budget_exhausted, next_job_queue_state_after_finalize,
-    retry_backoff_with_deferral,
+    retry_available_at,
 };
 use crate::{
     domains::ingest::{MAX_INGEST_ATTEMPTS, retry_backoff_after_attempt},
     infra::repositories::ingest_repository::IngestStageEventRow,
 };
-use chrono::Utc;
+
 use serde_json::json;
 use uuid::Uuid;
 
@@ -27,7 +27,7 @@ fn stage_event(stage_name: &str, details_json: serde_json::Value) -> IngestStage
         ordinal: 1,
         message: None,
         details_json,
-        recorded_at: Utc::now(),
+        recorded_at: ironrag_contracts::Timestamp::now(),
         provider_kind: None,
         model_name: None,
         prompt_tokens: None,
@@ -292,14 +292,14 @@ fn retry_backoff_is_exponential_and_bounded() {
     let first = retry_backoff_after_attempt(1);
     let second = retry_backoff_after_attempt(2);
     let third = retry_backoff_after_attempt(3);
-    assert!(first.num_seconds() > 0);
-    assert_eq!(second.num_seconds(), first.num_seconds() * 2);
-    assert_eq!(third.num_seconds(), first.num_seconds() * 4);
+    assert!(first.whole_seconds() > 0);
+    assert_eq!(second.whole_seconds(), first.whole_seconds() * 2);
+    assert_eq!(third.whole_seconds(), first.whole_seconds() * 4);
     // A very large attempt number saturates at the cap rather than
     // overflowing or producing an unbounded delay.
     let capped = retry_backoff_after_attempt(1000);
-    assert!(capped.num_seconds() >= third.num_seconds());
-    assert!(capped.num_seconds() <= 600);
+    assert!(capped.whole_seconds() >= third.whole_seconds());
+    assert!(capped.whole_seconds() <= 600);
 }
 
 // An operational deferral (a provider 429 cooldown) is exempt from the attempt
@@ -322,11 +322,23 @@ fn operational_deferral_bypasses_the_attempt_ceiling() {
 // exponential backoff and a long quota cooldown is always honored.
 #[test]
 fn retry_backoff_with_deferral_uses_the_longer_of_backoff_and_deferral() {
+    let now = ironrag_contracts::Timestamp::UNIX_EPOCH;
     let backoff = retry_backoff_after_attempt(2);
-    let shorter = chrono::Duration::seconds(1);
-    let longer = backoff + chrono::Duration::minutes(10);
+    let shorter = time::SignedDuration::seconds(1);
+    let longer = backoff + time::SignedDuration::minutes(10);
 
-    assert_eq!(retry_backoff_with_deferral(2, None), backoff);
-    assert_eq!(retry_backoff_with_deferral(2, Some(shorter)), backoff);
-    assert_eq!(retry_backoff_with_deferral(2, Some(longer)), longer);
+    assert_eq!(retry_available_at(now, 2, None), now + backoff);
+    assert_eq!(retry_available_at(now, 2, Some(shorter)), now + backoff);
+    assert_eq!(retry_available_at(now, 2, Some(longer)), now + longer);
+}
+
+#[test]
+fn retry_after_beyond_the_calendar_defers_for_one_day() {
+    use ironrag_contracts::Timestamp;
+    use time::SignedDuration;
+
+    let now = Timestamp::UNIX_EPOCH;
+    let delay = SignedDuration::seconds(300_000_000_000);
+    assert_eq!(retry_available_at(now, 1, Some(delay)), now + SignedDuration::days(1));
+    assert_eq!(retry_available_at(Timestamp::MAX, 1, Some(delay)), Timestamp::MAX);
 }

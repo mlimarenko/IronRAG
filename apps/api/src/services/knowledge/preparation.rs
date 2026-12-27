@@ -8,9 +8,9 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
+use time::SignedDuration;
 use uuid::Uuid;
 
 use crate::{
@@ -71,7 +71,7 @@ pub struct KnowledgeGraphPreparationResponse {
     pub attempts: i32,
     pub retry_after_ms: i64,
     #[schema(required = true)]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
     #[schema(required = true)]
     pub error_code: Option<String>,
 }
@@ -83,8 +83,8 @@ pub struct PreparationRecord {
     pub artifact: Option<ArtifactManifest>,
     status: PreparationStatus,
     attempts: i32,
-    retry_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    retry_at: ironrag_contracts::Timestamp,
+    expires_at: ironrag_contracts::Timestamp,
     error_code: Option<String>,
 }
 
@@ -145,7 +145,7 @@ impl From<sqlx::Error> for PreparationError {
 struct Active {
     preparation_id: Uuid,
     attempt_id: Uuid,
-    heartbeat_at: DateTime<Utc>,
+    heartbeat_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -155,14 +155,14 @@ struct Debt {
     preparation_id: Uuid,
     attempt_id: Uuid,
     key: String,
-    not_before: DateTime<Utc>,
+    not_before: ironrag_contracts::Timestamp,
     cleanup: Option<CleanupLease>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CleanupLease {
     id: Uuid,
-    until: DateTime<Utc>,
+    until: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -295,7 +295,7 @@ fn check_cursor_size(value: &serde_json::Value) -> Result<(), PreparationError> 
 fn response(
     record: &PreparationRecord,
     current: bool,
-    now: DateTime<Utc>,
+    now: ironrag_contracts::Timestamp,
 ) -> KnowledgeGraphPreparationResponse {
     let status = if now >= record.expires_at {
         PreparationStatus::Expired
@@ -318,9 +318,7 @@ fn response(
             | PreparationStatus::Validating
             | PreparationStatus::Building
             | PreparationStatus::Publishing => POLL_INTERVAL_MS,
-            PreparationStatus::Retrying => {
-                (record.retry_at - now).num_milliseconds().max(POLL_INTERVAL_MS)
-            }
+            PreparationStatus::Retrying => record.retry_at.millis_since(now).max(POLL_INTERVAL_MS),
             PreparationStatus::Ready
             | PreparationStatus::Failed
             | PreparationStatus::Superseded
@@ -462,7 +460,7 @@ pub async fn admit(
 ) -> Result<KnowledgeGraphPreparationResponse, PreparationError> {
     let pool = &state.persistence.postgres;
     let identity = desired_identity(pool, library_id).await?;
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let record = PreparationRecord {
         id: Uuid::now_v7(),
         identity,
@@ -470,7 +468,7 @@ pub async fn admit(
         status: PreparationStatus::Queued,
         attempts: 0,
         retry_at: now,
-        expires_at: now + Duration::hours(24),
+        expires_at: now + SignedDuration::hours(24),
         error_code: None,
     };
     let mut tx = pool.begin().await?;
@@ -556,7 +554,7 @@ pub async fn status(
 ) -> Result<KnowledgeGraphPreparationResponse, PreparationError> {
     let record = lookup(state, library_id, preparation_id).await?;
     let current = identity_is_current(&state.persistence.postgres, &record.identity).await?;
-    Ok(response(&record, current, Utc::now()))
+    Ok(response(&record, current, ironrag_contracts::Timestamp::now()))
 }
 
 pub async fn result_record(
@@ -565,7 +563,7 @@ pub async fn result_record(
     preparation_id: Uuid,
 ) -> Result<PreparationRecord, PreparationError> {
     let record = lookup(state, library_id, preparation_id).await?;
-    if Utc::now() >= record.expires_at {
+    if ironrag_contracts::Timestamp::now() >= record.expires_at {
         return Err(PreparationError::Expired);
     }
     if record.status != PreparationStatus::Ready
@@ -579,7 +577,7 @@ pub async fn result_record(
 
 fn release_attempt(
     cursor: &mut Cursor,
-    now: DateTime<Utc>,
+    now: ironrag_contracts::Timestamp,
     error: &str,
 ) -> Result<(), PreparationError> {
     let Some(active) = cursor.active.take() else {
@@ -587,7 +585,7 @@ fn release_attempt(
     };
     for debt in &mut cursor.debts {
         if debt.attempt_id == active.attempt_id {
-            debt.not_before = now + Duration::seconds(UPLOAD_GRACE_SECONDS);
+            debt.not_before = now + SignedDuration::seconds(UPLOAD_GRACE_SECONDS);
         }
     }
     let desired = cursor.desired;
@@ -604,7 +602,8 @@ fn release_attempt(
         record.error_code = Some(error.to_owned());
     } else {
         record.status = PreparationStatus::Retrying;
-        record.retry_at = now + Duration::seconds(if record.attempts == 1 { 60 } else { 300 });
+        record.retry_at =
+            now + SignedDuration::seconds(if record.attempts == 1 { 60 } else { 300 });
         record.error_code = Some(error.to_owned());
     }
     Ok(())
@@ -615,7 +614,7 @@ pub async fn claim_next(state: &AppState) -> Result<Option<Claim>, PreparationEr
     let mut tx = state.persistence.postgres.begin().await?;
     sqlx::query("select pg_advisory_xact_lock($1)").bind(CLAIM_GUARD).execute(&mut *tx).await?;
     let class = MaintenanceClass::GraphTopologyPreparation.as_str();
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     // The instance guard makes this check and selection one cluster-wide decision.
     let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
         "select id,case when octet_length(cursor_json::text) <= 262144 then cursor_json else 'null'::jsonb end from maintenance_job_run where class=$1 and scope_kind='library' \
@@ -624,7 +623,7 @@ pub async fn claim_next(state: &AppState) -> Result<Option<Claim>, PreparationEr
     for (id, value) in rows {
         let mut cursor = Cursor::decode(value)?;
         if let Some(active) = &cursor.active {
-            if active.heartbeat_at + Duration::seconds(LEASE_SECONDS) > now {
+            if active.heartbeat_at + SignedDuration::seconds(LEASE_SECONDS) > now {
                 tx.commit().await?;
                 return Ok(None);
             }
@@ -699,7 +698,8 @@ async fn lock_claim<'a>(
     let valid = cursor.active.as_ref().is_some_and(|active| {
         active.attempt_id == claim.attempt_id
             && active.preparation_id == claim.record.id
-            && active.heartbeat_at + Duration::seconds(LEASE_SECONDS) > Utc::now()
+            && active.heartbeat_at + SignedDuration::seconds(LEASE_SECONDS)
+                > ironrag_contracts::Timestamp::now()
     });
     Ok(valid.then_some(cursor))
 }
@@ -712,7 +712,7 @@ pub async fn heartbeat(state: &AppState, claim: &Claim) -> Result<bool, Preparat
         return Ok(false);
     };
     if let Some(active) = &mut cursor.active {
-        active.heartbeat_at = Utc::now();
+        active.heartbeat_at = ironrag_contracts::Timestamp::now();
     }
     save(&mut tx, claim.row_id, &cursor).await?;
     tx.commit().await?;
@@ -778,11 +778,11 @@ pub async fn finish_success(
     } else {
         false
     };
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     if cursor
         .active
         .as_ref()
-        .is_none_or(|active| active.heartbeat_at + Duration::seconds(LEASE_SECONDS) <= now)
+        .is_none_or(|active| active.heartbeat_at + SignedDuration::seconds(LEASE_SECONDS) <= now)
     {
         return Ok(false);
     }
@@ -798,7 +798,7 @@ pub async fn finish_success(
     let record = cursor.record_mut(claim.record.id)?;
     record.artifact = Some(artifact);
     record.status = PreparationStatus::Ready;
-    record.expires_at = now + Duration::hours(24);
+    record.expires_at = now + SignedDuration::hours(24);
     let expires_at = record.expires_at;
     for debt in &mut cursor.debts {
         if debt.attempt_id == claim.attempt_id {
@@ -822,7 +822,7 @@ pub async fn finish_error(
         return Ok(());
     };
     let code: String = code.chars().take(80).collect();
-    release_attempt(&mut cursor, Utc::now(), &code)?;
+    release_attempt(&mut cursor, ironrag_contracts::Timestamp::now(), &code)?;
     save(&mut tx, claim.row_id, &cursor).await?;
     tx.commit().await?;
     Ok(())
@@ -868,7 +868,7 @@ pub async fn cleanup_due(state: &AppState) -> Result<(), PreparationError> {
             break;
         };
         let mut cursor = Cursor::decode(value)?;
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let active = cursor.active.as_ref().map(|a| a.attempt_id);
         let Some(debt) = cursor.debts.iter_mut().find(|d| {
             d.not_before <= now
@@ -878,7 +878,8 @@ pub async fn cleanup_due(state: &AppState) -> Result<(), PreparationError> {
             return Err(anyhow!("invalid cleanup selection").into());
         };
         let cleanup_id = Uuid::now_v7();
-        debt.cleanup = Some(CleanupLease { id: cleanup_id, until: now + Duration::minutes(2) });
+        debt.cleanup =
+            Some(CleanupLease { id: cleanup_id, until: now + SignedDuration::minutes(2) });
         let debt = debt.clone();
         // Reject a damaged cursor rather than letting it target another key.
         let record = cursor.record(debt.preparation_id)?;
@@ -914,14 +915,14 @@ pub async fn cleanup_due(state: &AppState) -> Result<(), PreparationError> {
                     r.id == desired
                         || Some(r.id) == active
                         || debt_ids.contains(&r.id)
-                        || r.expires_at > Utc::now()
+                        || r.expires_at > ironrag_contracts::Timestamp::now()
                 });
             } else if let Some(debt) = cursor.debts.iter_mut().find(|d| {
                 d.attempt_id == debt.attempt_id
                     && d.cleanup.as_ref().is_some_and(|c| c.id == cleanup_id)
             }) {
                 debt.cleanup = None;
-                debt.not_before = Utc::now() + Duration::minutes(1);
+                debt.not_before = ironrag_contracts::Timestamp::now() + SignedDuration::minutes(1);
             }
             save(&mut tx, row_id, &cursor).await?;
         }
@@ -960,8 +961,8 @@ fn expire_deleted_artifact(cursor: &mut Cursor, debt: &Debt) {
 mod tests {
     use super::*;
 
-    fn fixture() -> (Cursor, DateTime<Utc>) {
-        let now = Utc::now();
+    fn fixture() -> (Cursor, ironrag_contracts::Timestamp) {
+        let now = ironrag_contracts::Timestamp::now();
         let identity = GraphTopologyIdentity {
             workspace_id: Uuid::now_v7(),
             library_id: Uuid::now_v7(),
@@ -976,7 +977,7 @@ mod tests {
             status: PreparationStatus::Building,
             attempts: 1,
             retry_at: now,
-            expires_at: now + Duration::hours(24),
+            expires_at: now + SignedDuration::hours(24),
             error_code: None,
         };
         let attempt_id = Uuid::now_v7();
@@ -1002,7 +1003,7 @@ mod tests {
     fn response_poll_interval_tracks_active_and_terminal_states() {
         let (cursor, now) = fixture();
         let mut record = cursor.records[0].clone();
-        record.retry_at = now - Duration::seconds(10);
+        record.retry_at = now - SignedDuration::seconds(10);
         for status in [
             PreparationStatus::Queued,
             PreparationStatus::Validating,
@@ -1014,7 +1015,7 @@ mod tests {
             assert_eq!(response(&record, true, now).retry_after_ms, POLL_INTERVAL_MS);
         }
         record.status = PreparationStatus::Retrying;
-        record.retry_at = now + Duration::seconds(60);
+        record.retry_at = now + SignedDuration::seconds(60);
         assert_eq!(response(&record, true, now).retry_after_ms, 60_000);
         for status in [
             PreparationStatus::Ready,
@@ -1045,9 +1046,9 @@ mod tests {
         release_attempt(&mut cursor, now, "lease_expired").unwrap();
         let record = cursor.record(cursor.desired).unwrap();
         assert_eq!(record.status, PreparationStatus::Retrying);
-        assert_eq!(record.retry_at, now + Duration::minutes(1));
+        assert_eq!(record.retry_at, now + SignedDuration::minutes(1));
         assert_eq!(cursor.debts.len(), 1);
-        assert_eq!(cursor.debts[0].not_before, now + Duration::seconds(UPLOAD_GRACE_SECONDS));
+        assert_eq!(cursor.debts[0].not_before, now + SignedDuration::seconds(UPLOAD_GRACE_SECONDS));
         let id = cursor.desired;
         cursor.record_mut(id).unwrap().attempts = 3;
         cursor.active =

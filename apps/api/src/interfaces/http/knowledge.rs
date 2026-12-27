@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::{DateTime, Utc};
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -324,7 +324,7 @@ pub struct KnowledgeLibrarySummaryResponse {
     graph_ready_document_count: i64,
     graph_sparse_document_count: i64,
     typed_fact_document_count: i64,
-    updated_at: DateTime<Utc>,
+    updated_at: ironrag_contracts::Timestamp,
     latest_generation: Option<KnowledgeLibraryGeneration>,
 }
 
@@ -363,7 +363,7 @@ struct KnowledgeEntityMentionEdgeRow {
     rank: Option<i32>,
     score: Option<f64>,
     inclusion_reason: Option<String>,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -374,7 +374,7 @@ struct KnowledgeEvidenceSupportEntityEdgeRow {
     rank: Option<i32>,
     score: Option<f64>,
     inclusion_reason: Option<String>,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -385,7 +385,7 @@ struct KnowledgeEvidenceSupportRelationEdgeRow {
     rank: Option<i32>,
     score: Option<f64>,
     inclusion_reason: Option<String>,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -403,8 +403,8 @@ struct RuntimeKnowledgeEntityRow {
     support_count: i32,
     freshness_generation: i64,
     entity_state: String,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
+    updated_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -421,8 +421,8 @@ struct RuntimeKnowledgeRelationRow {
     relation_state: String,
     subject_entity_id: Uuid,
     object_entity_id: Uuid,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
+    updated_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -441,8 +441,8 @@ struct RuntimeKnowledgeEvidenceRow {
     confidence: Option<f64>,
     evidence_state: String,
     freshness_generation: i64,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
+    updated_at: ironrag_contracts::Timestamp,
 }
 
 /// A document passage that mentions the entity.
@@ -474,9 +474,9 @@ struct KnowledgeMentionedChunkRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     window_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    occurred_at: Option<DateTime<Utc>>,
+    occurred_at: Option<ironrag_contracts::Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    occurred_until: Option<DateTime<Utc>>,
+    occurred_until: Option<ironrag_contracts::Timestamp>,
 }
 
 impl From<KnowledgeChunkRow> for KnowledgeMentionedChunkRow {

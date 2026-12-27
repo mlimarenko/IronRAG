@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use chrono::Utc;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -9,7 +8,7 @@ use crate::{
     domains::{
         ingest::{
             IngestAttempt, IngestJob, IngestStageEvent, is_retry_budget_exhausted,
-            next_job_queue_state_after_finalize, retry_backoff_with_deferral,
+            next_job_queue_state_after_finalize, retry_available_at,
         },
         ops::OpsAsyncOperation,
         webhook::{WebhookEvent, revision_ready_event_id},
@@ -116,7 +115,7 @@ pub struct AdmitIngestJobCommand {
     pub job_kind: String,
     pub priority: i32,
     pub dedupe_key: Option<String>,
-    pub available_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub available_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,7 +148,7 @@ pub struct FinalizeAttemptCommand {
     /// Operational provider cooldown (a 429 `Retry-After` or rate-limit/quota
     /// cooldown). When set, the job is requeued after this delay and the
     /// attempt budget is never exhausted by the deferral.
-    pub operational_defer: Option<chrono::Duration>,
+    pub operational_defer: Option<time::SignedDuration>,
 }
 
 #[derive(Debug, Clone)]

@@ -208,7 +208,7 @@ pub(crate) async fn begin_graph_runtime_stage(
     executor: &crate::agent_runtime::executor::RuntimeExecutor,
     session: &mut RuntimeExecutionSession,
     stage_kind: RuntimeStageKind,
-) -> std::result::Result<chrono::DateTime<chrono::Utc>, GraphExtractionTaskFailure> {
+) -> std::result::Result<ironrag_contracts::Timestamp, GraphExtractionTaskFailure> {
     executor.begin_stage(session, stage_kind).await.map_err(|error| match error {
         RuntimeExecutionError::TurnBudgetExhausted => GraphExtractionTaskFailure {
             code: "runtime_budget_exhausted".to_string(),
@@ -245,7 +245,7 @@ pub(crate) struct GraphRuntimeStageUpdate<'a> {
     pub(crate) stage_state: RuntimeStageState,
     pub(crate) deterministic: bool,
     pub(crate) failure: Option<&'a GraphExtractionTaskFailure>,
-    pub(crate) started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) started_at: Option<ironrag_contracts::Timestamp>,
 }
 
 pub(crate) fn record_graph_runtime_stage(
@@ -253,7 +253,7 @@ pub(crate) fn record_graph_runtime_stage(
     session: &mut RuntimeExecutionSession,
     update: GraphRuntimeStageUpdate<'_>,
 ) {
-    let resolved_started_at = update.started_at.unwrap_or_else(chrono::Utc::now);
+    let resolved_started_at = update.started_at.unwrap_or_else(ironrag_contracts::Timestamp::now);
     executor.complete_stage(
         session,
         crate::agent_runtime::executor::StageCompletion {

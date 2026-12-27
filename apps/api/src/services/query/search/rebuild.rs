@@ -364,7 +364,7 @@ pub(super) async fn mark_revisions_vector_ready(
                 vector_state: "ready",
                 graph_state: &revision.graph_state,
                 text_readable_at: revision.text_readable_at,
-                vector_ready_at: Some(Utc::now()),
+                vector_ready_at: Some(Timestamp::now()),
                 graph_ready_at: revision.graph_ready_at,
                 superseded_by_revision_id: revision.superseded_by_revision_id,
             })

@@ -19,6 +19,3 @@ dependencies:
     mode: bundled
   redis:
     mode: bundled
-    image:
-      repository: redis
-      tag: "8.10.1"

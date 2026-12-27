@@ -4,7 +4,7 @@ mod prepared_references;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use serde_json::json;
 use std::time::Instant;
 use uuid::Uuid;
@@ -121,7 +121,7 @@ struct ContextDebugTrace<'a> {
     candidate_summary: serde_json::Value,
     assembly_diagnostics: serde_json::Value,
     retrieval_strategy: String,
-    now: chrono::DateTime<Utc>,
+    now: ironrag_contracts::Timestamp,
     candidate_trace: &'a RetrievalCandidateTrace,
 }
 
@@ -584,7 +584,7 @@ pub(crate) async fn assemble_context_bundle(
         .list_technical_facts_by_ids(&top_ranked_ids(&fact_refs, candidate_limit * 3))
         .await
         .context("failed to load technical facts while assembling query context bundle")?;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let generations = state
         .application_services
         .knowledge
@@ -835,8 +835,8 @@ mod tests {
             latest_revision_no: Some(1),
             parent_document_id: None,
             document_role: crate::domains::content::DOCUMENT_ROLE_PRIMARY.into(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
             deleted_at: None,
         }
     }

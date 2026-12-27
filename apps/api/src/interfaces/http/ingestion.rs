@@ -152,12 +152,12 @@ pub struct IngestQueueItemResponse {
     pub job_kind: String,
     pub queue_state: String,
     pub queue_position: Option<i64>,
-    pub queued_at: chrono::DateTime<chrono::Utc>,
-    pub available_at: chrono::DateTime<chrono::Utc>,
+    pub queued_at: ironrag_contracts::Timestamp,
+    pub available_at: ironrag_contracts::Timestamp,
     pub attempt_id: Option<Uuid>,
     pub attempt_state: Option<String>,
-    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub heartbeat_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub started_at: Option<ironrag_contracts::Timestamp>,
+    pub heartbeat_at: Option<ironrag_contracts::Timestamp>,
     pub current_stage: Option<String>,
     pub progress_percent: Option<i32>,
     pub attempt_number: Option<i32>,
@@ -200,7 +200,7 @@ pub struct IngestActivityLibraryResponse {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct IngestActivityResponse {
-    pub generated_at: chrono::DateTime<chrono::Utc>,
+    pub generated_at: ironrag_contracts::Timestamp,
     pub running: i64,
     pub queued: i64,
     pub paused: i64,
@@ -601,8 +601,8 @@ pub async fn get_ingest_activity(
     State(state): State<AppState>,
 ) -> Result<Json<IngestActivityResponse>, ApiError> {
     auth.require_any_scope(POLICY_USAGE_READ)?;
-    let generated_at = chrono::Utc::now();
-    let since = generated_at - chrono::Duration::minutes(INGEST_ACTIVITY_WINDOW_MINUTES);
+    let generated_at = ironrag_contracts::Timestamp::now();
+    let since = generated_at - time::SignedDuration::minutes(INGEST_ACTIVITY_WINDOW_MINUTES);
     let rows = ingest_repository::list_active_ingest_queue(&state.persistence.postgres, None, None)
         .await
         .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
@@ -643,12 +643,12 @@ fn build_ingest_activity(
     auth: &AuthContext,
     rows: Vec<ingest_repository::IngestQueueItemRow>,
     terminal: Vec<ingest_repository::IngestTerminalWindowRow>,
-    generated_at: chrono::DateTime<chrono::Utc>,
+    generated_at: ironrag_contracts::Timestamp,
 ) -> IngestActivityResponse {
     let mut running = 0_i64;
     let mut queued = 0_i64;
     let mut paused = 0_i64;
-    let mut oldest_queued_at: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut oldest_queued_at: Option<ironrag_contracts::Timestamp> = None;
     let mut stage_counts = std::collections::BTreeMap::<String, i64>::new();
     let mut libraries = std::collections::BTreeMap::<Uuid, ActivityLibrary>::new();
 
@@ -723,7 +723,7 @@ fn build_ingest_activity(
         queued,
         paused,
         oldest_queued_seconds: oldest_queued_at
-            .map(|queued_at| (generated_at - queued_at).num_seconds().max(0)),
+            .map(|queued_at| (generated_at - queued_at).whole_seconds().max(0)),
         completed_last_15_minutes,
         failed_last_15_minutes,
         average_seconds_last_15_minutes: (completed_last_15_minutes > 0)
@@ -736,7 +736,8 @@ fn build_ingest_activity(
 fn map_ingest_queue_item(row: ingest_repository::IngestQueueItemRow) -> IngestQueueItemResponse {
     let has_active_attempt =
         row.attempt_state.as_deref().is_some_and(|state| state == "leased" || state == "running");
-    let cutoff = chrono::Utc::now() - chrono::Duration::seconds(QUEUE_STALE_LEASE_SECONDS);
+    let cutoff = ironrag_contracts::Timestamp::now()
+        - time::SignedDuration::seconds(QUEUE_STALE_LEASE_SECONDS);
     let lease_started_at = row.queue_leased_at.unwrap_or(row.queued_at);
     let has_stale_queue_lease =
         row.queue_state == "leased" && lease_started_at < cutoff && !has_active_attempt;

@@ -617,7 +617,7 @@ pub(crate) fn map_execution_runtime_stage_summaries(
         for record in runtime_stage_records {
             if let Some(completed_at) = record.completed_at {
                 let elapsed_ms = (completed_at - record.started_at)
-                    .num_milliseconds()
+                    .whole_milliseconds()
                     .max(0)
                     .try_into()
                     .unwrap_or(u64::MAX);

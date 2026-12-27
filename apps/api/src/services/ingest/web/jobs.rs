@@ -288,7 +288,7 @@ async fn mark_candidate_processing(
             classification_detail: candidate.classification_detail.as_deref(),
             content_type: candidate.content_type.as_deref(),
             http_status: candidate.http_status,
-            updated_at: Some(Utc::now()),
+            updated_at: Some(ironrag_contracts::Timestamp::now()),
         },
     )
     .await

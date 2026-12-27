@@ -352,7 +352,7 @@ pub async fn cancel_interrupted_execution(
         return Ok(false);
     }
 
-    let completed_at = Utc::now();
+    let completed_at = Timestamp::now();
     sqlx::query(
         "update runtime_execution
          set lifecycle_state = 'canceled',
@@ -394,7 +394,7 @@ pub async fn cancel_interrupted_execution(
 
 pub async fn reap_stale_query_executions(
     postgres: &PgPool,
-    stale_before: DateTime<Utc>,
+    stale_before: Timestamp,
     batch_limit: i64,
 ) -> Result<u64, sqlx::Error> {
     let candidates = sqlx::query_as::<_, StaleQueryExecutionCandidate>(
@@ -466,7 +466,7 @@ pub async fn reap_stale_query_executions(
 /// Returns any `SQLx` error raised while updating the operations.
 pub async fn reconcile_orphan_query_operations_once(
     postgres: &PgPool,
-    stale_before: DateTime<Utc>,
+    stale_before: Timestamp,
     batch_limit: i64,
 ) -> Result<u64, sqlx::Error> {
     let reconciled = sqlx::query_scalar::<_, Uuid>(

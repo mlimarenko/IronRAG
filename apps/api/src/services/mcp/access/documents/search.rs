@@ -1172,7 +1172,7 @@ mod tests {
         McpChunkReference, McpDocumentHit, McpExactChunkWindow, McpReadabilityState,
         McpSearchExcerptKind,
     };
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
     use std::collections::{HashMap, HashSet};
     use uuid::Uuid;
 
@@ -1369,7 +1369,7 @@ mod tests {
         let metadata_score = accumulators[&document_id].fused_score();
         let metadata_excerpt = accumulators[&document_id].excerpt.clone();
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let stale_document = KnowledgeDocumentRow {
             document_id,
             workspace_id,

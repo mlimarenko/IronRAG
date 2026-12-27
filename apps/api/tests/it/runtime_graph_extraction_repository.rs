@@ -7,7 +7,6 @@
 use crate::temp_postgres_database;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -245,7 +244,7 @@ async fn create_and_fetch_round_trips_every_field() -> Result<()> {
     assert_eq!(created.status, "processing");
     assert_eq!(created.glean_pass_count, 0);
     assert!(created.error_message.is_none());
-    assert!(created.created_at <= Utc::now());
+    assert!(created.created_at <= ironrag_contracts::Timestamp::now());
 
     let fetched = runtime_graph_repository::get_runtime_graph_extraction_record_by_id(
         &fixture.pool,

@@ -256,12 +256,10 @@ pub(super) fn extract_message_content_text(content: &serde_json::Value) -> Strin
     for part in parts.iter().filter_map(|item| {
         item.get("text")
             .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
             .or_else(|| {
                 item.get("text")
                     .and_then(|value| value.get("value"))
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
             })
             .or_else(|| {
                 item.get("type")
@@ -269,13 +267,12 @@ pub(super) fn extract_message_content_text(content: &serde_json::Value) -> Strin
                     .filter(|kind| *kind == "text")
                     .and_then(|_| item.get("content"))
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
             })
     }) {
         if !rendered.is_empty() {
             rendered.push('\n');
         }
-        rendered.push_str(&part);
+        rendered.push_str(part);
     }
     rendered
 }

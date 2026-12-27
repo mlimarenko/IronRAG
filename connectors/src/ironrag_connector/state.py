@@ -20,8 +20,6 @@ anything by itself: the orchestrator deletes a copy only once no parent claims
 it, and the reaper's dependent phase treats an unclaimed copy as an orphan.
 """
 
-from __future__ import annotations
-
 import json
 import sqlite3
 import threading
@@ -399,7 +397,7 @@ class StateStore:
         self._conn = sqlite3.connect(
             str(db_path),
             check_same_thread=False,
-            isolation_level=None,
+            autocommit=True,
             timeout=30.0,
         )
         try:
@@ -648,14 +646,15 @@ class StateStore:
         """Serialize a small state transition and commit it atomically."""
         with self._lock:
             cur = self._conn.cursor()
-            cur.execute("BEGIN IMMEDIATE")
             try:
-                yield cur
-            except Exception:
-                cur.execute("ROLLBACK")
-                raise
-            else:
-                cur.execute("COMMIT")
+                cur.execute("BEGIN IMMEDIATE")
+                try:
+                    yield cur
+                    cur.execute("COMMIT")
+                except BaseException:
+                    if self._conn.in_transaction:
+                        cur.execute("ROLLBACK")
+                    raise
             finally:
                 cur.close()
 

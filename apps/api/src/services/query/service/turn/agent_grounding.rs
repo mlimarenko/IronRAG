@@ -108,7 +108,7 @@ pub(super) async fn materialize_agent_grounding_from_child_execution(
         .primary_reference_set
         .take()
         .context("primary agent grounding reference set is missing")?;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut bundle = reference_set.bundle;
     bundle.bundle_id = parent_context_bundle_id;
     bundle.workspace_id = parent_execution.workspace_id;
@@ -242,7 +242,7 @@ async fn persist_materialized_agent_grounding(
     parent_context_bundle_id: Uuid,
     bundle: &KnowledgeContextBundleRow,
     references: &MaterializedGroundingReferences,
-    now: chrono::DateTime<Utc>,
+    now: ironrag_contracts::Timestamp,
 ) -> anyhow::Result<()> {
     state.context_store.upsert_bundle(bundle).await?;
     state
@@ -753,7 +753,7 @@ pub(super) async fn ensure_agent_tool_context_bundle(
         return Ok(());
     }
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let bundle = KnowledgeContextBundleRow {
         bundle_id: context_bundle_id,
         workspace_id: execution.workspace_id,
@@ -902,7 +902,7 @@ fn sort_evidence_references(references: &mut [KnowledgeBundleEvidenceReferenceRo
 fn clone_chunk_reference_edges(
     bundle_id: Uuid,
     references: &[KnowledgeBundleChunkReferenceRow],
-    created_at: chrono::DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> Vec<KnowledgeBundleChunkEdgeRow> {
     references
         .iter()
@@ -920,7 +920,7 @@ fn clone_chunk_reference_edges(
 fn clone_entity_reference_edges(
     bundle_id: Uuid,
     references: &[KnowledgeBundleEntityReferenceRow],
-    created_at: chrono::DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> Vec<KnowledgeBundleEntityEdgeRow> {
     references
         .iter()
@@ -938,7 +938,7 @@ fn clone_entity_reference_edges(
 fn clone_relation_reference_edges(
     bundle_id: Uuid,
     references: &[KnowledgeBundleRelationReferenceRow],
-    created_at: chrono::DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> Vec<KnowledgeBundleRelationEdgeRow> {
     references
         .iter()
@@ -956,7 +956,7 @@ fn clone_relation_reference_edges(
 fn clone_evidence_reference_edges(
     bundle_id: Uuid,
     references: &[KnowledgeBundleEvidenceReferenceRow],
-    created_at: chrono::DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> Vec<KnowledgeBundleEvidenceEdgeRow> {
     references
         .iter()

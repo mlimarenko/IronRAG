@@ -1,7 +1,7 @@
 use std::{collections::HashMap, future::Future, sync::Arc};
 
 use anyhow::Context as _;
-use chrono::Utc;
+
 use futures::{StreamExt, stream};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -912,7 +912,7 @@ async fn extract_pdf_run_streamed(
                         "extractionIdentity": identity,
                     }),
                     elapsed_ms: Some(batch.elapsed_ms),
-                    started_at: Some(Utc::now()),
+                    started_at: Some(ironrag_contracts::Timestamp::now()),
                 };
                 let persisted = tokio::select! {
                     biased;
@@ -1315,7 +1315,7 @@ mod checkpoint_tests {
             failure_message: None,
             started_at: None,
             completed_at: None,
-            updated_at: Utc::now(),
+            updated_at: ironrag_contracts::Timestamp::now(),
         }
     }
 

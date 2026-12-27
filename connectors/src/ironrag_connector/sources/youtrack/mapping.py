@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 CONNECTOR_NAME = "youtrack"
 KIND_ARTICLE = "article"
 KIND_ISSUE = "issue"

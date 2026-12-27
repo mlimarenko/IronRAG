@@ -7,12 +7,12 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 from urllib.parse import quote, urlsplit
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import httpx
 import pytest
 from pydantic import SecretStr
-from test_youtrack_lifecycle import MemoryIronRag
+from test_youtrack_lifecycle import LIBRARY_ID, WORKSPACE_ID, MemoryIronRag
 
 from ironrag_connector.orchestrator import Orchestrator
 from ironrag_connector.policy import PushPolicy
@@ -27,8 +27,6 @@ from ironrag_connector.sources.youtrack.config import YouTrackSettings
 from ironrag_connector.state import StateStore
 from ironrag_connector.sync import SyncManager
 
-WORKSPACE_ID = UUID("00000000-0000-0000-0000-000000000199")
-LIBRARY_ID = UUID("00000000-0000-0000-0000-000000000177")
 LIBRARY_REF = "tests/youtrack-live"
 ARTICLE_COUNT = 17
 PAGE_SIZE = 7

@@ -28,8 +28,6 @@ then run once with ``uv run python -m my_connector.seed`` (or whatever
 script entry the connector ships).
 """
 
-from __future__ import annotations
-
 import asyncio
 from contextlib import AsyncExitStack
 

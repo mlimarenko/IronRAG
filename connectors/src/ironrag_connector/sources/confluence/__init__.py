@@ -1,7 +1,5 @@
 """Confluence connector package."""
 
-from __future__ import annotations
-
 from ...registry import SourcePlugin
 from ...routing import PolicyOverrides
 from .adapter import ConfluenceAdapter
@@ -17,7 +15,7 @@ def build_confluence_adapter(
     return ConfluenceAdapter(settings)
 
 
-PLUGIN = SourcePlugin(
+PLUGIN: SourcePlugin = SourcePlugin(
     "confluence",
     ConfluenceSettings,
     build_confluence_adapter,

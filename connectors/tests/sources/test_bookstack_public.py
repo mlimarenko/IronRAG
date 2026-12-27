@@ -293,6 +293,25 @@ async def test_public_enumeration_uses_catalogue_pagination_and_stable_ids(
 
 
 @pytest.mark.asyncio
+async def test_public_attachment_mime_uses_literal_filename(tmp_path: Path) -> None:
+    response = httpx.Response(
+        200,
+        content=b"bytes",
+        headers={
+            "content-type": "application/octet-stream",
+            "content-disposition": 'attachment; filename="archive:report.pdf?draft"',
+        },
+    )
+    async with httpx.AsyncClient(
+        base_url=BASE, transport=httpx.MockTransport(lambda request: response)
+    ) as client:
+        result = await BookStackClient(_settings(tmp_path), client=client).get_public_attachment(
+            "/attachments/7"
+        )
+    assert result == (b"bytes", "application/octet-stream", "archive:report.pdf?draft")
+
+
+@pytest.mark.asyncio
 async def test_public_fetch_materializes_page_content_images_and_attachments(
     tmp_path: Path,
 ) -> None:

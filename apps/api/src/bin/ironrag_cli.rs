@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use ironrag_backend::app::config::Settings;
 use sqlx::{FromRow, PgPool};
@@ -143,12 +142,18 @@ async fn cmd_probe(endpoint: ProbeEndpoint, port: u16) -> Result<()> {
     Ok(())
 }
 
+fn listing_time(at: ironrag_contracts::Timestamp) -> Result<String> {
+    Ok(at.as_utc().format(time::macros::format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second]"
+    ))?)
+}
+
 #[derive(Debug, FromRow)]
 struct UserListRow {
     pub login: String,
     pub display_name: String,
     pub status: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, FromRow)]
@@ -157,7 +162,7 @@ struct TokenListRow {
     pub label: String,
     pub token_prefix: String,
     pub status: String,
-    pub issued_at: DateTime<Utc>,
+    pub issued_at: ironrag_contracts::Timestamp,
     pub owner: Option<String>,
     pub workspace_id: Option<Uuid>,
 }
@@ -168,7 +173,7 @@ struct WorkspaceListRow {
     pub slug: String,
     pub display_name: String,
     pub lifecycle_state: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, FromRow)]
@@ -177,7 +182,7 @@ struct LibraryListRow {
     pub slug: String,
     pub display_name: String,
     pub lifecycle_state: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
 }
 
 async fn connect(database_url: &str) -> Result<PgPool> {
@@ -250,7 +255,7 @@ async fn cmd_list_users(pool: &PgPool) -> Result<()> {
             user.login,
             user.display_name,
             user.status,
-            user.created_at.format("%Y-%m-%d %H:%M:%S"),
+            listing_time(user.created_at)?,
         );
     }
     println!("\n{} user(s) total", users.len());
@@ -303,7 +308,7 @@ async fn cmd_list_tokens(pool: &PgPool) -> Result<()> {
             t.label,
             t.token_prefix,
             t.status,
-            t.issued_at.format("%Y-%m-%d %H:%M:%S"),
+            listing_time(t.issued_at)?,
             t.owner.as_deref().unwrap_or("-"),
             workspace,
         );
@@ -341,7 +346,7 @@ async fn cmd_list_workspaces(pool: &PgPool) -> Result<()> {
             w.slug,
             w.display_name,
             w.lifecycle_state,
-            w.created_at.format("%Y-%m-%d %H:%M:%S"),
+            listing_time(w.created_at)?,
         );
     }
     println!("\n{} workspace(s) total", rows.len());
@@ -403,7 +408,7 @@ async fn cmd_list_libraries(pool: &PgPool, workspace: &str) -> Result<()> {
             lib.slug,
             lib.display_name,
             lib.lifecycle_state,
-            lib.created_at.format("%Y-%m-%d %H:%M:%S"),
+            listing_time(lib.created_at)?,
         );
     }
     println!("\n{} library(ies) total", rows.len());

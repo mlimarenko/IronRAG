@@ -1,7 +1,8 @@
 use std::{ffi::OsStr, io::Cursor, path::Path};
 
 use anyhow::{Context, Result};
-use calamine::{Data, Range, Reader, Sheets, Table, Xlsx};
+use calamine::{Data, Range, Reader, Table, Xlsx};
+use serde::Deserialize;
 use zip::ZipArchive;
 
 use crate::shared::extraction::{
@@ -111,8 +112,7 @@ pub fn extract_tabular(
     let format = select_tabular_format(file_name, mime_type, file_bytes);
     let mut warnings = Vec::new();
     let tables = if format == TabularFormat::Xlsx {
-        extract_workbook_tables(format, file_bytes, &mut warnings)
-            .map_err(TabularExtractError::Workbook)?
+        extract_workbook_tables(file_bytes, &mut warnings).map_err(TabularExtractError::Workbook)?
     } else {
         let native = native.ok_or_else(|| {
             TabularExtractError::Workbook(anyhow::anyhow!("child tabular extraction required"))
@@ -440,7 +440,7 @@ fn project_native_tables(
                 .unwrap_or("Sheet1")
                 .to_owned()
         });
-        let tables: Vec<xberg::types::Table> = serde_json::from_value(unit.tables.clone())
+        let tables = Vec::<xberg::types::Table>::deserialize(&unit.tables)
             .map_err(|error| TabularExtractError::Workbook(error.into()))?;
         if tables.is_empty() && !format.is_delimited() {
             // Keep empty sheets as real source units, not as missing sheets.
@@ -458,7 +458,7 @@ fn project_native_tables(
         for table in tables {
             // Public cells include the first row regardless of upstream's header
             // guess. The product alone owns the logical-table header policy.
-            let inferred = infer_tabular_shape(&table.cells);
+            let inferred = infer_tabular_shape(table.cells);
             if inferred.headers.is_empty() && format.is_delimited() {
                 continue;
             }
@@ -482,7 +482,6 @@ fn project_native_tables(
 }
 
 fn extract_workbook_tables(
-    format: TabularFormat,
     file_bytes: &[u8],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<ExtractedTable>> {
@@ -490,14 +489,16 @@ fn extract_workbook_tables(
     // Only XLSX has product-owned named Tables, declared headers and ranges.
     // All other spreadsheet parsing is owned by the isolated native child.
     let mut workbook =
-        Sheets::Xlsx(Xlsx::new(Cursor::new(file_bytes)).context("failed to open XLSX workbook")?);
-    if let Sheets::Xlsx(xlsx) = &mut workbook
-        && let Err(error) = xlsx.load_tables()
-    {
-        warnings.push(format!(
-            "spreadsheet table metadata unavailable; used worksheet ranges ({error})"
-        ));
-    }
+        Xlsx::new(Cursor::new(file_bytes)).context("failed to open XLSX workbook")?;
+    // Calamine requires a successful load before any table lookup.
+    let tables_loaded = workbook
+        .load_tables()
+        .inspect_err(|error| {
+            warnings.push(format!(
+                "spreadsheet table metadata unavailable; used worksheet ranges ({error})"
+            ));
+        })
+        .is_ok();
 
     let sheet_names = workbook.sheet_names();
     if sheet_names.is_empty() {
@@ -510,17 +511,19 @@ fn extract_workbook_tables(
     }
     let mut tables = Vec::new();
     for sheet_name in &sheet_names {
-        let explicit_tables = extract_explicit_sheet_tables(&mut workbook, sheet_name, warnings);
-        if !explicit_tables.is_empty() {
-            tables.extend(explicit_tables);
-            continue;
+        if tables_loaded {
+            let explicit_tables =
+                extract_explicit_sheet_tables(&mut workbook, sheet_name, warnings);
+            if !explicit_tables.is_empty() {
+                tables.extend(explicit_tables);
+                continue;
+            }
         }
 
-        let range = workbook.worksheet_range(sheet_name).with_context(|| {
-            format!("failed to read {} worksheet '{sheet_name}'", format.as_str())
-        })?;
-        let rows = build_used_range_rows(&range);
-        let inferred = infer_tabular_shape(&rows);
+        let range = workbook
+            .worksheet_range(sheet_name)
+            .with_context(|| format!("failed to read xlsx worksheet '{sheet_name}'"))?;
+        let inferred = infer_tabular_shape(spreadsheet_rows(range));
         if inferred.headers.is_empty() {
             continue;
         }
@@ -538,19 +541,16 @@ fn extract_workbook_tables(
 }
 
 fn extract_explicit_sheet_tables(
-    workbook: &mut Sheets<Cursor<&[u8]>>,
+    xlsx: &mut Xlsx<Cursor<&[u8]>>,
     sheet_name: &str,
     warnings: &mut Vec<String>,
 ) -> Vec<ExtractedTable> {
-    let Sheets::Xlsx(xlsx) = workbook else {
-        return Vec::new();
-    };
     let table_names =
         xlsx.table_names_in_sheet(sheet_name).into_iter().cloned().collect::<Vec<_>>();
     table_names
         .into_iter()
         .filter_map(|table_name| match xlsx.table_by_name(&table_name) {
-            Ok(table) => table_to_extracted_table(sheet_name, &table),
+            Ok(table) => table_to_extracted_table(sheet_name, table),
             Err(error) => {
                 warnings.push(format!(
                     "failed to read spreadsheet table '{table_name}' in sheet '{sheet_name}'; skipped explicit table ({error})"
@@ -561,20 +561,16 @@ fn extract_explicit_sheet_tables(
         .collect()
 }
 
-fn table_to_extracted_table(sheet_name: &str, table: &Table<Data>) -> Option<ExtractedTable> {
-    let rows = table
-        .data()
-        .rows()
-        .map(|row| row.iter().map(spreadsheet_cell_to_text).collect::<Vec<_>>())
-        .filter(|row| row.iter().any(|cell| !cell.trim().is_empty()))
-        .collect::<Vec<_>>();
+fn table_to_extracted_table(sheet_name: &str, table: Table<Data>) -> Option<ExtractedTable> {
+    let table_name = table.name().to_owned();
     let headers = table.columns().to_vec();
+    let rows = spreadsheet_rows(table.into());
     if headers.is_empty() && rows.is_empty() {
         return None;
     }
     Some(ExtractedTable {
         sheet_name: sheet_name.trim().to_string(),
-        table_name: Some(table.name().to_string()),
+        table_name: Some(table_name),
         caption: None,
         headers,
         rows,
@@ -583,24 +579,15 @@ fn table_to_extracted_table(sheet_name: &str, table: &Table<Data>) -> Option<Ext
     })
 }
 
-fn build_used_range_rows(range: &Range<Data>) -> Vec<Vec<String>> {
+fn spreadsheet_rows(range: Range<Data>) -> Vec<Vec<String>> {
     range
-        .rows()
-        .map(|row| row.iter().map(spreadsheet_cell_to_text).collect::<Vec<_>>())
+        .into_rows()
+        .map(|row| row.into_iter().map(spreadsheet_cell_to_text).collect::<Vec<_>>())
         .filter(|row| row.iter().any(|cell| !cell.trim().is_empty()))
         .collect()
 }
 
-fn infer_tabular_shape(rows: &[Vec<String>]) -> InferredTabularShape {
-    if rows.is_empty() {
-        return InferredTabularShape {
-            caption: None,
-            headers: Vec::new(),
-            rows: Vec::new(),
-            header_policy: "empty_table".to_string(),
-        };
-    }
-
+fn infer_tabular_shape(mut rows: Vec<Vec<String>>) -> InferredTabularShape {
     let width = rows.iter().map(Vec::len).max().unwrap_or(0);
     if width == 0 {
         return InferredTabularShape {
@@ -611,21 +598,15 @@ fn infer_tabular_shape(rows: &[Vec<String>]) -> InferredTabularShape {
         };
     }
 
-    let normalized_rows = rows
-        .iter()
-        .map(|row| {
-            let mut next = row.clone();
-            next.resize(width, String::new());
-            next
-        })
-        .collect::<Vec<_>>();
-    let first_row = normalized_rows.first().cloned().unwrap_or_default();
+    for row in &mut rows {
+        row.resize_with(width, String::new);
+    }
 
-    if normalized_rows.len() == 1 {
+    if rows.len() == 1 {
         return InferredTabularShape {
             caption: None,
             headers: synthesized_headers(width),
-            rows: normalized_rows,
+            rows,
             header_policy: "synthetic_single_row".to_string(),
         };
     }
@@ -633,26 +614,26 @@ fn infer_tabular_shape(rows: &[Vec<String>]) -> InferredTabularShape {
         return InferredTabularShape {
             caption: None,
             headers: synthesized_headers(width),
-            rows: normalized_rows,
+            rows,
             header_policy: "synthetic_single_column".to_string(),
         };
     }
-    if normalized_rows.len() >= 3
-        && is_single_cell_title_row(&first_row)
-        && should_treat_first_row_as_header(&normalized_rows[1], &normalized_rows[2..])
+    if rows.len() >= 3
+        && let Some(title) = first_row_title(&rows[0])
+        && should_treat_first_row_as_header(&rows[1], &rows[2..])
     {
         return InferredTabularShape {
-            caption: first_row_title(&first_row),
-            headers: fill_blank_headers(&normalized_rows[1]),
-            rows: normalized_rows.into_iter().skip(2).collect(),
+            caption: Some(title.to_owned()),
+            headers: fill_blank_headers(&rows[1]),
+            rows: rows.into_iter().skip(2).collect(),
             header_policy: "inferred_title_then_header".to_string(),
         };
     }
-    if should_treat_first_row_as_header(&first_row, &normalized_rows[1..]) {
+    if should_treat_first_row_as_header(&rows[0], &rows[1..]) {
         return InferredTabularShape {
             caption: None,
-            headers: fill_blank_headers(&first_row),
-            rows: normalized_rows.into_iter().skip(1).collect(),
+            headers: fill_blank_headers(&rows[0]),
+            rows: rows.into_iter().skip(1).collect(),
             header_policy: "inferred_first_row_header".to_string(),
         };
     }
@@ -660,23 +641,15 @@ fn infer_tabular_shape(rows: &[Vec<String>]) -> InferredTabularShape {
     InferredTabularShape {
         caption: None,
         headers: synthesized_headers(width),
-        rows: normalized_rows,
+        rows,
         header_policy: "synthetic_data_like_header".to_string(),
     }
 }
 
-fn is_single_cell_title_row(row: &[String]) -> bool {
-    first_row_title(row).is_some()
-}
-
-fn first_row_title(row: &[String]) -> Option<String> {
+fn first_row_title(row: &[String]) -> Option<&str> {
     let mut non_empty_cells = row.iter().map(|cell| cell.trim()).filter(|cell| !cell.is_empty());
     let first = non_empty_cells.next()?;
-    if non_empty_cells.next().is_none() && looks_like_header_label(first) {
-        Some(first.to_string())
-    } else {
-        None
-    }
+    (non_empty_cells.next().is_none() && looks_like_header_label(first)).then_some(first)
 }
 
 fn should_treat_first_row_as_header(first_row: &[String], sample_rows: &[Vec<String>]) -> bool {
@@ -709,7 +682,7 @@ fn should_treat_first_row_as_header(first_row: &[String], sample_rows: &[Vec<Str
         row.iter()
             .map(|cell| cell.trim())
             .filter(|cell| !cell.is_empty())
-            .any(|cell| looks_like_data_value(cell) || !looks_like_header_label(cell))
+            .any(|cell| !looks_like_header_label(cell))
     })
 }
 
@@ -757,8 +730,9 @@ fn fill_blank_headers(headers: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn spreadsheet_cell_to_text(cell: &Data) -> String {
+fn spreadsheet_cell_to_text(cell: Data) -> String {
     match cell {
+        Data::String(text) | Data::DateTimeIso(text) | Data::DurationIso(text) => text,
         Data::Empty => String::new(),
         other => other.to_string(),
     }
@@ -972,7 +946,7 @@ mod tests {
         let output = extract_tabular(
             Some("inventory.xlsx"),
             Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-            &build_minimal_xlsx_bytes(false),
+            &build_minimal_xlsx_bytes(None),
         )
         .expect("spreadsheet extraction");
 
@@ -987,7 +961,7 @@ mod tests {
         let output = extract_tabular(
             Some("inventory.xlsx"),
             Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-            &build_minimal_xlsx_bytes(true),
+            &build_minimal_xlsx_bytes(Some(table_xml())),
         )
         .expect("spreadsheet extraction");
 
@@ -998,6 +972,17 @@ mod tests {
         assert_eq!(
             output.source_map["tables"][0]["headerPolicy"],
             serde_json::json!("explicit_table_headers")
+        );
+    }
+
+    #[test]
+    fn reads_worksheet_when_explicit_table_metadata_is_truncated() {
+        let bytes = build_minimal_xlsx_bytes(Some("<table>"));
+        let output = extract_tabular(Some("inventory.xlsx"), None, &bytes).expect("worksheet");
+        assert!(output.content_text.contains("| Widget | 7 |"));
+        assert_eq!(output.source_map["tables"][0]["sourceKind"], "worksheet_range");
+        assert!(
+            output.warnings.iter().any(|warning| warning.contains("table metadata unavailable"))
         );
     }
 
@@ -1052,7 +1037,8 @@ mod tests {
         assert!(matches!(error, super::TabularExtractError::Workbook(_)));
     }
 
-    fn build_minimal_xlsx_bytes(include_table: bool) -> Vec<u8> {
+    fn build_minimal_xlsx_bytes(table: Option<&str>) -> Vec<u8> {
+        let include_table = table.is_some();
         let mut cursor = Cursor::new(Vec::<u8>::new());
         let mut writer = zip::ZipWriter::new(&mut cursor);
         let options = SimpleFileOptions::default();
@@ -1072,12 +1058,12 @@ mod tests {
         writer.start_file("xl/worksheets/sheet1.xml", options).expect("sheet1");
         writer.write_all(sheet_xml(include_table).as_bytes()).expect("write sheet1");
 
-        if include_table {
+        if let Some(table) = table {
             writer.start_file("xl/worksheets/_rels/sheet1.xml.rels", options).expect("sheet1 rels");
             writer.write_all(sheet_rels_xml().as_bytes()).expect("write sheet rels");
 
             writer.start_file("xl/tables/table1.xml", options).expect("table xml");
-            writer.write_all(table_xml().as_bytes()).expect("write table xml");
+            writer.write_all(table.as_bytes()).expect("write table xml");
         }
 
         writer.finish().expect("finish xlsx");

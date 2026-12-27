@@ -10,8 +10,6 @@ surfaces BookStack serves to a logged-out visitor and therefore carries no API
 token. It is never selected because an authenticated call failed.
 """
 
-from __future__ import annotations
-
 from typing import Literal
 
 from pydantic import Field, model_validator

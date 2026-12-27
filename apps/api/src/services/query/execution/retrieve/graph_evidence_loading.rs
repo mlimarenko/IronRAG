@@ -4,13 +4,13 @@ use anyhow::Context;
 
 use super::{
     AppState, BTreeSet, CONTENT_ANCHOR_CHUNK_SCORE_BASE, CONTENT_ANCHOR_CHUNK_SCORE_STEP,
-    CONTENT_ANCHOR_EVIDENCE_SCORE_STEP, DateTime, ENTITY_BIO_CHUNK_CAP,
-    ENTITY_BIO_CHUNK_SCORE_BASE, ENTITY_BIO_CHUNK_SCORE_STEP, EntityMention,
-    GRAPH_EVIDENCE_CHUNK_CAP, GRAPH_EVIDENCE_CHUNK_SCORE_BASE, GRAPH_EVIDENCE_CHUNK_SCORE_STEP,
+    CONTENT_ANCHOR_EVIDENCE_SCORE_STEP, ENTITY_BIO_CHUNK_CAP, ENTITY_BIO_CHUNK_SCORE_BASE,
+    ENTITY_BIO_CHUNK_SCORE_STEP, EntityMention, GRAPH_EVIDENCE_CHUNK_CAP,
+    GRAPH_EVIDENCE_CHUNK_SCORE_BASE, GRAPH_EVIDENCE_CHUNK_SCORE_STEP,
     GRAPH_EVIDENCE_CONTEXT_LINE_CAP, GraphEvidenceScope, HashMap, HashSet, KnowledgeDocumentRow,
     LexicalQueryOrigin, QUERY_IR_FOCUS_CHUNK_CAP, QUERY_IR_FOCUS_CHUNK_SCORE_BASE,
     QUERY_IR_FOCUS_CHUNK_SCORE_STEP, QueryGraphIndex, QueryIR, RuntimeChunkScoreKind,
-    RuntimeMatchedChunk, SelectedGraphContextLine, Utc, Uuid, batch_hydrate_hits,
+    RuntimeMatchedChunk, SelectedGraphContextLine, Timestamp, Uuid, batch_hydrate_hits,
     build_graph_evidence_text_queries, current_document_revision_id,
     graph_evidence_chunk_hits_from_rows, graph_evidence_context_fetch_cap,
     graph_evidence_context_line, graph_evidence_context_line_focus_keywords,
@@ -506,7 +506,7 @@ pub(super) struct GraphEvidenceSourceDocumentCandidate {
     pub(super) total_score: usize,
     pub(super) first_ordinal: usize,
     pub(super) best_confidence: f64,
-    pub(super) latest_created_at: DateTime<Utc>,
+    pub(super) latest_created_at: Timestamp,
 }
 
 pub(super) type GraphEvidenceChunkHits = Vec<(Uuid, f32)>;

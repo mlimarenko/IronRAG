@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::Serialize;
 use sqlx::{Executor, FromRow, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
@@ -71,7 +71,7 @@ impl std::str::FromStr for WebhookLifecycleOutboxDispatchState {
 /// change into or out of a filter while paging require a fresh audit pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct WebhookLifecycleOutboxAuditCursor {
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub id: Uuid,
 }
 
@@ -82,19 +82,19 @@ pub struct WebhookLifecycleOutboxAuditCursor {
 pub struct WebhookLifecycleOutboxAuditRow {
     pub id: Uuid,
     pub event_type: String,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     pub workspace_id: Uuid,
     pub library_id: Uuid,
     pub dispatch_state: String,
     pub dispatch_attempts: i32,
     pub last_error_code: Option<String>,
     pub resolution_reason_code: Option<String>,
-    pub available_at: DateTime<Utc>,
-    pub lease_expires_at: Option<DateTime<Utc>>,
-    pub dispatched_at: Option<DateTime<Utc>>,
-    pub resolved_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub available_at: Timestamp,
+    pub lease_expires_at: Option<Timestamp>,
+    pub dispatched_at: Option<Timestamp>,
+    pub resolved_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -102,24 +102,24 @@ pub struct WebhookLifecycleOutboxRow {
     pub id: Uuid,
     pub event_id: String,
     pub event_type: String,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     pub workspace_id: Uuid,
     pub library_id: Uuid,
     pub payload_json: serde_json::Value,
     pub dispatch_state: String,
     pub dispatch_attempts: i32,
-    pub available_at: DateTime<Utc>,
+    pub available_at: Timestamp,
     pub lease_owner: Option<String>,
     pub lease_token: Option<Uuid>,
-    pub leased_at: Option<DateTime<Utc>>,
-    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub leased_at: Option<Timestamp>,
+    pub lease_expires_at: Option<Timestamp>,
     pub last_error_code: Option<String>,
     pub last_error: Option<String>,
-    pub dispatched_at: Option<DateTime<Utc>>,
+    pub dispatched_at: Option<Timestamp>,
     pub resolution_reason_code: Option<String>,
-    pub resolved_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub resolved_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]

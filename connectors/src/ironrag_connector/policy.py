@@ -33,8 +33,6 @@ has no environment counterpart -- ``routing.yaml`` is the only place it is
 set.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from enum import StrEnum
 

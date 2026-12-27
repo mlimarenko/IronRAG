@@ -152,7 +152,7 @@ pub async fn publish_webhook_event_to_targets_cancellable(
 #[cfg(test)]
 #[allow(clippy::expect_used, reason = "test fixtures require descriptive failures")]
 mod tests {
-    use chrono::Utc;
+
     use sqlx::postgres::PgPoolOptions;
     use uuid::Uuid;
 
@@ -168,7 +168,7 @@ mod tests {
         let event = WebhookEvent {
             event_type: "revision.ready".to_string(),
             event_id: format!("revision.ready:cancellation:{}", Uuid::now_v7()),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: Uuid::now_v7(),
             library_id: Uuid::now_v7(),
             payload_json: serde_json::json!({ "revisionId": Uuid::now_v7() }),

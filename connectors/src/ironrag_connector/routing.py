@@ -49,8 +49,6 @@ longer intentionally routed. An uninitialized snapshot and catalog/config
 resolution failures raise ordinary ``RoutingError`` and remain nondestructive.
 """
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass

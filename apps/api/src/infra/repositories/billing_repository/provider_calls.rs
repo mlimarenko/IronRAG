@@ -87,7 +87,7 @@ pub async fn update_provider_call_state<'e>(
     executor: impl Executor<'e, Database = Postgres>,
     provider_call_id: Uuid,
     call_state: &str,
-    completed_at: Option<DateTime<Utc>>,
+    completed_at: Option<Timestamp>,
 ) -> Result<Option<BillingProviderCallRow>, sqlx::Error> {
     sqlx::query_as::<_, BillingProviderCallRow>(concat!(
         "update billing_provider_call
@@ -311,7 +311,7 @@ pub async fn list_provider_calls_by_execution_page(
     postgres: &PgPool,
     owning_execution_kind: &str,
     owning_execution_id: Uuid,
-    cursor: Option<(DateTime<Utc>, Uuid)>,
+    cursor: Option<(Timestamp, Uuid)>,
     limit: i64,
 ) -> Result<Vec<BillingProviderCallRow>, sqlx::Error> {
     let (cursor_started_at, cursor_id) = cursor.unzip();
@@ -415,7 +415,7 @@ pub async fn finish_provider_call_without_usage(
         &mut *transaction,
         provider_call_id,
         call_state,
-        Some(Utc::now()),
+        Some(Timestamp::now()),
     )
     .await?
     else {

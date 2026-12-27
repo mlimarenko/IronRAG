@@ -18,8 +18,6 @@ redirect following is switched off for these requests because it checks nothing
 but the header.
 """
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 

@@ -102,7 +102,7 @@ pub(crate) fn graph_extraction_request(
     ordinal: i32,
 ) -> GraphExtractionRequest {
     let document_id = Uuid::now_v7();
-    let now = chrono::Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     GraphExtractionRequest {
         library_id: Uuid::nil(),
         document: DocumentRow {

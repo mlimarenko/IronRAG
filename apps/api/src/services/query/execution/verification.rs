@@ -531,7 +531,7 @@ fn append_evidence_temporal_ambiguity_warning(
     chunks: &[RuntimeMatchedChunk],
     warnings: &mut Vec<QueryVerificationWarning>,
 ) {
-    let mut dates_by_document = HashMap::<Uuid, HashSet<chrono::NaiveDate>>::new();
+    let mut dates_by_document = HashMap::<Uuid, HashSet<time::Date>>::new();
     for chunk in chunks {
         let mut text = chunk.source_text.as_str();
         if super::source_context::is_source_unit_runtime_chunk(chunk) {
@@ -542,7 +542,7 @@ fn append_evidence_temporal_ambiguity_warning(
             if let Some((instant, end)) = extract_chunk_temporal_bounds(text)
                 && instant == end
                 && record_field_pairs(text).any(|(_, value)| {
-                    chrono::DateTime::parse_from_rfc3339(value).is_ok_and(|time| time == instant)
+                    value.parse::<ironrag_contracts::Timestamp>().is_ok_and(|time| time == instant)
                 })
             {
                 text = record_unit_parts(text).1;

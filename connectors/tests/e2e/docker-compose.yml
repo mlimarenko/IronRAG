@@ -1,6 +1,6 @@
 services:
   youtrack:
-    image: jetbrains/youtrack:2026.2.17548
+    image: jetbrains/youtrack:2026.3.22691
     ports:
       - "127.0.0.1:${YOUTRACK_E2E_PORT:-18080}:8080"
     volumes:

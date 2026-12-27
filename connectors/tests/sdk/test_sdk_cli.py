@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID
@@ -25,6 +27,30 @@ from ironrag_connector.registry import (
     load_source,
 )
 from ironrag_connector.routing import PolicyOverrides
+
+
+def test_dispatch_loads_only_the_selected_vendor() -> None:
+    # Other tests import all the adapters, so check dispatch in a fresh interpreter.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from ironrag_connector.registry import available_sources, load_source
+
+def loaded():
+    return {
+        name for name in available_sources() if f"ironrag_connector.sources.{name}" in sys.modules
+    }
+
+assert not loaded()
+assert load_source("bookstack").name == "bookstack"
+assert loaded() == {"bookstack"}
+""",
+        ],
+        check=True,
+    )
 
 
 def test_every_shipped_source_resolves_to_a_complete_plugin() -> None:
@@ -53,6 +79,20 @@ def test_list_prints_every_source(capsys: pytest.CaptureFixture[str]) -> None:
     main(["--list"])
     printed = capsys.readouterr().out.split()
     assert printed == list(available_sources())
+
+
+def test_list_does_not_load_uvicorn() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from ironrag_connector.cli import main; "
+            "main(['--list']); assert 'uvicorn' not in sys.modules",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_no_source_is_an_error_not_a_default() -> None:
@@ -386,9 +426,7 @@ def test_server_mode_builds_the_plugins_webhook_handlers(monkeypatch: pytest.Mon
         "ironrag_connector.cli.build_app",
         lambda settings, factory, *, webhook_factory=None: built.append(webhook_factory) or "app",
     )
-    monkeypatch.setattr(
-        "ironrag_connector.cli.uvicorn.run", lambda app, **kwargs: served.append((app, kwargs))
-    )
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: served.append((app, kwargs)))
 
     main(["youtrack"])
 

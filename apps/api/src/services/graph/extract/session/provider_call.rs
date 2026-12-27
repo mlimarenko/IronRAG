@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -44,7 +44,7 @@ pub(crate) async fn request_graph_extraction_with_prompt_plan(
     let prompt_hash = graph_extraction_prompt_hash(&prompt_plan.prompt, runtime_binding);
     let provider_kind = runtime_binding.provider_kind.clone();
     let model_name = runtime_binding.model_name.clone();
-    let started_at = Utc::now();
+    let started_at = Timestamp::now();
     let started = Instant::now();
     let request = build_structured_chat_request(
         runtime_binding.chat_request_seed(),
@@ -76,7 +76,7 @@ pub(crate) async fn request_graph_extraction_with_prompt_plan(
             return Err(terminalize_graph_extraction_failure(&mut reservation, error).await);
         }
     };
-    let finished_at = Utc::now();
+    let finished_at = Timestamp::now();
     let output_text = response.output_text;
     let usage_json = build_provider_usage_json(&provider_kind, &model_name, response.usage_json);
     settle_graph_extraction_usage(&mut reservation, &usage_json).await;
@@ -165,8 +165,8 @@ async fn settle_graph_extraction_usage(
 }
 
 fn build_graph_extraction_call_timing(
-    started_at: chrono::DateTime<Utc>,
-    finished_at: chrono::DateTime<Utc>,
+    started_at: Timestamp,
+    finished_at: Timestamp,
     elapsed: std::time::Duration,
     prompt: &str,
     output_text: &str,

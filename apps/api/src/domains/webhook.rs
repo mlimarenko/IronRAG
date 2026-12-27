@@ -1,9 +1,9 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
     use uuid::Uuid;
 
     use super::{WebhookEvent, document_deleted_event_id, revision_ready_event_id};
@@ -12,8 +12,8 @@ mod tests {
     fn lifecycle_event_ids_are_deterministic_per_persisted_transition() {
         let document_id = Uuid::now_v7();
         let revision_id = Uuid::now_v7();
-        let first_deleted_at = Utc::now();
-        let second_deleted_at = first_deleted_at + chrono::Duration::microseconds(1);
+        let first_deleted_at = Timestamp::now();
+        let second_deleted_at = first_deleted_at + time::SignedDuration::microseconds(1);
 
         assert_eq!(revision_ready_event_id(revision_id), revision_ready_event_id(revision_id));
         assert_eq!(
@@ -32,7 +32,7 @@ mod tests {
         let event = WebhookEvent {
             event_type: "revision.ready".into(),
             event_id: "revision.ready:stable".into(),
-            occurred_at: Utc::now(),
+            occurred_at: Timestamp::now(),
             workspace_id: Uuid::now_v7(),
             library_id: Uuid::now_v7(),
             payload_json: serde_json::json!({
@@ -59,7 +59,7 @@ pub struct WebhookEvent {
     pub event_type: String,
     pub event_id: String,
     /// Immutable producer-side occurrence time persisted with the outbox row.
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     pub workspace_id: Uuid,
     /// Single queue ownership. Outbound events are emitted by document or
     /// revision lifecycle transitions, both of which always belong to a
@@ -110,7 +110,7 @@ pub fn delivery_payload_from_persisted_parts(
     payload_json: &serde_json::Value,
     event_type: &str,
     event_id: &str,
-    occurred_at: DateTime<Utc>,
+    occurred_at: Timestamp,
     workspace_id: Uuid,
     library_id: Uuid,
 ) -> serde_json::Value {
@@ -137,6 +137,6 @@ pub fn revision_ready_event_id(revision_id: Uuid) -> String {
 /// event is created. A retry of the same transition reuses the same identity,
 /// while a later restore/delete cycle receives a different one.
 #[must_use]
-pub fn document_deleted_event_id(document_id: Uuid, deleted_at: DateTime<Utc>) -> String {
-    format!("document.deleted:{document_id}:{}", deleted_at.timestamp_micros())
+pub fn document_deleted_event_id(document_id: Uuid, deleted_at: Timestamp) -> String {
+    format!("document.deleted:{document_id}:{}", deleted_at.unix_micros())
 }

@@ -7,8 +7,8 @@ fn postgres_document_index_row_maps_current_heads() {
     let library_id = Uuid::now_v7();
     let active_revision_id = Uuid::now_v7();
     let readable_revision_id = Uuid::now_v7();
-    let created_at = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
-    let updated_at = Utc.with_ymd_and_hms(2026, 1, 3, 3, 4, 5).unwrap();
+    let created_at = Timestamp::from(time::macros::utc_datetime!(2026-01-02 03:04:05));
+    let updated_at = Timestamp::from(time::macros::utc_datetime!(2026-01-03 03:04:05));
 
     let row = query_document_index_row_to_knowledge_document_row(QueryDocumentIndexRow {
         document_id,

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use rust_decimal::Decimal;
 use serde_json::json;
 use uuid::Uuid;
@@ -839,7 +839,7 @@ fn attempt_with_content_stage() -> DocumentAttempt {
 fn attempt_summary(
     attempt_no: i32,
     status: &str,
-    queue_started_at: DateTime<Utc>,
+    queue_started_at: Timestamp,
     started_at: &str,
 ) -> DocumentAttempt {
     DocumentAttempt {
@@ -867,6 +867,6 @@ fn attempt_summary(
     }
 }
 
-fn utc(value: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(value).expect("valid timestamp").with_timezone(&Utc)
+fn utc(value: &str) -> Timestamp {
+    value.parse::<Timestamp>().expect("valid timestamp")
 }

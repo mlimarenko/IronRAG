@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
     routing::{delete, get, post},
 };
-use chrono::{DateTime, Utc};
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -119,7 +119,7 @@ pub(crate) struct CreateKeyRequest {
     library_ids: Vec<Uuid>,
     permission_kinds: Vec<String>,
     label: String,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -172,7 +172,7 @@ pub(crate) struct ProvisionedKeyIdentity {
     label: String,
     status: String,
     workspace_id: Option<Uuid>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -214,7 +214,7 @@ async fn require_actor(
     .await
     .map_err(|e| ApiError::internal_with_log(e, "internal"))?
     .filter(|row| row.status == "active")
-    .filter(|row| row.expires_at.is_none_or(|expiry| expiry > Utc::now()))
+    .filter(|row| row.expires_at.is_none_or(|expiry| expiry > ironrag_contracts::Timestamp::now()))
     .ok_or_else(|| ApiError::forbidden("integration provisioning authority is required"))?;
     Ok(ProvisioningActor {
         principal_id: auth.principal_id,
@@ -229,7 +229,7 @@ async fn require_actor(
 async fn lock_actor(
     transaction: &mut sqlx::PgConnection,
     actor: &ProvisioningActor,
-) -> Result<Option<DateTime<Utc>>, ApiError> {
+) -> Result<Option<ironrag_contracts::Timestamp>, ApiError> {
     let row = iam_repository::get_service_identity_for_owner_with_transaction(
         transaction,
         actor.principal_id,
@@ -241,7 +241,7 @@ async fn lock_actor(
     if let Some(row) = row.filter(|row| {
         row.provisioning_authority.as_deref() == Some("integration")
             && row.status == "active"
-            && row.expires_at.is_none_or(|expiry| expiry > Utc::now())
+            && row.expires_at.is_none_or(|expiry| expiry > ironrag_contracts::Timestamp::now())
     }) {
         Ok(row.expires_at)
     } else {
@@ -994,10 +994,10 @@ pub(crate) async fn create_key(
 }
 
 fn bounded_child_expiry(
-    requested: Option<DateTime<Utc>>,
-    parent: Option<DateTime<Utc>>,
-) -> Result<Option<DateTime<Utc>>, ApiError> {
-    if requested.is_some_and(|expiry| expiry <= Utc::now()) {
+    requested: Option<ironrag_contracts::Timestamp>,
+    parent: Option<ironrag_contracts::Timestamp>,
+) -> Result<Option<ironrag_contracts::Timestamp>, ApiError> {
+    if requested.is_some_and(|expiry| expiry <= ironrag_contracts::Timestamp::now()) {
         return Err(ApiError::BadRequest("expiresAt must be in the future".to_string()));
     }
     if requested.zip(parent).is_some_and(|(child, parent)| child > parent) {
@@ -1134,15 +1134,15 @@ mod tests {
 
     #[test]
     fn child_expiry_inherits_parent_bound() {
-        let parent = Utc::now() + chrono::Duration::hours(2);
+        let parent = ironrag_contracts::Timestamp::now() + time::SignedDuration::hours(2);
 
         assert_eq!(bounded_child_expiry(None, Some(parent)).expect("valid bound"), Some(parent));
     }
 
     #[test]
     fn child_expiry_rejects_value_after_parent() {
-        let parent = Utc::now() + chrono::Duration::hours(2);
-        let child = parent + chrono::Duration::seconds(1);
+        let parent = ironrag_contracts::Timestamp::now() + time::SignedDuration::hours(2);
+        let child = parent + time::SignedDuration::seconds(1);
 
         assert!(matches!(
             bounded_child_expiry(Some(child), Some(parent)),

@@ -36,7 +36,7 @@ import {
   TableRow,
 } from './table'
 
-export type TableSortDirection = 'ascending' | 'descending'
+type TableSortDirection = 'ascending' | 'descending'
 export interface TableSort {
   column: string
   direction: TableSortDirection
@@ -69,14 +69,14 @@ export interface DataTableLabels extends TableFilterLabels {
   resetColumns: string
 }
 
-export interface DataTableSelection<Row> {
+interface DataTableSelection<Row> {
   selected: ReadonlySet<string>
   onChange: (keys: Set<string>) => void
   canSelect?: (row: Row) => boolean
   actions?: ReactNode
 }
 
-export interface DataTableRowActivation<Row> {
+interface DataTableRowActivation<Row> {
   onActivate: (row: Row) => void
   canActivate?: (row: Row) => boolean
 }

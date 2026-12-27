@@ -6,8 +6,6 @@ every string value, and an exception keeps its formatted traceback plus a
 stable ``error_fingerprint`` an operator can group on.
 """
 
-from __future__ import annotations
-
 import logging
 import sys
 from collections.abc import Mapping, MutableMapping, Sequence

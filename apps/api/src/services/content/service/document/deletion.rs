@@ -201,9 +201,9 @@ impl ContentService {
             head.as_ref().and_then(|row| row.latest_successful_attempt_id);
         let transitioned_to_deleted = locked_document.document_state != "deleted";
         let deleted_at = if transitioned_to_deleted {
-            Utc::now()
+            Timestamp::now()
         } else {
-            locked_document.deleted_at.unwrap_or_else(Utc::now)
+            locked_document.deleted_at.unwrap_or_else(Timestamp::now)
         };
         let _ = ingest_repository::cancel_jobs_for_document_with_executor(
             &mut *transaction,

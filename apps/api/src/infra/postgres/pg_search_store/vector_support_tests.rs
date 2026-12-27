@@ -1,5 +1,121 @@
 use super::*;
 
+#[test]
+fn binary_embeddings_reject_invalid_components_before_binding() {
+    assert!(pg_embedding(&[]).is_err());
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(pg_embedding(&[1.0, bad]).is_err());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service with pgvector"]
+async fn binary_vector_bulk_upsert_and_read_roundtrip() -> anyhow::Result<()> {
+    let settings = crate::app::config::Settings::from_env()?;
+    let database = temp_postgres_database::TempPostgresDatabase::create_empty(
+        &settings.database_url,
+        "vector_upsert",
+    )
+    .await?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database.database_url)
+        .await?;
+    let result = async {
+        sqlx::query("create extension vector").execute(&pool).await?;
+        for (dim, storage) in [(3, "vector"), (2001, "halfvec")] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "create table chunk_vectors (
+                    key text, vector_id uuid, workspace_id uuid, library_id uuid,
+                    chunk_id uuid, revision_id uuid, embedding_model_key text, vector_kind text,
+                    dimensions integer, embedding {storage}({dim}), freshness_generation bigint,
+                    created_at timestamptz, occurred_at timestamptz, occurred_until timestamptz,
+                    unique (library_id, chunk_id, revision_id, embedding_model_key, vector_kind, freshness_generation)
+                )"
+            )))
+            .execute(&pool)
+            .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "create table entity_vectors (
+                    key text, vector_id uuid, workspace_id uuid, library_id uuid, entity_id uuid,
+                    embedding_model_key text, vector_kind text, dimensions integer,
+                    embedding {storage}({dim}), freshness_generation bigint, created_at timestamptz,
+                    unique (library_id, entity_id, embedding_model_key, vector_kind, freshness_generation)
+                )"
+            )))
+            .execute(&pool)
+            .await?;
+            let mut chunk = KnowledgeChunkVectorRow {
+                vector_id: Uuid::new_v4(),
+                workspace_id: Uuid::new_v4(),
+                library_id: Uuid::new_v4(),
+                chunk_id: Uuid::new_v4(),
+                revision_id: Uuid::new_v4(),
+                embedding_model_key: "profile".into(),
+                vector_kind: "chunk".into(),
+                dimensions: dim,
+                vector: vec![0.5; dim as usize],
+                freshness_generation: 1,
+                created_at: Timestamp::now().truncate_to_micros(),
+                occurred_at: Some("1970-01-01T01:59:59.999999+02:00".parse()?),
+                occurred_until: None,
+            };
+            let mut entity = KnowledgeEntityVectorRow {
+                vector_id: Uuid::new_v4(),
+                workspace_id: chunk.workspace_id,
+                library_id: chunk.library_id,
+                entity_id: Uuid::new_v4(),
+                embedding_model_key: "profile".into(),
+                vector_kind: "entity".into(),
+                dimensions: dim,
+                vector: vec![0.5; dim as usize],
+                freshness_generation: 1,
+                created_at: chunk.created_at,
+            };
+            for value in [0.5, -0.25] {
+                chunk.vector.fill(value);
+                entity.vector.fill(value);
+                PgSearchStore::upsert_chunk_vectors_in_relation_bulk_with_executor(
+                    "chunk_vectors", &[&chunk], &pool,
+                )
+                .await?;
+                PgSearchStore::upsert_entity_vectors_in_relation_bulk_with_executor(
+                    "entity_vectors", &[&entity], &pool,
+                )
+                .await?;
+                let chunk_row = sqlx::query_as::<_, PgChunkVectorRow>(
+                    "select vector_id, workspace_id, library_id, chunk_id, revision_id,
+                     embedding_model_key, vector_kind, dimensions, embedding::vector as embedding,
+                     freshness_generation, created_at, occurred_at, occurred_until from chunk_vectors",
+                )
+                .fetch_one(&pool)
+                .await?;
+                let entity_row = sqlx::query_as::<_, PgEntityVectorRow>(
+                    "select vector_id, workspace_id, library_id, entity_id, embedding_model_key,
+                     vector_kind, dimensions, embedding::vector as embedding, freshness_generation,
+                     created_at from entity_vectors",
+                )
+                .fetch_one(&pool)
+                .await?;
+                let stored_chunk = chunk_vector_from_pg(chunk_row);
+                let stored_entity = entity_vector_from_pg(entity_row);
+                assert_eq!(stored_chunk.vector, chunk.vector);
+                assert_eq!(stored_entity.vector, entity.vector);
+                assert_eq!(stored_chunk.created_at, chunk.created_at);
+                assert_eq!(stored_entity.created_at, entity.created_at);
+                assert_eq!(stored_chunk.occurred_at.map(Timestamp::unix_micros), Some(-1));
+                assert_eq!(stored_chunk.occurred_until, None);
+            }
+            sqlx::query("drop table chunk_vectors, entity_vectors").execute(&pool).await?;
+        }
+        Ok(())
+    }
+    .await;
+    pool.close().await;
+    database.drop().await?;
+    result
+}
+
 #[tokio::test]
 #[ignore = "requires local postgres service with pgvector"]
 async fn filtered_hnsw_configuration_is_bounded_and_transaction_local() -> anyhow::Result<()> {
@@ -15,13 +131,28 @@ async fn filtered_hnsw_configuration_is_bounded_and_transaction_local() -> anyho
         .await?;
     let result = async {
         sqlx::query("create extension vector").execute(&pool).await?;
-        // Loading the extension registers its GUCs on this session.
-        sqlx::query("select '[1,0,0]'::vector").execute(&pool).await?;
+        let vectors = [pg_embedding(&[0.125, -0.5, 1.0])?, pg_embedding(&[1.0, 0.0, 0.0])?];
+        let round_trip: Vec<(pgvector::Vector, pgvector::Vector, f64)> = sqlx::query_as(
+            "select embedding, embedding::halfvec(3)::vector, embedding <=> $2::vector
+             from unnest($1::vector[]) with ordinality as x(embedding, n) order by n",
+        )
+        .bind(vectors.as_slice())
+        .bind(&vectors[1])
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(round_trip.len(), vectors.len());
+        for ((full, half, _), expected) in round_trip.iter().zip(&vectors) {
+            assert_eq!(full, expected);
+            assert_eq!(half, expected);
+        }
+        assert_eq!(round_trip[1].2, 0.0);
+        sqlx::query("set plan_cache_mode = force_generic_plan").execute(&pool).await?;
         let settings_sql =
             "select current_setting('hnsw.ef_search'), current_setting('hnsw.iterative_scan'),
         current_setting('hnsw.max_scan_tuples'), current_setting('hnsw.scan_mem_multiplier')";
         let before: (String, String, String, String) =
             sqlx::query_as(settings_sql).fetch_one(&pool).await?;
+        let plan_sql = "select current_setting('plan_cache_mode')";
         let mut tx = pool.begin().await?;
         configure_hnsw_search(
             &mut tx,
@@ -31,8 +162,13 @@ async fn filtered_hnsw_configuration_is_bounded_and_transaction_local() -> anyho
                 Some(u64::MAX),
                 Some(u64::MAX),
             ),
+            VectorPlan::PrimaryChunk,
         )
         .await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(plan_sql).fetch_one(&mut *tx).await?,
+            "force_custom_plan"
+        );
         let inside: (String, String, String, String) =
             sqlx::query_as(settings_sql).fetch_one(&mut *tx).await?;
         assert_eq!(
@@ -48,6 +184,13 @@ async fn filtered_hnsw_configuration_is_bounded_and_transaction_local() -> anyho
         let after: (String, String, String, String) =
             sqlx::query_as(settings_sql).fetch_one(&pool).await?;
         assert_eq!(after, before);
+        let mut tx = pool.begin().await?;
+        configure_hnsw_search(&mut tx, pg_hnsw_search_params(None), VectorPlan::Session).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(plan_sql).fetch_one(&mut *tx).await?,
+            "force_generic_plan"
+        );
+        tx.rollback().await?;
         Ok(())
     }
     .await;
@@ -363,7 +506,7 @@ fn deferred_chunk_row(
         dimensions,
         vector: vec![0.0; usize::try_from(dimensions).unwrap()],
         freshness_generation: 1,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         occurred_at: None,
         occurred_until: None,
     }
@@ -384,6 +527,6 @@ fn deferred_entity_row(
         dimensions,
         vector: vec![0.0; usize::try_from(dimensions).unwrap()],
         freshness_generation: 1,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     }
 }

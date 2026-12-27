@@ -367,7 +367,7 @@ async fn repair_rechecks_children_after_concurrent_admission() -> Result<()> {
     let refused = ops_repository::NewOpsAsyncOperation {
         status: "failed",
         failure_code: Some("admission_refused"),
-        completed_at: Some(chrono::Utc::now()),
+        completed_at: Some(ironrag_contracts::Timestamp::now()),
         subject_id: Some(Uuid::now_v7()),
         ..child
     };

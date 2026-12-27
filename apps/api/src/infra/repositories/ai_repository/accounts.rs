@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 use zeroize::Zeroize as _;
@@ -30,8 +30,8 @@ pub struct AiAccountRow {
     pub base_url: Option<String>,
     pub credential_state: String,
     pub created_by_principal_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 impl Drop for AiAccountRow {
@@ -77,8 +77,8 @@ pub struct AiAccountSummaryRow {
     pub base_url: Option<String>,
     pub credential_state: String,
     pub has_api_key: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 pub async fn list_account_summaries_exact(
@@ -414,7 +414,7 @@ pub struct AiAccountUpdate<'a> {
     pub label: &'a str,
     pub base_url: Option<&'a str>,
     pub credential_state: &'a str,
-    pub expected_updated_at: DateTime<Utc>,
+    pub expected_updated_at: Timestamp,
 }
 
 pub async fn update_account(

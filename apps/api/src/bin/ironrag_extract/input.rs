@@ -101,19 +101,18 @@ pub(super) fn tiff_frame(bytes: &[u8], ordinal: u32) -> anyhow::Result<Vec<u8>> 
 pub(super) fn pdf(bytes: &[u8]) -> anyhow::Result<lopdf::Document> {
     let document = lopdf::Document::load_mem(bytes)?;
     anyhow::ensure!(!document.is_encrypted(), "encrypted_pdf_not_supported");
-    let pages = document.get_pages();
-    anyhow::ensure!(!pages.is_empty(), "empty_pdf");
-    anyhow::ensure!(pages.keys().copied().eq(1..=pages.len() as u32), "noncontiguous_pdf_pages");
+    anyhow::ensure!(document.page_iter().next().is_some(), "empty_pdf");
     Ok(document)
 }
 
 pub(super) fn pdf_page(document: &lopdf::Document, ordinal: u32) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(document.get_pages().contains_key(&ordinal), "invalid_pdf_page");
+    let count = u32::try_from(document.page_iter().count())?;
+    anyhow::ensure!((1..=count).contains(&ordinal), "invalid_pdf_page");
     let mut page = document.clone();
-    let discard: Vec<u32> = document.get_pages().into_keys().filter(|p| *p != ordinal).collect();
+    let discard: Vec<u32> = (1..=count).filter(|p| *p != ordinal).collect();
     page.delete_pages(&discard);
     page.prune_objects();
-    anyhow::ensure!(page.get_pages().len() == 1, "pdf_split_count_mismatch");
+    anyhow::ensure!(page.page_iter().take(2).count() == 1, "pdf_split_count_mismatch");
     let mut bytes = Vec::new();
     page.save_to(&mut bytes)?;
     anyhow::ensure!(bytes.len() <= MAX_INPUT, "split_pdf_limit");
@@ -126,8 +125,10 @@ pub(super) fn pdf_render_pixels(
     ordinal: u32,
     dpi: u32,
 ) -> anyhow::Result<()> {
-    let mut id =
-        *document.get_pages().get(&ordinal).ok_or_else(|| anyhow::anyhow!("invalid_pdf_page"))?;
+    let mut id = ordinal
+        .checked_sub(1)
+        .and_then(|index| document.page_iter().nth(index as usize))
+        .ok_or_else(|| anyhow::anyhow!("invalid_pdf_page"))?;
     let mut media_box = None;
     let mut crop_box = None;
     let mut user_unit = None;

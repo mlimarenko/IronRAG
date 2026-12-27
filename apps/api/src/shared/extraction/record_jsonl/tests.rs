@@ -294,7 +294,7 @@ fn extract_chunk_temporal_bounds_normalizes_zulu_form() {
     let text = "[occurred_at=2026-03-15T12:00:00Z] body";
     let (min, max) = extract_chunk_temporal_bounds(text).expect("bounds present");
     assert_eq!(min, max);
-    assert_eq!(min.timezone(), Utc);
+    assert_eq!(min.to_rfc3339(), "2026-03-15T12:00:00+00:00");
 }
 
 #[test]
@@ -746,14 +746,68 @@ fn epoch_milliseconds_and_offset_timestamps_preserve_adjacent_events() {
 {"clock":"2026-01-02T08:24:06+05:30"}"#;
     let output = extract_record_jsonl(payload).unwrap();
     let (first, last) = extract_chunk_temporal_bounds(&output.content_text).unwrap();
-    assert_eq!(first.timestamp_millis(), 1_767_322_445_999);
-    assert_eq!(last.timestamp_millis(), 1_767_322_446_000);
+    assert_eq!(first.unix_micros() / 1_000, 1_767_322_445_999);
+    assert_eq!(last.unix_micros() / 1_000, 1_767_322_446_000);
     let profile = &output.source_map["sourceProfile"];
     assert_eq!(profile["timeStart"], first.to_rfc3339());
     assert_eq!(profile["timeEnd"], last.to_rfc3339());
     assert_eq!(profile["textUnitCount"], 1);
     assert_eq!(profile["distinctKeyCount"], 1);
     assert_eq!(profile["keyCoverage"]["clock"], 2);
+}
+
+#[test]
+fn unpadded_calendar_dates_outrank_numeric_ids_without_rounding_leap_seconds() {
+    for (value, expected) in [
+        ("2026-1-2 03:04:05", "2026-01-02T03:04:05+00:00"),
+        ("2026-1-2T3:4:5.123456789+0530", "2026-01-01T21:34:05.123456789+00:00"),
+        ("2026-1-2 3:4:5-06", "2026-01-02T09:04:05+00:00"),
+        ("2026-01-02 3:04:05+05:30", "2026-01-01T21:34:05+00:00"),
+    ] {
+        let payload = format!(r#"{{"date":"{value}","id":1700000000}}"#);
+        let output =
+            normalize_structured_records(payload.as_bytes(), StructuredRecordHint::Json).unwrap();
+        let (first, last) = extract_chunk_temporal_bounds(&output.content_text).unwrap();
+        assert_eq!(first.to_rfc3339(), expected, "{value}");
+        assert_eq!(last, first);
+        assert_eq!(output.source_map["sourceProfile"]["timeStart"], expected);
+    }
+    for invalid in
+        ["2016-12-31T23:59:60Z", "2016-12-31 23:59:60.500+0000", "2026-1-2 03:04:05+24:00"]
+    {
+        assert!(super::rendering::parse_value_timestamp_string(invalid).is_none());
+    }
+}
+
+#[test]
+fn calendar_shapes_and_epoch_boundaries_survive_rendering() {
+    let payload = br#"{"value":"2026-01-02 08:24:06.123456789+0530"}
+{"value":"2026-01-02T02:54:06.123456789"}
+{"value":"2026-01-02 02:54:06Z"}"#;
+    let output = extract_record_jsonl(payload).unwrap();
+    let (first, last) = extract_chunk_temporal_bounds(&output.content_text).unwrap();
+    assert_eq!(first.to_rfc3339(), "2026-01-02T02:54:06+00:00");
+    assert_eq!(last.to_rfc3339(), "2026-01-02T02:54:06.123456789+00:00");
+
+    for (value, expected) in [
+        (788_918_399_i64, false),
+        (788_918_400, true),
+        (4_102_444_800, true),
+        (4_102_444_801, false),
+        (788_918_399_999, false),
+        (788_918_400_000, true),
+        (4_102_444_800_000, true),
+        (4_102_444_800_001, false),
+    ] {
+        let payload = format!("{{\"value\":{value}}}");
+        let output =
+            normalize_structured_records(payload.as_bytes(), StructuredRecordHint::Json).unwrap();
+        assert_eq!(
+            extract_chunk_temporal_bounds(&output.content_text).is_some(),
+            expected,
+            "epoch {value}"
+        );
+    }
 }
 
 #[test]
@@ -906,8 +960,8 @@ fn unwraps_opencode_style_session_envelope_with_epoch_millis() {
     assert!(output.content_text.contains("info.title=Fix cache race"));
     let (min, max) =
         extract_chunk_temporal_bounds(&output.content_text).expect("temporal bounds present");
-    assert_eq!(min.timestamp_millis(), 1_766_066_200_000);
-    assert_eq!(max.timestamp_millis(), 1_766_066_265_000);
+    assert_eq!(min.unix_micros() / 1_000, 1_766_066_200_000);
+    assert_eq!(max.unix_micros() / 1_000, 1_766_066_265_000);
 }
 
 #[test]

@@ -65,7 +65,7 @@ pub(super) async fn inspect_web_resource(
 #[derive(Default)]
 pub(super) struct MappedCounts {
     pub(super) counts: WebRunCounts,
-    pub(super) last_activity_at: Option<DateTime<Utc>>,
+    pub(super) last_activity_at: Option<ironrag_contracts::Timestamp>,
 }
 
 pub(super) const fn map_web_run_counts_row(row: WebRunCountsRow) -> MappedCounts {

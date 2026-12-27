@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
@@ -12,10 +12,10 @@ pub struct RuntimeGraphSnapshotRow {
     pub node_count: i32,
     pub edge_count: i32,
     pub provenance_coverage_percent: Option<f64>,
-    pub last_built_at: Option<DateTime<Utc>>,
+    pub last_built_at: Option<Timestamp>,
     pub last_error_message: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Identity of the exact graph projection selected for a retained read payload.

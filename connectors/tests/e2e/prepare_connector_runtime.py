@@ -10,8 +10,9 @@ Inputs:
 
 Output paths are supplied through ``CONNECTOR_E2E_ENV_FILE``,
 ``CONNECTOR_E2E_ROUTING_FILE``, and ``CONNECTOR_E2E_HOST_ENV_FILE``.  They must
-be distinct, normalized absolute paths below ``/tmp`` with no symlinked parent
-components.  Secret-bearing env artifacts are staged and atomically replaced
+be distinct, normalized absolute paths below ``IRONRAG_CONNECTOR_E2E_TMP``
+(or the default fixture directory) with no symlinked parent components.
+Secret-bearing env artifacts are staged and atomically replaced
 with mode 0600.  The non-secret routing file uses mode 0644 so the connector's
 UID 10001 can read its bind mount.  The host environment is committed last and
 acts as the generation marker.
@@ -19,7 +20,7 @@ acts as the generation marker.
 Optional fixture overrides:
 
 * ``YOUTRACK_E2E_INTERNAL_URL`` (default ``http://youtrack:8080``)
-* ``IRONRAG_E2E_INTERNAL_URL`` (default ``http://frontend``)
+* ``IRONRAG_E2E_INTERNAL_URL`` (default ``http://frontend:8080``)
 * ``CONNECTOR_E2E_PORT`` (default ``18188``)
 * ``CONNECTOR_E2E_CONTAINER``
 * ``YOUTRACK_E2E_PAGE_SIZE`` (default ``7``)
@@ -165,7 +166,7 @@ class Config:
                 "YOUTRACK_E2E_INTERNAL_URL",
             ),
             ironrag_internal_url=_normalise_http_url(
-                os.environ.get("IRONRAG_E2E_INTERNAL_URL", "http://frontend"),
+                os.environ.get("IRONRAG_E2E_INTERNAL_URL", "http://frontend:8080"),
                 "IRONRAG_E2E_INTERNAL_URL",
             ),
             connector_port=_bounded_int_env(
@@ -419,12 +420,7 @@ def _parse_dotenv(text: str) -> dict[str, str]:
 
 
 def _validate_runtime_token(value: str) -> str:
-    if (
-        not value.startswith(("inrg_", "irt_"))
-        or len(value) < 16
-        or any(character.isspace() for character in value)
-        or "\0" in value
-    ):
+    if not re.fullmatch(r"inrg_[0-9a-fA-F]{32}", value):
         raise PrepareError("IRONRAG_API_TOKEN does not match the bootstrap token contract")
     return value
 

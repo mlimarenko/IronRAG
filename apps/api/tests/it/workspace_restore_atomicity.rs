@@ -21,7 +21,6 @@
 use anyhow::{Context, Result};
 use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
 use async_tar::{Archive, Builder, EntryType, Header};
-use chrono::Utc;
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -198,8 +197,8 @@ async fn seed_library(state: &AppState, workspace_id: Uuid, library_id: Uuid) ->
                 text_state: "text_readable".to_string(),
                 vector_state: "ready".to_string(),
                 graph_state: "accepted".to_string(),
-                text_readable_at: Some(Utc::now()),
-                vector_ready_at: Some(Utc::now()),
+                text_readable_at: Some(ironrag_contracts::Timestamp::now()),
+                vector_ready_at: Some(ironrag_contracts::Timestamp::now()),
                 graph_ready_at: None,
                 superseded_by_revision_id: None,
             },
@@ -342,7 +341,7 @@ async fn build_workspace_bundle(
         schema_version: SNAPSHOT_SCHEMA_VERSION,
         workspace_id: source_workspace_id,
         workspace_slug: "irg76-source".to_string(),
-        exported_at: Utc::now(),
+        exported_at: ironrag_contracts::Timestamp::now(),
         source_version: "0.0.0-test".to_string(),
         include_kinds: vec![IncludeKind::LibraryData],
         libraries: libraries

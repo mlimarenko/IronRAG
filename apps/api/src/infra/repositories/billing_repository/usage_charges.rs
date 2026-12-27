@@ -93,7 +93,7 @@ pub async fn list_charges_by_execution_page(
     postgres: &PgPool,
     owning_execution_kind: &str,
     owning_execution_id: Uuid,
-    cursor: Option<(DateTime<Utc>, Uuid)>,
+    cursor: Option<(Timestamp, Uuid)>,
     limit: i64,
 ) -> Result<Vec<BillingChargeRow>, sqlx::Error> {
     let (cursor_priced_at, cursor_id) = cursor.unzip();

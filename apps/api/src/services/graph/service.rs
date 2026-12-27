@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::Context;
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -276,7 +276,7 @@ impl GraphService {
                     evidence_state: "superseded".to_string(),
                     freshness_generation: evidence.freshness_generation,
                     created_at: Some(evidence.created_at),
-                    updated_at: Some(Utc::now()),
+                    updated_at: Some(Timestamp::now()),
                 })
                 .await
                 .context("failed to supersede stale knowledge evidence")?;
@@ -361,7 +361,7 @@ impl GraphService {
                             text_state: "text_readable",
                             normalized_text: None,
                             text_checksum: None,
-                            text_readable_at: Some(Utc::now()),
+                            text_readable_at: Some(Timestamp::now()),
                         },
                     )
                     .await
@@ -536,7 +536,11 @@ impl GraphService {
         let timeout = std::time::Duration::from_secs(
             state.settings.runtime_graph_extract_stage_timeout_seconds.max(1),
         );
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now().checked_add(timeout).ok_or_else(|| {
+            GraphServiceError::StateConflict {
+                message: "graph extraction timeout is out of range".to_string(),
+            }
+        })?;
         // Same-process contenders for one library serialize here, before any
         // heartbeat-pool transaction exists. The owned permit is attached to
         // the authority guard so it stays alive until lifecycle publication

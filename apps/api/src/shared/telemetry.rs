@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -268,7 +268,7 @@ pub fn web_cancel_event(
     run_id: Uuid,
     library_id: Uuid,
     run_state: &str,
-    cancel_requested_at: Option<DateTime<Utc>>,
+    cancel_requested_at: Option<Timestamp>,
     counts: &WebRunCounts,
 ) {
     info!(

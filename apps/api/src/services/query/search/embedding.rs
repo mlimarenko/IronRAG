@@ -30,10 +30,10 @@ pub(super) fn take_dimension_learning_batch(
     observed_dimensions: Option<EmbeddingDimensions>,
     batches: &mut Vec<ChunkEmbeddingBatch>,
 ) -> Option<ChunkEmbeddingBatch> {
-    if observed_dimensions.is_some() || batches.is_empty() {
+    if observed_dimensions.is_some() {
         return None;
     }
-    Some(batches.remove(0))
+    batches.try_remove(0)
 }
 
 struct RevisionChunkEmbeddingRun<'a> {
@@ -114,7 +114,7 @@ impl RevisionChunkEmbeddingRun<'_> {
                 )?,
                 vector,
                 freshness_generation: self.freshness_generation,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 occurred_at: chunk.occurred_at,
                 occurred_until: chunk.occurred_until,
             });

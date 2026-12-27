@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -172,8 +172,8 @@ pub(crate) struct GraphExtractionUsageCall {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
 pub(crate) struct GraphExtractionCallTiming {
-    pub started_at: DateTime<Utc>,
-    pub finished_at: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub finished_at: Timestamp,
     pub elapsed_ms: i64,
     pub input_char_count: i32,
     pub output_char_count: i32,

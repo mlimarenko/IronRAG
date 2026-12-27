@@ -2,7 +2,6 @@ use super::tokens::{
     MintGrantScope, TokenResponseLookups, build_mint_grants, build_token_response,
 };
 use super::*;
-use chrono::Utc;
 
 #[test]
 fn system_role_route_to_repo_round_trips() {
@@ -368,7 +367,7 @@ fn build_token_response_includes_resolved_scope_and_permissions() {
             resource_kind: "library".to_string(),
             resource_id: library_id,
             permission_kind: "library_read".to_string(),
-            granted_at: Utc::now(),
+            granted_at: ironrag_contracts::Timestamp::now(),
             granted_by_principal_id: Some(issuer_id),
             expires_at: None,
             workspace_id: Some(workspace_id),

@@ -6,8 +6,8 @@ use std::{
 };
 
 use anyhow::{Context, Result as AnyhowResult, anyhow};
-use chrono::Utc;
 use futures::stream::{self, StreamExt};
+use ironrag_contracts::Timestamp;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use tokio::sync::{

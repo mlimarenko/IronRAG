@@ -18,19 +18,18 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{Duration as ChronoDuration, Utc};
 use openidconnect::{
     AccessToken, Audience, IssuerUrl, JsonWebKeyId, Nonce, PrivateSigningKey, StandardClaims,
     SubjectIdentifier,
     core::{CoreIdToken, CoreIdTokenClaims, CoreJwsSigningAlgorithm, CoreRsaPrivateSigningKey},
 };
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs1::{EncodeRsaPrivateKey, LineEnding},
-    rand_core::OsRng,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::time::{Duration, SystemTime};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
 use crate::app::config::OidcSettings;
@@ -340,8 +339,7 @@ async fn userinfo(State(state): State<Arc<MockOidcState>>, headers: HeaderMap) -
 }
 
 fn make_signing_key() -> anyhow::Result<CoreRsaPrivateSigningKey> {
-    let mut rng = OsRng;
-    let private_key = RsaPrivateKey::new(&mut rng, 2_048)?;
+    let private_key = PrivateKey::new(&mut rand::rng(), 2_048)?;
     let private_key_pem = private_key.to_pkcs1_pem(LineEnding::LF)?;
     CoreRsaPrivateSigningKey::from_pem(
         private_key_pem.as_str(),
@@ -365,7 +363,7 @@ fn make_id_token(
     state: &MockOidcState,
     expected_attempt: &AttemptExpectation,
 ) -> anyhow::Result<String> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let issuer = match state.scenario.id_token {
         IdTokenScenario::InvalidIssuer => format!("{}/untrusted", state.origin),
         _ => state.origin.clone(),
@@ -375,8 +373,8 @@ fn make_id_token(
         _ => MOCK_CLIENT_ID.to_string(),
     };
     let expires_at = match state.scenario.id_token {
-        IdTokenScenario::Expired => now - ChronoDuration::minutes(5),
-        _ => now + ChronoDuration::minutes(5),
+        IdTokenScenario::Expired => now - Duration::from_secs(300),
+        _ => now + Duration::from_secs(300),
     };
     let nonce = match state.scenario.id_token {
         IdTokenScenario::InvalidNonce => "unexpected-nonce".to_string(),
@@ -385,8 +383,8 @@ fn make_id_token(
     let claims = CoreIdTokenClaims::new(
         IssuerUrl::new(issuer)?,
         vec![Audience::new(audience)],
-        expires_at,
-        now,
+        expires_at.into(),
+        now.into(),
         StandardClaims::new(SubjectIdentifier::new(MOCK_SUBJECT.to_string())),
         Default::default(),
     )

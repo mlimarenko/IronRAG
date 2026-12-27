@@ -705,7 +705,7 @@ fn maps_query_graph_status_from_library_generation() {
         active_vector_generation: 5,
         active_graph_generation: 7,
         degraded_state: "ready".to_string(),
-        updated_at: chrono::Utc::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     };
     let degraded_generation = KnowledgeLibraryGenerationRow {
         degraded_state: "degraded".to_string(),

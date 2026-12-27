@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use time::SignedDuration;
 use tracing::{info, warn};
 
 use crate::{app::state::AppState, infra::repositories::query_repository};
@@ -8,9 +8,11 @@ use crate::{app::state::AppState, infra::repositories::query_repository};
 const STALE_QUERY_EXECUTION_BATCH_LIMIT: i64 = 100;
 
 /// Runtime-clock cutoff, clamped to the minimum timestamp on underflow.
-fn stale_before_from(stale_after: Duration) -> DateTime<Utc> {
-    let stale_after = ChronoDuration::from_std(stale_after).unwrap_or(ChronoDuration::MAX);
-    Utc::now().checked_sub_signed(stale_after).unwrap_or(DateTime::<Utc>::MIN_UTC)
+fn stale_before_from(stale_after: Duration) -> ironrag_contracts::Timestamp {
+    let stale_after = SignedDuration::try_from(stale_after).unwrap_or(SignedDuration::MAX);
+    ironrag_contracts::Timestamp::now()
+        .checked_sub(stale_after)
+        .unwrap_or(ironrag_contracts::Timestamp::MIN)
 }
 
 pub(super) async fn reap_stale_query_executions(state: &AppState, stale_after: Duration) {

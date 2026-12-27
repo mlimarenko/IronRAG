@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -70,8 +70,8 @@ pub struct CatalogWorkspace {
     pub slug: String,
     pub display_name: String,
     pub lifecycle_state: CatalogLifecycleState,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -103,6 +103,6 @@ pub struct CatalogLibrary {
     pub chunking_template: ChunkingTemplate,
     pub ingestion_readiness: CatalogLibraryIngestionReadiness,
     pub runtime_readiness: CatalogLibraryRuntimeReadiness,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }

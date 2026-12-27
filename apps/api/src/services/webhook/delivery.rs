@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use chrono::Utc;
+
 use http::HeaderValue;
 use reqwest::Url;
 use tokio_util::sync::CancellationToken;
@@ -749,7 +749,7 @@ fn build_retry_job(
     attempt: &WebhookDeliveryAttemptRow,
     library_id: uuid::Uuid,
     attempt_number: i32,
-    available_at: Option<chrono::DateTime<Utc>>,
+    available_at: Option<ironrag_contracts::Timestamp>,
 ) -> NewIngestJob {
     NewIngestJob {
         workspace_id: attempt.workspace_id,
@@ -835,15 +835,15 @@ async fn find_attempt_for_job(
     .ok_or(WebhookServiceError::DeliveryAttemptNotFound { job_id })
 }
 
-fn next_attempt_at(attempt_number: i32) -> chrono::DateTime<Utc> {
+fn next_attempt_at(attempt_number: i32) -> ironrag_contracts::Timestamp {
     let exponent = attempt_number.min(MAX_ATTEMPTS) as u32;
     let delay_minutes = (2_i64.pow(exponent)).min(MAX_DELAY_MINUTES);
-    Utc::now() + chrono::Duration::minutes(delay_minutes)
+    ironrag_contracts::Timestamp::now() + time::SignedDuration::minutes(delay_minutes)
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+
     use serde_json::json;
     use uuid::Uuid;
 
@@ -851,7 +851,7 @@ mod tests {
     use crate::infra::repositories::webhook_repository::WebhookDeliveryAttemptRow;
 
     fn synthetic_attempt() -> WebhookDeliveryAttemptRow {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         WebhookDeliveryAttemptRow {
             id: Uuid::now_v7(),
             subscription_id: Uuid::now_v7(),

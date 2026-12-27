@@ -10,13 +10,12 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 use crate::infra::repositories::runtime_graph_repository::{self, OrphanRuntimeCounts};
 
 /// Upper bound on the look-back window, keeping the cutoff arithmetic inside
-/// `chrono`'s representable range for any caller-supplied duration.
+/// the timestamp's representable range for any caller-supplied duration.
 const MAX_STALE_AFTER_SECONDS: i64 = 86_400 * 365 * 1_000;
 
 /// Look-back the maintenance scheduler applies before treating a non-terminal
@@ -47,10 +46,10 @@ pub async fn reconcile_orphan_runtime_rows_once(
     .await
 }
 
-fn stale_cutoff(stale_after: Duration) -> DateTime<Utc> {
+fn stale_cutoff(stale_after: Duration) -> ironrag_contracts::Timestamp {
     let seconds =
         i64::try_from(stale_after.as_secs()).unwrap_or(i64::MAX).min(MAX_STALE_AFTER_SECONDS);
-    Utc::now() - chrono::Duration::seconds(seconds)
+    ironrag_contracts::Timestamp::now() - time::SignedDuration::seconds(seconds)
 }
 
 #[cfg(test)]
@@ -59,33 +58,33 @@ mod tests {
 
     #[test]
     fn stale_cutoff_subtracts_the_window() {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let cutoff = stale_cutoff(Duration::from_secs(60));
 
         assert!(cutoff <= now, "cutoff {cutoff} must not be after now {now}");
         assert!(
-            cutoff >= now - chrono::Duration::seconds(61),
+            cutoff >= now - time::SignedDuration::seconds(61),
             "cutoff {cutoff} must be within the 60s window of now {now}",
         );
     }
 
     #[test]
     fn stale_cutoff_saturates_an_oversized_window() {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let cutoff = stale_cutoff(Duration::from_secs(u64::MAX));
 
         assert!(cutoff <= now, "oversized window must still produce a past cutoff");
         assert!(
-            cutoff >= now - chrono::Duration::seconds(MAX_STALE_AFTER_SECONDS),
+            cutoff >= now - time::SignedDuration::seconds(MAX_STALE_AFTER_SECONDS),
             "oversized window must be clamped to MAX_STALE_AFTER_SECONDS",
         );
     }
 
     #[test]
     fn stale_cutoff_of_zero_is_now() {
-        let before = Utc::now();
+        let before = ironrag_contracts::Timestamp::now();
         let cutoff = stale_cutoff(Duration::ZERO);
-        let after = Utc::now();
+        let after = ironrag_contracts::Timestamp::now();
 
         assert!(cutoff >= before && cutoff <= after);
     }

@@ -48,10 +48,9 @@ records no census; unvalidated primary failures and REQUIRED materializations
 do not enter that independent phase.
 """
 
-from __future__ import annotations
-
 import asyncio
 import re
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -416,8 +415,8 @@ class SyncManager:
         self._orchestrator.reset_sweep_cache(pre_sweep_library_scope)
 
         sem = asyncio.Semaphore(self._concurrency)
-        seen: dict[str, set[str]] = {k: set() for k in self._adapter.kinds}
-        seen_targets: dict[tuple[str, str], set[UUID]] = {}
+        seen: dict[str, set[str]] = defaultdict(set)
+        seen_targets: dict[tuple[str, str], set[UUID]] = defaultdict(set)
         required_seen: set[tuple[str, str]] = set()
         tasks: list[asyncio.Task[None]] = []
 
@@ -432,7 +431,7 @@ class SyncManager:
             )
             if ref.materialization_enforcement is SourceMaterializationEnforcement.REQUIRED:
                 required_seen.add((ref.kind, ref.item_id))
-            seen.setdefault(ref.kind, set()).add(ref.item_id)
+            seen[ref.kind].add(ref.item_id)
             report.items_seen += 1
             report.by_kind[ref.kind] = report.by_kind.get(ref.kind, 0) + 1
             async with sem:
@@ -448,10 +447,8 @@ class SyncManager:
                         timeout_seconds=budget,
                         attempts=attempts,
                     )
-                    outcome = await asyncio.wait_for(
-                        self._orchestrator.push_ref(ref),
-                        timeout=budget,
-                    )
+                    async with asyncio.timeout(budget):
+                        outcome = await self._orchestrator.push_ref(ref)
                 except TimeoutError:
                     recorded = self._record_item_timeout(ref)
                     log.error(
@@ -499,7 +496,7 @@ class SyncManager:
                         **_sync_error_fields(_SYNC_ITEM_ERROR, exc.primary_error),
                     )
                     for dep in exc.dependent_outcomes:
-                        seen.setdefault(dep.ref.kind, set()).add(dep.ref.item_id)
+                        seen[dep.ref.kind].add(dep.ref.item_id)
                         _record_seen_target(seen_targets, dep)
                         _log_outcome(dep)
                         _tally(report, dep)
@@ -519,7 +516,7 @@ class SyncManager:
             _log_outcome(outcome)
             _tally(report, outcome)
             for dep in outcome.dependent_outcomes:
-                seen.setdefault(dep.ref.kind, set()).add(dep.ref.item_id)
+                seen[dep.ref.kind].add(dep.ref.item_id)
                 _record_seen_target(seen_targets, dep)
                 _log_outcome(dep)
                 _tally(report, dep)
@@ -551,7 +548,7 @@ class SyncManager:
             await enumerate_items()
             # Even an incomplete census must finish the pushes it already started.
             await asyncio.gather(*tasks)
-        except (asyncio.CancelledError, Exception):
+        except asyncio.CancelledError, Exception:
             await self._abandon_sweep(tasks, report, reason)
             raise
         finally:
@@ -564,7 +561,7 @@ class SyncManager:
             # including copies discovered before a failed/unknown admission.
             # Explicit source deletion has already removed its location rows.
             for kind, item_id in required_seen:
-                seen_targets.setdefault((kind, item_id), set()).update(
+                seen_targets[(kind, item_id)].update(
                     UUID(location.ironrag_library_id)
                     for location in self._state.locations_for(kind, item_id)
                 )
@@ -1109,7 +1106,12 @@ def _record_seen_target(
         "deleted",
     }:
         return
-    seen_targets.setdefault((outcome.ref.kind, outcome.ref.item_id), set()).add(outcome.library_id)
+    key = (outcome.ref.kind, outcome.ref.item_id)
+    targets = seen_targets.get(key)
+    if targets is None:
+        seen_targets[key] = {outcome.library_id}
+    else:
+        targets.add(outcome.library_id)
 
 
 def _document_still_expected(
@@ -1119,9 +1121,9 @@ def _document_still_expected(
     seen: dict[str, set[str]],
     seen_targets: dict[tuple[str, str], set[UUID]],
 ) -> bool:
-    if item_id not in seen.get(kind, set()):
+    if item_id not in seen.get(kind, ()):
         return False
-    expected_libraries = seen_targets.get((kind, item_id), set())
+    expected_libraries = seen_targets.get((kind, item_id))
     if not expected_libraries:
         # The source item was enumerated, but no successful route/push target
         # was established in this sweep. Keep existing documents rather than
@@ -1199,7 +1201,7 @@ def _expected_target_cursor(
     """Account for a route move applied by this sweep before its reap."""
     if evidence is None:
         return None
-    established_targets = seen_targets.get((kind, item_id), set())
+    established_targets = seen_targets.get((kind, item_id))
     if established_targets and library_id not in established_targets:
         return None
     return evidence.cursor

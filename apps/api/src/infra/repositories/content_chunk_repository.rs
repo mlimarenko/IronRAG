@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{Executor, FromRow, PgPool, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
@@ -43,11 +43,11 @@ pub struct ContentChunkRow {
     pub text_checksum: String,
     /// Earliest record timestamp aggregated into this chunk (JSONL ingest
     /// only; NULL for non-temporal sources like PDF/image/markdown).
-    pub occurred_at: Option<DateTime<Utc>>,
+    pub occurred_at: Option<Timestamp>,
     /// Latest record timestamp aggregated into this chunk. For
     /// single-record chunks `occurred_until == occurred_at`. NULL when
     /// `occurred_at` is NULL.
-    pub occurred_until: Option<DateTime<Utc>>,
+    pub occurred_until: Option<Timestamp>,
 }
 #[derive(Debug, Clone)]
 pub struct NewContentChunk<'a> {
@@ -61,11 +61,11 @@ pub struct NewContentChunk<'a> {
     /// Earliest record timestamp aggregated into this chunk (JSONL ingest
     /// only; None for non-temporal sources). Computed through the shared
     /// `record_jsonl::extract_chunk_temporal_bounds` helper.
-    pub occurred_at: Option<DateTime<Utc>>,
+    pub occurred_at: Option<Timestamp>,
     /// Latest record timestamp aggregated into this chunk. Equals
     /// `occurred_at` for single-record chunks; None when `occurred_at`
     /// is None.
-    pub occurred_until: Option<DateTime<Utc>>,
+    pub occurred_until: Option<Timestamp>,
 }
 
 /// Complete source + query-projection chunk payload. Owned values keep the
@@ -93,8 +93,8 @@ pub struct NewContentChunkProjection {
     pub vector_generation: Option<i64>,
     pub quality_score: Option<f32>,
     pub window_text: Option<String>,
-    pub occurred_at: Option<DateTime<Utc>>,
-    pub occurred_until: Option<DateTime<Utc>>,
+    pub occurred_at: Option<Timestamp>,
+    pub occurred_until: Option<Timestamp>,
 }
 pub async fn list_chunks_by_revision(
     postgres: &PgPool,

@@ -284,8 +284,8 @@ pub(super) fn sample_document_row(file_name: &str, title: &str) -> KnowledgeDocu
         latest_revision_no: Some(1),
         parent_document_id: None,
         document_role: crate::domains::content::DOCUMENT_ROLE_PRIMARY.to_string(),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
         deleted_at: None,
     }
 }
@@ -338,8 +338,8 @@ pub(super) fn runtime_graph_node(
         summary: summary.map(str::to_string),
         support_count: 1,
         projection_version: 1,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     }
 }
 
@@ -359,7 +359,7 @@ pub(super) fn runtime_graph_evidence_row(
         page_ref: None,
         evidence_text: evidence_text.to_string(),
         confidence_score: Some(1.0),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     }
 }
 

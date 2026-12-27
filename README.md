@@ -12,10 +12,12 @@
 </p>
 
 <p align="center">
-  <a href="./Cargo.toml"><img src="https://img.shields.io/badge/backend-Rust-b84f2b?style=flat-square&amp;logo=rust" alt="Rust backend"></a>
-  <a href="./docs/en/VECTOR-LIFECYCLE-OBSERVABILITY.md"><img src="https://img.shields.io/badge/PostgreSQL-pgvector-3178c6?style=flat-square&amp;logo=postgresql" alt="PostgreSQL and pgvector"></a>
-  <a href="./docs/en/MCP.md"><img src="https://img.shields.io/badge/API-MCP-7050ac?style=flat-square&amp;logo=modelcontextprotocol" alt="MCP API"></a>
-  <a href="./docs/en/INSTALL.md"><img src="https://img.shields.io/badge/deploy-Kubernetes-2496ed?style=flat-square&amp;logo=kubernetes&amp;logoColor=white" alt="Kubernetes deployment"></a>
+  <a href="./Cargo.toml"><img src="https://img.shields.io/badge/backend-Rust%201.101.0-b84f2b?style=flat-square&amp;logo=rust" alt="Rust 1.101.0 backend (minimum 1.101)"></a>
+  <a href="./docs/en/VECTOR-LIFECYCLE-OBSERVABILITY.md"><img src="https://img.shields.io/badge/PostgreSQL-19.0%20%C2%B7%20pgvector%201.0.0-3178c6?style=flat-square&amp;logo=postgresql" alt="PostgreSQL 19.0 and pgvector 1.0.0"></a>
+  <a href="./docker-compose.yml"><img src="https://img.shields.io/badge/Redis-8.12.2-dc382d?style=flat-square&amp;logo=redis&amp;logoColor=white" alt="Redis 8.12.2"></a>
+  <a href="./apps/web/package.json"><img src="https://img.shields.io/badge/React-19.3.1-3178c6?style=flat-square&amp;logo=react" alt="React 19.3.1"></a>
+  <a href="./docs/en/MCP.md"><img src="https://img.shields.io/badge/API-MCP%202025--11--25-7050ac?style=flat-square&amp;logo=modelcontextprotocol" alt="MCP API 2025-11-25"></a>
+  <a href="./docs/en/INSTALL.md"><img src="https://img.shields.io/badge/deploy-Kubernetes%20Helm%203%2B-2496ed?style=flat-square&amp;logo=kubernetes&amp;logoColor=white" alt="Kubernetes deployment with Helm 3 or newer (minimum)"></a>
 </p>
 
 Search your documents and ask questions in the web app, over REST or from an

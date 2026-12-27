@@ -306,10 +306,10 @@ pub fn classify_ingest_outcome(attempt_state: &str, next_queue_state: &str) -> I
 /// Converts a bounded attempt start/finish pair into non-negative seconds.
 #[must_use]
 pub fn elapsed_seconds(
-    start: chrono::DateTime<chrono::Utc>,
-    end: chrono::DateTime<chrono::Utc>,
+    start: ironrag_contracts::Timestamp,
+    end: ironrag_contracts::Timestamp,
 ) -> f64 {
-    let millis = (end - start).num_milliseconds();
+    let millis = end.millis_since(start);
     if millis <= 0 { 0.0 } else { millis as f64 / 1_000.0 }
 }
 

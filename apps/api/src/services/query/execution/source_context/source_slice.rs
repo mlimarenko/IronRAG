@@ -24,8 +24,8 @@ pub(super) struct OrderedSourceSliceRequest<'a> {
     pub(super) chunks: &'a mut Vec<RuntimeMatchedChunk>,
     pub(super) candidates: &'a [SourceContextCandidate],
     pub(super) slice: &'a SourceSliceSpec,
-    pub(super) temporal_start: Option<chrono::DateTime<chrono::Utc>>,
-    pub(super) temporal_end: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) temporal_start: Option<ironrag_contracts::Timestamp>,
+    pub(super) temporal_end: Option<ironrag_contracts::Timestamp>,
 }
 
 pub(super) async fn apply_ordered_source_slice_context(

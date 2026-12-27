@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use rust_decimal::Decimal;
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
@@ -514,7 +513,7 @@ pub(super) async fn publish_synthetic_chat_admission(
         provider_id: catalog.provider_catalog_id,
         scope_id: Uuid::now_v7(),
         policy_fingerprint: String::new(),
-        cutoff: Utc::now() + chrono::Duration::hours(1),
+        cutoff: ironrag_contracts::Timestamp::now() + time::SignedDuration::hours(1),
         state: FinancialAdmissionState::Active,
         grant_microusd: 20,
         global_limit: 2,
@@ -2037,7 +2036,7 @@ async fn ordinary_capture_persists_dirty_generation_before_eager_rollup() -> Res
                 model_catalog_id,
                 call_kind: "query_answer",
                 call_state: "completed",
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -2163,7 +2162,7 @@ async fn scope_cost_snapshot_never_mixes_clean_health_with_a_newer_dirty_generat
                 model_catalog_id,
                 call_kind: "query_planning",
                 call_state: "completed",
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await?;
@@ -2591,7 +2590,7 @@ async fn document_list_scope_pending_tracks_cost_dependence() -> Result<()> {
                 search_statuses: Vec::new(),
                 filters: Default::default(),
                 search_ranges: Default::default(),
-                snapshot_at: Utc::now(),
+                snapshot_at: ironrag_contracts::Timestamp::now(),
                 sort,
                 sort_desc: true,
                 status_filter: Vec::new(),
@@ -3282,7 +3281,7 @@ async fn admitted_send_debits_one_model_and_one_global_unit_with_its_row() -> Re
             provider_id: catalog.provider_catalog_id,
             scope_id: Uuid::now_v7(),
             policy_fingerprint: String::new(),
-            cutoff: Utc::now() + chrono::Duration::hours(1),
+            cutoff: ironrag_contracts::Timestamp::now() + time::SignedDuration::hours(1),
             state: FinancialAdmissionState::Active,
             grant_microusd: 20,
             global_limit: 2,
@@ -3511,7 +3510,7 @@ async fn a_retried_physical_send_owns_two_rows_and_two_debits() -> Result<()> {
             provider_id: catalog.provider_catalog_id,
             scope_id: Uuid::now_v7(),
             policy_fingerprint: String::new(),
-            cutoff: Utc::now() + chrono::Duration::hours(1),
+            cutoff: ironrag_contracts::Timestamp::now() + time::SignedDuration::hours(1),
             state: FinancialAdmissionState::Active,
             grant_microusd: 20,
             global_limit: 2,

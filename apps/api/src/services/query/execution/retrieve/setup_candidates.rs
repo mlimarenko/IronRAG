@@ -3,14 +3,14 @@ use futures::{StreamExt, TryStreamExt};
 use anyhow::Context;
 
 use super::{
-    AppState, BTreeMap, BTreeSet, DateTime, EntityRole, HashMap, HashSet, KnowledgeChunkRow,
+    AppState, BTreeMap, BTreeSet, EntityRole, HashMap, HashSet, KnowledgeChunkRow,
     KnowledgeDocumentRow, QueryAct, QueryIR, QueryScope, QueryTargetKind,
     RAW_SETUP_FOCUS_STRUCTURAL_DOCUMENT_SCORE_FLOOR, RetrievalLaneContext, RuntimeChunkScoreKind,
     RuntimeMatchedChunk, SETUP_FOCUS_DOCUMENT_CANDIDATE_CAP,
     SETUP_FOCUS_DOCUMENT_FETCH_CONCURRENCY, SETUP_FOCUS_DOCUMENT_SCAN_CHUNKS,
     SETUP_FOCUS_DOCUMENT_SCORE_BASE, SETUP_VARIANT_CHUNK_CAP, SETUP_VARIANT_CHUNKS_PER_DOCUMENT,
     SETUP_VARIANT_DOCUMENT_CANDIDATE_CAP, SETUP_VARIANT_DOCUMENT_CAP,
-    SETUP_VARIANT_DOCUMENT_FETCH_CAP, SETUP_VARIANT_DOCUMENT_FETCH_CONCURRENCY, Utc, Uuid,
+    SETUP_VARIANT_DOCUMENT_FETCH_CAP, SETUP_VARIANT_DOCUMENT_FETCH_CONCURRENCY, Timestamp, Uuid,
     adjacent_query_ir_focus_compounds, common_prefix_char_count, current_document_revision_id,
     is_usable_query_ir_focus, literal_kind_has_exact_technical_shape, map_chunk_hit,
     near_token_match, normalize_document_identity_value, normalized_alnum_tokens,
@@ -29,8 +29,8 @@ pub(super) async fn load_setup_focus_document_chunks(
     query_ir: Option<&QueryIR>,
     document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
     plan_keywords: &[String],
-    temporal_start: Option<DateTime<Utc>>,
-    temporal_end: Option<DateTime<Utc>>,
+    temporal_start: Option<Timestamp>,
+    temporal_end: Option<Timestamp>,
 ) -> anyhow::Result<Vec<RuntimeMatchedChunk>> {
     let Some(query_ir) = query_ir else {
         return Ok(Vec::new());

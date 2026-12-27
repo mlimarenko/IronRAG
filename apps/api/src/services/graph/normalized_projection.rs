@@ -179,7 +179,7 @@ fn node_type_rank(node_type: &str) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
     use serde_json::json;
 
     use super::*;
@@ -259,8 +259,8 @@ mod tests {
             metadata_json: json!({}),
             support_count,
             projection_version: 1,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 
@@ -283,8 +283,8 @@ mod tests {
             support_count,
             metadata_json: json!({}),
             projection_version: 1,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 

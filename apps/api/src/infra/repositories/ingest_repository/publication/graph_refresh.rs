@@ -406,7 +406,7 @@ mod graph_refresh_job_validation_tests {
             attempt_id: Uuid::from_u128(5),
             graph_state: "ready".to_string(),
             graph_ready_at: None,
-            completed_at: chrono::Utc::now(),
+            completed_at: ironrag_contracts::Timestamp::now(),
         }
     }
 

@@ -7,8 +7,6 @@ with embedded credentials, or an operator-supplied path. The processor in
 whole connector instead of each adapter growing its own.
 """
 
-from __future__ import annotations
-
 import hashlib
 import re
 

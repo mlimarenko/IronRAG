@@ -129,7 +129,7 @@ async fn rebuild_deadline_releases_backend_during_blocked_statement() -> Result<
 
 async fn assert_blocked_statement_expires(
     policy: fn(
-        chrono::DateTime<chrono::Utc>,
+        ironrag_contracts::Timestamp,
     ) -> runtime_graph_repository::RuntimeGraphRebuildCoordination,
 ) -> Result<()> {
     let fixture = RebuildGuardFixture::create().await?;
@@ -137,7 +137,8 @@ async fn assert_blocked_statement_expires(
         let mut holder = fixture.observer_pool.begin().await?;
         sqlx::query("select pg_advisory_xact_lock(918237)").execute(&mut *holder).await?;
         let pool = fixture.pool().await?;
-        let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(800);
+        let deadline =
+            ironrag_contracts::Timestamp::now() + time::SignedDuration::milliseconds(800);
         let mut guard = match runtime_graph_repository::acquire_runtime_library_graph_rebuild_guard(
             &pool,
             fixture.library_id,
@@ -204,7 +205,8 @@ async fn fenced_deadline_releases_backend_waiting_for_raw_graph_lock() -> Result
         let pid = sqlx::query_scalar::<_, i32>("select pg_backend_pid()").fetch_one(&pool).await?;
         let task_pool = pool.clone();
         let library_id = fixture.library_id;
-        let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(800);
+        let deadline =
+            ironrag_contracts::Timestamp::now() + time::SignedDuration::milliseconds(800);
         let client_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
         let task = tokio::spawn(async move {
             tokio::time::timeout_at(

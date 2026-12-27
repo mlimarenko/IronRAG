@@ -49,7 +49,7 @@ impl ContentService {
                     UpdateAsyncOperationCommand {
                         operation_id,
                         status: "failed".to_string(),
-                        completed_at: Some(Utc::now()),
+                        completed_at: Some(Timestamp::now()),
                         failure_code: Some(command.failure_code.clone()),
                     },
                 )
@@ -65,7 +65,7 @@ impl ContentService {
                     UpdateMutationCommand {
                         mutation_id: command.mutation_id,
                         mutation_state: "failed".to_string(),
-                        completed_at: Some(Utc::now()),
+                        completed_at: Some(Timestamp::now()),
                         failure_code: Some(command.failure_code.clone()),
                         conflict_code: None,
                     },

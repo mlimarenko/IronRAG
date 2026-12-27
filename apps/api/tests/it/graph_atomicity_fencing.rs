@@ -8,7 +8,6 @@ use crate::{postgres_activity, temp_postgres_database};
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use ironrag_backend::{
     app::{config::Settings, state::AppState},
     domains::agent_runtime::{RuntimeExecutionOwnerKind, RuntimeLifecycleState, RuntimeTaskKind},
@@ -254,7 +253,7 @@ impl GraphAtomicityFixture {
         };
         let outcome = authorized.outcome?;
         let contribution = outcome.graph_contribution_count;
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         let publication = ingest_repository::publish_graph_refresh_success_with_graph_guard(
             authorized.publication_guard,
             &ingest_repository::PublishGraphRefreshSuccess {
@@ -743,7 +742,7 @@ async fn create_graph_attempt(input: GraphAttemptFixture<'_, '_>) -> Result<Grap
 fn graph_publication_command(
     fixture: &GraphAtomicityFixture,
     attempt: &GraphAttempt,
-    completed_at: chrono::DateTime<Utc>,
+    completed_at: ironrag_contracts::Timestamp,
 ) -> ingest_repository::PublishGraphRefreshSuccess {
     ingest_repository::PublishGraphRefreshSuccess {
         workspace_id: fixture.workspace_id,
@@ -760,7 +759,7 @@ fn graph_publication_command(
 fn terminal_graph_event(
     attempt_id: Uuid,
     graph_contribution_count: usize,
-    recorded_at: chrono::DateTime<Utc>,
+    recorded_at: ironrag_contracts::Timestamp,
 ) -> ingest_repository::NewIngestStageEvent {
     ingest_repository::NewIngestStageEvent {
         attempt_id,
@@ -793,7 +792,7 @@ fn ordinary_graph_event(attempt_id: Uuid) -> ingest_repository::NewIngestStageEv
         ordinal: 777,
         message: None,
         details_json: json!({"checkpoint": "ordinary-writer"}),
-        recorded_at: Some(Utc::now()),
+        recorded_at: Some(ironrag_contracts::Timestamp::now()),
         provider_kind: None,
         model_name: None,
         prompt_tokens: None,
@@ -985,7 +984,7 @@ async fn assert_database_transition_beats_guarded_publication(
 
     transition.apply(&fixture.state, attempt.job_id).await?;
 
-    let completed_at = Utc::now();
+    let completed_at = ironrag_contracts::Timestamp::now();
     let publication = ingest_repository::publish_graph_refresh_success_with_graph_guard(
         authorized.publication_guard,
         &graph_publication_command(fixture, &attempt, completed_at),
@@ -1271,7 +1270,13 @@ async fn stale_projection_wakes_after_source_publications_settle() -> Result<()>
         let pool = fixture.pool();
         let class = MaintenanceClass::GraphProjection;
         let scope = Scope::Library(fixture.library_id);
-        lease::ensure_row(pool, class, scope, Some(Utc::now() + chrono::Duration::days(1))).await?;
+        lease::ensure_row(
+            pool,
+            class,
+            scope,
+            Some(ironrag_contracts::Timestamp::now() + time::SignedDuration::days(1)),
+        )
+        .await?;
         sqlx::query(
             "update maintenance_job_run
              set last_started_at = now() - interval '10 minutes',
@@ -1560,7 +1565,7 @@ async fn seed_candidate_embedding(
             dimensions: 3,
             vector: vec![0.1, 0.2, 0.3],
             freshness_generation: i64::from(candidate.revision_number),
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
             occurred_at: None,
             occurred_until: None,
         })
@@ -1615,7 +1620,7 @@ async fn assert_content_completion_summary_boundary(
             fixture.pool(), fixture.workspace_id, fixture.library_id,
             candidate.document_id, "later-prepared",
         ).await?;
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let fact = ironrag_backend::infra::knowledge_rows::KnowledgeTechnicalFactRow {
             fact_id: Uuid::now_v7(),
             workspace_id: fixture.workspace_id,
@@ -1675,7 +1680,7 @@ async fn assert_content_completion_summary_boundary(
         if new_entity_count > 500 {
             assert!(pending.node_ids.len() + pending.edge_ids.len() > 500, "exercise deletion without inline regeneration");
         }
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         ironrag_backend::services::ingest::worker::finalize_content_readiness_for_test(
             &fixture.state,
             &job,
@@ -2036,7 +2041,7 @@ async fn publication_error_after_terminal_snapshot_rolls_back_graph_and_lifecycl
         assert_eq!(staged_snapshot.graph_status, "ready");
         assert!(staged_snapshot.node_count > 0);
 
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         let publication = ingest_repository::publish_graph_refresh_success_with_graph_guard(
             publication_guard,
             &graph_publication_command(&fixture, &attempt, completed_at),
@@ -2385,7 +2390,7 @@ async fn graph_savepoint_success_restores_shorter_cap_before_lifecycle_publicati
             .fetch_one(guard.connection()).await?;
         assert_eq!(restored, "2000");
         sqlx::query("select pg_sleep(0.2)").execute(guard.connection()).await?;
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         let publication = ingest_repository::publish_graph_refresh_success_with_graph_guard(
             guard,
             &graph_publication_command(&fixture, &attempt, completed_at),
@@ -2501,7 +2506,7 @@ async fn spawn_ordinary_stage_writer(
                 &ordinary_pool,
                 &ordinary_event,
                 "extract_graph",
-                Utc::now(),
+                ironrag_contracts::Timestamp::now(),
                 None,
                 95,
             )
@@ -2558,7 +2563,7 @@ async fn ordinary_stage_writer_first_does_not_deadlock_guarded_terminal_publicat
         )
         .await?;
 
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         let command = graph_publication_command(&fixture, &attempt, completed_at);
         let terminal = terminal_graph_event(attempt.attempt_id, 0, completed_at);
         let publisher_task = spawn_guarded_terminal_publication(guard, command, terminal);
@@ -2607,7 +2612,7 @@ async fn guarded_terminal_publication_first_prevents_ordinary_attempt_resurrecti
         let attempt_blocker = lock_attempt_row(fixture.pool(), attempt.attempt_id).await?;
         let mut guard = acquire_graph_guard(fixture.pool(), &attempt, fixture.document_id).await?;
         let publisher_pid = backend_pid(guard.connection()).await?;
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         let command = graph_publication_command(&fixture, &attempt, completed_at);
         let terminal = terminal_graph_event(attempt.attempt_id, 0, completed_at);
         let publisher_task = spawn_guarded_terminal_publication(guard, command, terminal);

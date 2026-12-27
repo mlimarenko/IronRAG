@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use anyhow::{Context, Result};
 
 use super::ChatCompletionStatus;
@@ -44,48 +46,57 @@ impl BoundedSseBuffer {
                     self.limits.max_total_bytes
                 )
             })?;
+        // Only a delimiter split across chunks can start in the previous bytes.
+        let mut scan = self.pending.len().saturating_sub(3);
         self.pending.extend_from_slice(chunk);
         let mut frames = Vec::new();
-        while let Some((boundary, delimiter_len)) = sse_frame_boundary(&self.pending) {
-            if boundary > self.limits.max_frame_bytes {
-                return Err(anyhow::anyhow!(
-                    "provider stream frame exceeded {} byte limit",
-                    self.limits.max_frame_bytes
-                ));
-            }
-            let frame = String::from_utf8_lossy(&self.pending[..boundary]).into_owned();
-            self.pending.drain(..boundary + delimiter_len);
-            frames.push(frame);
+        let mut start = 0;
+        while scan < self.pending.len() {
+            let delimiter_len = match &self.pending[scan..] {
+                [b'\r', b'\n', b'\r', b'\n', ..] => 4,
+                [b'\n', b'\n', ..] | [b'\r', b'\r', ..] => 2,
+                _ => {
+                    scan += 1;
+                    continue;
+                }
+            };
+            self.check_frame_size(scan - start)?;
+            frames.push(String::from_utf8_lossy(&self.pending[start..scan]).into_owned());
+            scan += delimiter_len;
+            start = scan;
         }
-        if self.pending.len() > self.limits.max_frame_bytes {
-            return Err(anyhow::anyhow!(
-                "provider stream frame exceeded {} byte limit",
-                self.limits.max_frame_bytes
-            ));
+        self.pending.drain(..start);
+        let pending = self.pending.as_slice();
+        if pending.len() > self.limits.max_frame_bytes {
+            // Count a partial delimiter as payload only if the next chunk rules it out.
+            let suffix = match pending {
+                [.., b'\r', b'\n', b'\r'] => 3,
+                [.., b'\r', b'\n'] => 2,
+                [.., b'\r' | b'\n'] => 1,
+                _ => 0,
+            };
+            self.check_frame_size(pending.len() - suffix)?;
         }
         Ok(frames)
+    }
+
+    fn check_frame_size(&self, len: usize) -> Result<()> {
+        anyhow::ensure!(
+            len <= self.limits.max_frame_bytes,
+            "provider stream frame exceeded {} byte limit",
+            self.limits.max_frame_bytes
+        );
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<Option<String>> {
         if self.pending.is_empty() {
             return Ok(None);
         }
-        if self.pending.len() > self.limits.max_frame_bytes {
-            return Err(anyhow::anyhow!(
-                "provider stream frame exceeded {} byte limit",
-                self.limits.max_frame_bytes
-            ));
-        }
+        self.check_frame_size(self.pending.len())?;
         let pending = std::mem::take(&mut self.pending);
         Ok(Some(String::from_utf8_lossy(&pending).into_owned()))
     }
-}
-
-fn sse_frame_boundary(bytes: &[u8]) -> Option<(usize, usize)> {
-    let lf = bytes.windows(2).position(|window| window == b"\n\n").map(|index| (index, 2));
-    let crlf = bytes.windows(4).position(|window| window == b"\r\n\r\n").map(|index| (index, 4));
-    let cr = bytes.windows(2).position(|window| window == b"\r\r").map(|index| (index, 2));
-    [lf, crlf, cr].into_iter().flatten().min_by_key(|(index, _)| *index)
 }
 
 fn validate_stream_content_length(
@@ -105,29 +116,9 @@ pub(super) fn consume_openai_compatible_stream_frame(
     completion_status: &mut ChatCompletionStatus,
     on_delta: &mut (dyn FnMut(String) + Send),
 ) -> Result<bool> {
-    if frame.trim().is_empty() || frame.starts_with(':') {
+    let Some(payload_text) = parse_sse_payload(frame) else {
         return Ok(false);
-    }
-
-    let mut data_lines = Vec::new();
-    for raw_line in frame.split('\n') {
-        let line = raw_line.trim_end();
-        if let Some(data) = line.strip_prefix("data:") {
-            data_lines.push(data.trim_start());
-        }
-    }
-
-    if data_lines.is_empty() {
-        return Ok(false);
-    }
-
-    let mut payload_text = String::new();
-    for (index, line) in data_lines.iter().enumerate() {
-        if index > 0 {
-            payload_text.push('\n');
-        }
-        payload_text.push_str(line);
-    }
+    };
     if payload_text.trim() == "[DONE]" {
         return Ok(true);
     }
@@ -203,14 +194,15 @@ fn extract_stream_delta_text(payload: &serde_json::Value) -> String {
         return String::new();
     };
 
-    let mut rendered = String::new();
-    for value in choices.iter().filter_map(|choice| {
+    let mut values = choices.iter().filter_map(|choice| {
         choice
             .get("delta")
             .and_then(|delta| delta.get("content"))
             .map(extract_message_content_text)
             .filter(|value| !value.is_empty())
-    }) {
+    });
+    let mut rendered = values.next().unwrap_or_default();
+    for value in values {
         rendered.push_str(&value);
     }
     rendered
@@ -273,7 +265,7 @@ pub(super) fn consume_tool_use_stream_frame(
     state: &mut ToolUseStreamState,
     on_text_delta: &mut (dyn FnMut(String) + Send),
 ) -> Result<bool> {
-    let Some(payload_text) = parse_sse_payload(frame)? else {
+    let Some(payload_text) = parse_sse_payload(frame) else {
         return Ok(false);
     };
     if payload_text.trim() == "[DONE]" {
@@ -286,21 +278,22 @@ pub(super) fn consume_tool_use_stream_frame(
     Ok(false)
 }
 
-fn parse_sse_payload(frame: &str) -> Result<Option<String>> {
-    if frame.trim().is_empty() || frame.starts_with(':') {
-        return Ok(None);
+fn parse_sse_payload(frame: &str) -> Option<Cow<'_, str>> {
+    if frame.starts_with(':') {
+        return None;
     }
 
-    let data_lines = frame
+    let mut data_lines = frame
         .split('\n')
         .map(str::trim_end)
-        .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-        .collect::<Vec<_>>();
-    if data_lines.is_empty() {
-        return Ok(None);
+        .filter_map(|line| line.strip_prefix("data:").map(str::trim_start));
+    let mut payload = Cow::Borrowed(data_lines.next()?);
+    for line in data_lines {
+        let text = payload.to_mut();
+        text.push('\n');
+        text.push_str(line);
     }
-
-    Ok(Some(data_lines.join("\n")))
+    Some(payload)
 }
 
 fn update_tool_use_state(

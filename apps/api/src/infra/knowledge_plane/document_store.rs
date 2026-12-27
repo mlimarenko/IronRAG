@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use crate::domains::query_ir::SourceSliceDirection;
@@ -28,7 +28,7 @@ pub struct DocumentPointersUpdate<'a> {
     pub readable_revision_id: Option<Uuid>,
     pub latest_revision_no: Option<i64>,
     pub title: Option<&'a str>,
-    pub deleted_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<Timestamp>,
 }
 
 /// Revision readiness transitions applied by
@@ -38,9 +38,9 @@ pub struct RevisionReadinessUpdate<'a> {
     pub text_state: &'a str,
     pub vector_state: &'a str,
     pub graph_state: &'a str,
-    pub text_readable_at: Option<DateTime<Utc>>,
-    pub vector_ready_at: Option<DateTime<Utc>>,
-    pub graph_ready_at: Option<DateTime<Utc>>,
+    pub text_readable_at: Option<Timestamp>,
+    pub vector_ready_at: Option<Timestamp>,
+    pub graph_ready_at: Option<Timestamp>,
     pub superseded_by_revision_id: Option<Uuid>,
 }
 
@@ -48,7 +48,7 @@ impl RevisionReadinessUpdate<'static> {
     /// A completed extraction can establish text readability. Only the stored
     /// channel state attests to published vectors and graph data.
     pub(crate) fn after_failure(revision: &KnowledgeRevisionRow, extract_completed: bool) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let text = revision.text_state == "text_readable" || extract_completed;
         let vectors = revision.vector_state == "ready";
         let graph = revision.graph_state == "ready";
@@ -155,7 +155,7 @@ pub trait DocumentStore: Send + Sync {
         normalized_text: Option<&str>,
         text_checksum: Option<&str>,
         text_state: &str,
-        text_readable_at: Option<DateTime<Utc>>,
+        text_readable_at: Option<Timestamp>,
     ) -> anyhow::Result<Option<KnowledgeRevisionRow>>;
     /// Atomically applies the explicit extract-artifact replacement semantics
     /// only while the supplied attempt remains the latest leased owner.
@@ -247,8 +247,8 @@ pub trait DocumentStore: Send + Sync {
         revision_id: Uuid,
         direction: SourceSliceDirection,
         limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
+        temporal_start: Option<Timestamp>,
+        temporal_end: Option<Timestamp>,
         release_marker_required: bool,
     ) -> anyhow::Result<Vec<KnowledgeStructuredBlockRow>>;
     async fn get_chunk(&self, chunk_id: Uuid) -> anyhow::Result<Option<KnowledgeChunkRow>>;

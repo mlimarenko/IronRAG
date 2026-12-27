@@ -244,12 +244,30 @@ describe('AiWizard', () => {
   })
 
   it('offers active and preview providers while excluding deprecated and disabled ones', async () => {
-    renderWizard([model], [
-      provider,
-      { ...provider, id: 'provider-preview', displayName: 'Preview One', lifecycleState: 'preview' },
-      { ...provider, id: 'provider-deprecated', displayName: 'Old One', lifecycleState: 'deprecated' },
-      { ...provider, id: 'provider-disabled', displayName: 'Off One', lifecycleState: 'disabled' },
-    ])
+    renderWizard(
+      [model],
+      [
+        provider,
+        {
+          ...provider,
+          id: 'provider-preview',
+          displayName: 'Preview One',
+          lifecycleState: 'preview',
+        },
+        {
+          ...provider,
+          id: 'provider-deprecated',
+          displayName: 'Old One',
+          lifecycleState: 'deprecated',
+        },
+        {
+          ...provider,
+          id: 'provider-disabled',
+          displayName: 'Off One',
+          lifecycleState: 'disabled',
+        },
+      ],
+    )
     const user = await advanceToAccountStep()
 
     await user.click(screen.getByRole('button', { name: 'Create new account' }))

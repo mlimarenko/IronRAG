@@ -202,7 +202,7 @@ async fn run_batch_reprocess_children(
                                 subject_kind: "document".to_owned(),
                                 subject_id: Some(document_id),
                                 parent_async_operation_id: Some(parent_id),
-                                completed_at: Some(chrono::Utc::now()),
+                                completed_at: Some(ironrag_contracts::Timestamp::now()),
                                 failure_code: Some(failure_code.to_owned()),
                             },
                         ).await {

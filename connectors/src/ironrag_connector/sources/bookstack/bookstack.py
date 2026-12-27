@@ -20,8 +20,6 @@ pretending the dependent does not exist.
 Auth and retry semantics match `~/sources/bookstack.exporter`.
 """
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import mimetypes
@@ -325,7 +323,7 @@ class BookStackClient:
         extension: str = detail.get("extension") or ""
         file_name = name if "." in name else (f"{name}.{extension}" if extension else name)
 
-        mime_type, _ = mimetypes.guess_type(file_name)
+        mime_type, _ = mimetypes.guess_file_type(file_name)
         if not mime_type:
             mime_type = OCTET_STREAM_MIME_TYPE
 
@@ -509,7 +507,7 @@ class BookStackClient:
             )
         mime_type = response.headers.get("content-type", "").split(";")[0].strip()
         if not mime_type or mime_type == OCTET_STREAM_MIME_TYPE:
-            mime_type = mimetypes.guess_type(file_name)[0] or OCTET_STREAM_MIME_TYPE
+            mime_type = mimetypes.guess_file_type(file_name)[0] or OCTET_STREAM_MIME_TYPE
         return response.content, mime_type, file_name
 
     def _require_public_success(

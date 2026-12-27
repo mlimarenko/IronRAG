@@ -185,7 +185,13 @@ docker compose ps -a
 
 ### Переход встроенного PostgreSQL на версию 19
 
-Новая установка использует PostgreSQL 19 и pgvector 0.8.7. Для PostgreSQL 18
+Новая установка использует PostgreSQL 19 и pgvector 1.0.0. Замена образа
+не обновляет расширение в существующей базе. После установки нового образа
+сверьтесь с [инструкцией pgvector](https://github.com/pgvector/pgvector#10)
+и выполните `ALTER EXTENSION vector UPDATE;` от имени владельца расширения
+в каждой базе IronRAG. Проверьте версию: `SELECT extversion FROM pg_extension WHERE extname = 'vector';`.
+
+Для PostgreSQL 18
 требуется логический перенос на новый том. Для внешней БД следуйте процедуре
 поставщика и проверьте совместимость pgvector.
 

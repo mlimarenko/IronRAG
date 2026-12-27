@@ -7,7 +7,6 @@ use usage::*;
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
@@ -143,7 +142,7 @@ pub struct BillingSubResourcePage<T> {
 pub struct BillingExecutionPageQuery {
     pub execution_kind: BillingExecutionOwnerKind,
     pub execution_id: Uuid,
-    pub cursor: Option<(DateTime<Utc>, Uuid)>,
+    pub cursor: Option<(ironrag_contracts::Timestamp, Uuid)>,
     pub limit: i64,
     pub include_total: bool,
 }

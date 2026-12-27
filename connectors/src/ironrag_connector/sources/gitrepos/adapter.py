@@ -40,8 +40,6 @@ content-addressed, so a file edited in one branch and merged into a
 second is treated as unchanged when the same blob is reached again.
 """
 
-from __future__ import annotations
-
 import mimetypes
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -385,7 +383,7 @@ def _looks_binary(payload: bytes) -> bool:
 def _guess_mime(path: str) -> str:
     # Binary blobs are already filtered out before this point, so an unknown
     # extension is text — fall back to text/plain rather than octet-stream.
-    guessed, _ = mimetypes.guess_type(path)
+    guessed, _ = mimetypes.guess_file_type(path)
     return guessed or "text/plain"
 
 

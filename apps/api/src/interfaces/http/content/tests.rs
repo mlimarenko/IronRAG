@@ -9,7 +9,7 @@ use crate::domains::content::{
 };
 use crate::interfaces::http::router_support::ApiError;
 use crate::services::content::service::ReprocessRevisionSource;
-use chrono::Utc;
+
 use uuid::Uuid;
 
 #[test]
@@ -28,7 +28,7 @@ fn content_receipt_mapping_preserves_revision_binding_and_nested_domain_names() 
                 library_id: Uuid::from_u128(2),
                 operation_kind: "replace".to_owned(),
                 mutation_state: "accepted".to_owned(),
-                requested_at: Utc::now(),
+                requested_at: ironrag_contracts::Timestamp::now(),
                 completed_at: None,
                 requested_by_principal_id: None,
                 request_surface: "rest".to_owned(),
@@ -80,7 +80,7 @@ fn reprocess_metadata_preserves_active_revision_source_kind() {
         document_hint: None,
         storage_key: Some("storage/runtime-upload-check.pdf".to_string()),
         created_by_principal_id: None,
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     };
 
     let metadata = types::build_reprocess_revision_metadata(
@@ -125,7 +125,7 @@ fn reprocess_metadata_preserves_edited_source_storage() {
         document_hint: None,
         storage_key: Some("content/demo/Inventory.md".to_string()),
         created_by_principal_id: None,
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     };
 
     let metadata = types::build_reprocess_revision_metadata(
@@ -166,7 +166,7 @@ fn reprocess_metadata_can_describe_derived_text_source() {
         document_hint: None,
         storage_key: None,
         created_by_principal_id: None,
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
     };
 
     let derived_source_uri = format!("derived-text://{}", revision.id);
@@ -325,7 +325,7 @@ fn map_document_summary_uses_persisted_summary_file_name() {
             library_id: Uuid::now_v7(),
             external_key: "external-key".to_string(),
             document_state: "active".to_string(),
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
         },
         file_name: Some("readable-revision.pdf".to_string()),
         head: None,
@@ -346,7 +346,7 @@ fn map_document_summary_uses_persisted_summary_file_name() {
             document_hint: None,
             storage_key: Some("content/demo".to_string()),
             created_by_principal_id: None,
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
         }),
         source_access: None,
         readiness: None,
@@ -436,7 +436,7 @@ fn document_filters_payload_is_bounded_and_malformed_json_is_400() {
 #[test]
 fn facet_cursor_rejects_a_value_that_does_not_match_its_column() {
     let cursor = types::DocumentFacetCursor {
-        snapshot_at: Utc::now(),
+        snapshot_at: ironrag_contracts::Timestamp::now(),
         column: types::DocumentFacetColumn::FileSize,
         value: Some("text-where-a-number-belongs".to_string()),
         number_value: None,
@@ -461,7 +461,7 @@ fn facet_value_serializes_as_string_number_or_null() {
 #[test]
 fn list_cursor_rejects_mismatched_sort_and_malformed_cost_value() {
     let base = types::DocumentListCursor {
-        created_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
         document_id: Uuid::now_v7(),
         text_value: None,
         number_value: None,
@@ -469,7 +469,7 @@ fn list_cursor_rejects_mismatched_sort_and_malformed_cost_value() {
         value_is_null: false,
         sort: types::DocumentListSortKey::UploadedAt,
         sort_desc: true,
-        snapshot_at: Utc::now(),
+        snapshot_at: ironrag_contracts::Timestamp::now(),
     };
     assert!(base.validate_for_sort(types::DocumentListSortKey::UploadedAt, true).is_ok());
     // A cursor from another sort is rejected before it can be reinterpreted.
@@ -618,7 +618,7 @@ fn facet_search_hints_forward_to_own_column_and_reject_wrong_columns() {
     // A single range only.
     let multi = DocumentListSearchRanges {
         file_size: Some((0, 1)),
-        date: Some((Utc::now(), Utc::now())),
+        date: Some((ironrag_contracts::Timestamp::now(), ironrag_contracts::Timestamp::now())),
         ..Default::default()
     };
     assert!(matches!(

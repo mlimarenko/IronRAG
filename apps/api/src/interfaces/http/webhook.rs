@@ -22,7 +22,7 @@ use axum::{
     response::IntoResponse,
     routing::{delete, get, patch, post},
 };
-use chrono::{DateTime, Utc};
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroize as _;
@@ -178,7 +178,7 @@ async fn validate_library_scope(
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 struct WebhookListCursor {
     #[serde(rename = "t")]
-    created_at: DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
     #[serde(rename = "i")]
     id: Uuid,
 }
@@ -357,8 +357,8 @@ pub struct SubscriptionResponse {
     pub active: bool,
     /// Deletion was accepted but has not finished. Retry DELETE to complete it.
     pub deletion_pending: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
+    pub updated_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
@@ -790,9 +790,9 @@ pub struct DeliveryAttemptResponse {
     pub delivery_state: String,
     pub response_status: Option<i32>,
     pub error_message: Option<String>,
-    pub delivered_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub next_attempt_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub delivered_at: Option<ironrag_contracts::Timestamp>,
+    pub next_attempt_at: Option<ironrag_contracts::Timestamp>,
+    pub created_at: ironrag_contracts::Timestamp,
 }
 
 impl std::fmt::Debug for DeliveryAttemptResponse {
@@ -863,7 +863,7 @@ mod secret_lifetime_tests {
 
     #[test]
     fn keyset_cursor_round_trips_and_rejects_garbage() {
-        let created_at = chrono::Utc::now();
+        let created_at = ironrag_contracts::Timestamp::now();
         let id = Uuid::now_v7();
 
         let token = encode_webhook_list_cursor(&WebhookListCursor { created_at, id });

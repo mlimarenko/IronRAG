@@ -78,7 +78,7 @@ pub(crate) const GRAPH_STATE_DEGRADED: &str = "graph_degraded";
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
     use uuid::Uuid;
 
     use super::{
@@ -146,7 +146,7 @@ mod tests {
     }
 
     fn revision(text_state: &str, vector_state: &str, graph_state: &str) -> KnowledgeRevisionRow {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let revision_id = Uuid::now_v7();
         KnowledgeRevisionRow {
             revision_id,
@@ -186,7 +186,7 @@ mod tests {
             ordinal: 1,
             message: None,
             details_json: serde_json::json!({}),
-            recorded_at: Utc::now(),
+            recorded_at: Timestamp::now(),
         }
     }
 

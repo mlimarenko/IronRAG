@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
 use zeroize::Zeroize as _;
@@ -168,7 +168,7 @@ pub async fn get_webhook_subscription_view_by_id_in_workspace_scope(
 pub async fn list_webhook_subscriptions_by_workspace(
     postgres: &PgPool,
     workspace_id: Uuid,
-    cursor: Option<(DateTime<Utc>, Uuid)>,
+    cursor: Option<(Timestamp, Uuid)>,
     limit: u32,
 ) -> Result<WebhookSubscriptionViewPage, sqlx::Error> {
     let (cursor_created_at, cursor_id) = cursor.unzip();
@@ -237,7 +237,7 @@ async fn update_webhook_subscription_in_scope(
     validate_encrypted_webhook_headers_context(id, input.custom_headers_json.as_ref())?;
     let mut transaction = postgres.begin().await?;
     if input.active == Some(true) {
-        let delete_requested_at = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+        let delete_requested_at = sqlx::query_scalar::<_, Option<Timestamp>>(
             "select delete_requested_at
              from webhook_subscription
              where id = $1

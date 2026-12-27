@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.29.0
 
 # ── Stage 0: canonical manifest inputs ─────────────────────────────────
 # BuildKit keys a COPY layer on the source file mode. The k8s checkout runs
@@ -12,49 +12,51 @@ COPY --chmod=0644 apps/api/Cargo.toml /workspace/apps/api/Cargo.toml
 COPY --chmod=0644 crates/contracts/Cargo.toml /workspace/crates/contracts/Cargo.toml
 
 # ── Stage 1: Rust builder ──────────────────────────────────────────────
-# rust:1.100.0-bookworm
-FROM rust:1.100.0-bookworm AS builder
-WORKDIR /workspace
+FROM docker.io/library/buildpack-deps:trixie AS builder
 
-# Wild 0.9.0 linker for fast native-speed dockerfile builds (~2x mold on incremental link).
-ARG WILD_VERSION=0.9.0
-ARG WILD_SHA256=deb6ee0e5caec798053ec4aafaba042e20a8edf91f08cb4d36268571cc628d3b
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+WORKDIR /workspace
+COPY --from=build-inputs /workspace/rust-toolchain.toml ./
+RUN set -eux; \
+    channel="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"; \
+    test -n "$channel"; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+        'amd64') rustArch='x86_64-unknown-linux-gnu'; rustupSha256='dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13'; ;; \
+        'arm64') rustArch='aarch64-unknown-linux-gnu'; rustupSha256='62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125'; ;; \
+        *) echo >&2 "unsupported architecture: $arch"; exit 1; ;; \
+    esac; \
+    url="https://static.rust-lang.org/rustup/archive/1.29.4/${rustArch}/rustup-init"; \
+    curl -fsSL --retry 5 --retry-all-errors "$url" -o /tmp/rustup-init; \
+    echo "${rustupSha256}  /tmp/rustup-init" | sha256sum -c -; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$channel" --default-host "${rustArch}"; \
+    rm -f /tmp/rustup-init; \
+    rustup component add rustfmt clippy; \
+    test "$(rustc --version | awk '{print $2}')" = "$channel"; \
+    cargo --version
+
+ARG WILD_VERSION=0.11.0
+ARG WILD_SHA256=25012a78de164686f552b7703b5d0223adab4829c79cd1fb351108221d61c7d8
 RUN apt-get update \
   && apt-get upgrade -y \
   && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates clang curl \
-  && if curl -fsSL --connect-timeout 30 --max-time 300 --retry 5 --retry-delay 5 --retry-all-errors "https://github.com/wild-linker/wild/releases/download/${WILD_VERSION}/wild-linker-${WILD_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/wild.tgz; then \
-       echo "${WILD_SHA256}  /tmp/wild.tgz" | sha256sum -c - \
-       && tar -xzf /tmp/wild.tgz -C /tmp \
-       && install -m 0755 "/tmp/wild-linker-${WILD_VERSION}-x86_64-unknown-linux-gnu/wild" /usr/local/bin/wild; \
-     else \
-       status="$?"; \
-       echo "wild download failed (status ${status}); using system ld fallback" >&2 \
-       && ln -s /usr/bin/ld /usr/local/bin/wild; \
-     fi \
+  && curl -fsSL --connect-timeout 30 --max-time 300 --retry 5 --retry-delay 5 --retry-all-errors "https://github.com/wild-linker/wild/releases/download/${WILD_VERSION}/wild-linker-${WILD_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/wild.tgz \
+  && echo "${WILD_SHA256}  /tmp/wild.tgz" | sha256sum -c - \
+  && tar -xzf /tmp/wild.tgz -C /tmp \
+  && install -m 0755 "/tmp/wild-linker-${WILD_VERSION}-x86_64-unknown-linux-gnu/wild" /usr/local/bin/wild \
+  && wild --version \
   && rm -rf /tmp/wild.tgz "/tmp/wild-linker-${WILD_VERSION}-x86_64-unknown-linux-gnu" \
   && rm -rf /var/lib/apt/lists/*
 
 # Bound Cargo concurrency and keep LLVM partitions small inside the existing
 # CI memory limit. Optimization remains at the release profile's level.
-# RUSTUP_TOOLCHAIN pins rustup to the toolchain already baked into the base
-# image and short-circuits the `rust-toolchain.toml` channel re-validation,
-# which otherwise reaches static.rust-lang.org on every build. That fetch can
-# hang for the full rustup timeout in sandboxes with a dead IPv6 egress route,
-# so the build must not depend on it — the base image is the source of truth
-# for the toolchain version (asserted below against the digest-pinned image).
-ENV CARGO_HOME=/usr/local/cargo \
-    RUSTUP_TOOLCHAIN=1.100.0 \
-    RUSTFLAGS="-C linker=clang -C link-arg=--ld-path=/usr/local/bin/wild" \
+ENV RUSTFLAGS="-C linker=clang -C link-arg=--ld-path=/usr/local/bin/wild" \
     CARGO_INCREMENTAL=0 \
     CARGO_BUILD_JOBS=1 \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
-
-# Gate the build on the compiler the base image actually activates. The FROM
-# digest fixes what is installed and RUSTUP_TOOLCHAIN selects it, but a drift
-# there would otherwise ship an artefact built by some other rustc despite the
-# expected 1.100.0 builder image. This runs before the dependency layer so a
-# drifted toolchain cannot prime it.
-RUN test "$(rustc --version | awk '{print $2}')" = "1.100.0"
 
 # BuildKit cache mounts live in the job container and start empty on every
 # fresh CI worker, so compiled third-party crates must be a real layer the
@@ -82,7 +84,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sha
  && printf 'fn main() {}\n' > apps/api/src/bin/emit_openapi.rs \
  && printf 'fn main() {}\n' > apps/api/src/bin/ironrag_maintenance/main.rs \
  && : > crates/contracts/src/lib.rs \
- && cargo build --locked --release -p ironrag-backend \
+ && cargo build --locked --release --jobs 2 -p ironrag-backend \
       $(if [ -n "${CARGO_FEATURES}" ]; then echo "--features ${CARGO_FEATURES}"; fi) \
       --bin ironrag-backend \
       --bin ironrag-cli \
@@ -90,10 +92,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sha
       --bin ironrag-maintenance \
       --bin ironrag-extract
 
-# Copy the whole source tree once. BuildKit preserves the context mtime, so a
-# path package's freshness cannot decide whether its artefacts are current; the
-# real build cleans both workspace packages and relinks all five binaries.
-COPY . .
+# Keep web assets, Python environments and unrelated files out of the Rust build.
+COPY apps/api/src/ apps/api/src/
+COPY apps/api/build.rs apps/api/
+COPY apps/api/migrations/ apps/api/migrations/
+COPY apps/api/ops/ apps/api/ops/
+COPY crates/contracts/build.rs crates/contracts/
+COPY crates/contracts/src/ crates/contracts/src/
 
 # The build identity is baked into the binaries by option_env!("APP_VERSION") at
 # compile time and served at /v1/version. No default: an unset value must stop
@@ -104,10 +109,8 @@ COPY . .
 ARG APP_VERSION
 ENV APP_VERSION=${APP_VERSION}
 
-ARG CACHEBUST=0
 # No `target/` cache mount: the compiled dependencies must reach the image
-# layer, not the job container. Allow two jobs only for the final workspace
-# build; the cold third-party build retains its single-job memory bound.
+# layer, not the job container. Both release builds explicitly allow two jobs.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,id=ironrag-cargo-git,sharing=locked \
     if [ -z "$(printf '%s' "${APP_VERSION}" | tr -d '[:space:]')" ]; then \
@@ -118,7 +121,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sha
       echo "or docker build --build-arg APP_VERSION=<tag-or-commit>." >&2; \
       exit 1; \
     fi \
- && echo "Cache bust: ${CACHEBUST}" \
  && cargo clean --release -p ironrag-backend -p ironrag-contracts \
  && cargo build --locked --release --jobs 2 -p ironrag-backend \
       $(if [ -n "${CARGO_FEATURES}" ]; then echo "--features ${CARGO_FEATURES}"; fi) \
@@ -137,9 +139,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sha
 # ── Stage 2: pinned Debian SQLite package acquisition ──────────────────
 # Until trixie fixes Debian #1152790, use the verified sid package from
 # snapshot.debian.org. The live sid index drops superseded versions.
-FROM scratch AS sqlite-package
-ADD --checksum=sha256:7789bf0b2338b781de388d83d7c473f9386c9ef638af110b5c1b3d1debb36f00 \
-    https://snapshot.debian.org/file/a20ce6080f324fec313559502446a666b67599f4 /out/libsqlite3-0.deb
+FROM docker.io/library/buildpack-deps:trixie AS sqlite-package
+RUN mkdir -p /out \
+    && curl -fsSL --connect-timeout 30 --max-time 300 --retry 5 \
+        https://snapshot.debian.org/file/3497aa47974951a3d9385beb9bd7f4559a13a4f5 -o /out/libsqlite3-0.deb \
+    && echo "ffc824ffcf0031d997987da0fcca9991bf0e58b650e96f7f1625bef18d1ebfb0  /out/libsqlite3-0.deb" | sha256sum -c -
 
 # ── Stage 3: native parsing runtime; image recognition uses LLM Vision ──
 FROM debian:trixie-slim AS runtime
@@ -155,11 +159,11 @@ RUN apt-get update && apt-get upgrade -y \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' login.defs)" ge "1:4.17.5-0+deb13u1" \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' passwd)" ge "1:4.17.5-0+deb13u1" \
     && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Source)" = "sqlite3" \
-    && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Version)" = "3.54.1-2" \
+    && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Version)" = "3.55.0-1" \
     && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Architecture)" = amd64 \
     && dpkg -i /tmp/libsqlite3-0.deb \
     && rm -f /tmp/libsqlite3-0.deb \
-    && test "$(dpkg-query -W -f='${Version}' libsqlite3-0)" = "3.54.1-2" \
+    && test "$(dpkg-query -W -f='${Version}' libsqlite3-0)" = "3.55.0-1" \
     && test "$(dpkg-query -W -f='${Source}' libsqlite3-0)" = "sqlite3" \
     && apt-get check \
     && rm -rf /var/lib/apt/lists/* \

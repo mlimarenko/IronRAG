@@ -108,6 +108,27 @@ describe('graph preparation and stream', () => {
     expect(graph.entities).toMatchObject([{ canonicalLabel: label }])
     expect(graph.documentLinks).toHaveLength(1)
   })
+  it('handles frame delimiters and complete frames across chunk boundaries', async () => {
+    const data = new TextEncoder().encode(
+      frames.map((frame) => JSON.stringify(frame)).join('\n') + '\n',
+    )
+    const firstNewline = data.indexOf(10)
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(data.subarray(0, firstNewline))
+        controller.enqueue(data.subarray(firstNewline, firstNewline + 1))
+        controller.enqueue(data.subarray(firstNewline + 1))
+        controller.close()
+      },
+    })
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(receipt))
+      .mockResolvedValueOnce(new Response(body))
+
+    const graph = await knowledgeApi.getGraphTopology('library-1')
+    expect(graph.entities).toHaveLength(1)
+    expect(graph.documentLinks).toHaveLength(1)
+  })
   it('bounds zero-interval polls and proceeds through active phases', async () => {
     vi.useFakeTimers()
     const fetch = vi

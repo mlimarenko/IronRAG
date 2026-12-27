@@ -28,7 +28,7 @@ impl IngestService {
         &self,
         state: &AppState,
         library_id: Uuid,
-        cursor: Option<(chrono::DateTime<Utc>, Uuid)>,
+        cursor: Option<(ironrag_contracts::Timestamp, Uuid)>,
         limit: i64,
         status_filter: &[String],
     ) -> Result<(Vec<IngestJobHandle>, bool), ApiError> {

@@ -1429,7 +1429,7 @@ async fn upload_status_and_grounded_search_read_share_authoritative_knowledge_tr
                 .bind(to == nodes.third)
                 .execute(postgres)
                 .await?;
-                let now = chrono::Utc::now();
+                let now = ironrag_contracts::Timestamp::now();
                 let facts = (0..17)
                     .map(|index| {
                         let value = format!("/{to}/{index}");

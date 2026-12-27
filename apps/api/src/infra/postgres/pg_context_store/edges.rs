@@ -19,7 +19,7 @@ impl PgContextStore {
         let scores: Vec<f64> = edges.iter().map(|edge| edge.score).collect();
         let reasons: Vec<Option<&str>> =
             edges.iter().map(|edge| edge.inclusion_reason.as_deref()).collect();
-        let created_ats: Vec<DateTime<Utc>> = edges.iter().map(|edge| edge.created_at).collect();
+        let created_ats: Vec<Timestamp> = edges.iter().map(|edge| edge.created_at).collect();
         let rows = sqlx::query_as::<_, PgChunkEdgeRow>(
             "with input as (
                 select t.chunk_id, t.rank, t.score, t.inclusion_reason, t.created_at, t.ord
@@ -86,7 +86,7 @@ impl PgContextStore {
         let scores: Vec<f64> = edges.iter().map(|edge| edge.score).collect();
         let reasons: Vec<Option<&str>> =
             edges.iter().map(|edge| edge.inclusion_reason.as_deref()).collect();
-        let created_ats: Vec<DateTime<Utc>> = edges.iter().map(|edge| edge.created_at).collect();
+        let created_ats: Vec<Timestamp> = edges.iter().map(|edge| edge.created_at).collect();
         let rows = sqlx::query_as::<_, PgEntityEdgeRow>(
             "with input as (
                 select t.entity_id, t.rank, t.score, t.inclusion_reason, t.created_at, t.ord
@@ -153,7 +153,7 @@ impl PgContextStore {
         let scores: Vec<f64> = edges.iter().map(|edge| edge.score).collect();
         let reasons: Vec<Option<&str>> =
             edges.iter().map(|edge| edge.inclusion_reason.as_deref()).collect();
-        let created_ats: Vec<DateTime<Utc>> = edges.iter().map(|edge| edge.created_at).collect();
+        let created_ats: Vec<Timestamp> = edges.iter().map(|edge| edge.created_at).collect();
         let rows = sqlx::query_as::<_, PgRelationEdgeRow>(
             "with input as (
                 select t.relation_id, t.rank, t.score, t.inclusion_reason, t.created_at, t.ord
@@ -220,7 +220,7 @@ impl PgContextStore {
         let scores: Vec<f64> = edges.iter().map(|edge| edge.score).collect();
         let reasons: Vec<Option<&str>> =
             edges.iter().map(|edge| edge.inclusion_reason.as_deref()).collect();
-        let created_ats: Vec<DateTime<Utc>> = edges.iter().map(|edge| edge.created_at).collect();
+        let created_ats: Vec<Timestamp> = edges.iter().map(|edge| edge.created_at).collect();
         let rows = sqlx::query_as::<_, PgEvidenceEdgeRow>(
             "with input as (
                 select t.evidence_id, t.rank, t.score, t.inclusion_reason, t.created_at, t.ord

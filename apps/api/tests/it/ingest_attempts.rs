@@ -2,7 +2,6 @@ use crate::{temp_postgres_database::TempPostgresDatabase, web_ingest_support};
 
 #[cfg(feature = "test-support")]
 use anyhow::{Context, Result};
-use chrono::{Duration, Utc};
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
@@ -173,7 +172,7 @@ impl IngestAttemptsFixture {
                     // so the fixture kept a value the schema already refused.
                     vector_state: "accepted".to_string(),
                     graph_state: "accepted".to_string(),
-                    text_readable_at: Some(Utc::now()),
+                    text_readable_at: Some(ironrag_contracts::Timestamp::now()),
                     vector_ready_at: None,
                     graph_ready_at: None,
                     superseded_by_revision_id: None,
@@ -421,7 +420,7 @@ async fn authoritative_ingest_attempts_preserve_queue_state_retry_and_stage_orde
             .await
             .context("failed to reload requeued ingest job after availability update")?;
         assert_eq!(queued_job.queue_state, "queued");
-        assert!(queued_job.available_at <= Utc::now());
+        assert!(queued_job.available_at <= ironrag_contracts::Timestamp::now());
 
         let reaccepted_handle = ingest
             .get_job_handle(&fixture.state, job.id)
@@ -531,7 +530,7 @@ async fn authoritative_ingest_attempts_preserve_queue_state_retry_and_stage_orde
         assert_eq!(completed_handle.attempt.knowledge_generation_id, Some(fixture.generation_id));
 
         let retry_result = ingest
-            .retry_job(&fixture.state, job.id, Some(Utc::now() + Duration::seconds(5)))
+            .retry_job(&fixture.state, job.id, Some(ironrag_contracts::Timestamp::now() + time::SignedDuration::seconds(5)))
             .await;
         assert!(retry_result.is_err(), "completed jobs must not be requeued from the queue");
 
@@ -922,7 +921,7 @@ async fn poison_job_behind_terminal_operation_is_retired_and_unblocks_its_librar
         ingest.resume_job(&fixture.state, poison_job.id).await?;
 
         // A terminal result can arrive before the last queue command finishes.
-        let failed_at = Utc::now();
+        let failed_at = ironrag_contracts::Timestamp::now();
         fixture
             .state
             .application_services

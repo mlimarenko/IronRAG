@@ -47,7 +47,7 @@ pub async fn vector_plane(state: &AppState, source_library_id: Uuid) -> anyhow::
 pub async fn runtime_graph(
     state: &AppState,
     library_filter: Option<Uuid>,
-    fence_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    fence_deadline: Option<ironrag_contracts::Timestamp>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         fence_deadline.is_none() || library_filter.is_some(),
@@ -92,7 +92,7 @@ pub async fn runtime_graph(
 async fn rebuild_one_library_graph(
     state: &AppState,
     library: &catalog_repository::CatalogLibraryRow,
-    fence_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    fence_deadline: Option<ironrag_contracts::Timestamp>,
 ) -> Result<(), GraphServiceError> {
     let coordination = match fence_deadline {
         Some(deadline) => RuntimeGraphRebuildCoordination::FenceWriters { deadline },

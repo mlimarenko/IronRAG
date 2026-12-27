@@ -1,6 +1,3 @@
-use std::io;
-
-use chrono::{DateTime, TimeZone, Utc};
 use serde as _;
 use utoipa as _;
 use uuid::Uuid;
@@ -14,13 +11,12 @@ fn utc_datetime(
     hour: u32,
     minute: u32,
     second: u32,
-) -> Result<DateTime<Utc>, io::Error> {
-    Utc.with_ymd_and_hms(year, month, day, hour, minute, second)
-        .single()
-        .ok_or_else(|| io::Error::other("test fixture contains an invalid UTC date-time"))
+) -> Result<Timestamp, Box<dyn std::error::Error>> {
+    Ok(format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z").parse()?)
 }
 
 use ironrag_contracts::{
+    Timestamp,
     admin::{
         AdminLibraryCostCoverage, AdminLibraryCostSummary, AdminLibraryCostValue,
         AdminLibraryFacets, AdminLibraryIngestionReadiness, AdminLibraryListItem,
@@ -38,7 +34,10 @@ use ironrag_contracts::{
         DocumentSummary, LibraryDocumentMetrics, WebIngestRunState, WebIngestRunSummary,
         WebRunCounts,
     },
-    graph::{GraphConvergenceStatus, GraphNode, GraphNodeType, GraphStatus, GraphSurface},
+    graph::{
+        GraphConvergenceStatus, GraphGenerationSummary, GraphNode, GraphNodeType, GraphStatus,
+        GraphSurface,
+    },
     provider::{
         ProviderCapabilities, ProviderCapabilityState, ProviderModelCapabilityKind,
         ProviderRuntimeProfile,
@@ -502,5 +501,71 @@ fn assistant_admin_api_and_diagnostics_surfaces_serialize() -> TestResult {
     assert_eq!(admin_value["aggregateCostSummary"]["providerCallCount"], 8);
     assert!(admin_value["items"][0].get("description").is_none());
     assert!(admin_value["items"][0].get("retrievalConfig").is_none());
+    Ok(())
+}
+
+#[test]
+fn public_timestamps_preserve_rfc3339_precision_and_normalize_offsets() -> TestResult {
+    for (input, expected, rfc3339) in [
+        ("2026-04-04T12:30:00+02:30", "2026-04-04T10:00:00Z", "2026-04-04T10:00:00+00:00"),
+        (
+            "2026-04-04T05:00:00.123-05:00",
+            "2026-04-04T10:00:00.123Z",
+            "2026-04-04T10:00:00.123+00:00",
+        ),
+        (
+            "2026-04-04T10:00:00.123456Z",
+            "2026-04-04T10:00:00.123456Z",
+            "2026-04-04T10:00:00.123456+00:00",
+        ),
+        (
+            "1969-12-31T23:59:59.123456789Z",
+            "1969-12-31T23:59:59.123456789Z",
+            "1969-12-31T23:59:59.123456789+00:00",
+        ),
+        ("2026-04-04T10:00:00.1Z", "2026-04-04T10:00:00.100Z", "2026-04-04T10:00:00.100+00:00"),
+        (
+            "2026-04-04T10:00:00.1234Z",
+            "2026-04-04T10:00:00.123400Z",
+            "2026-04-04T10:00:00.123400+00:00",
+        ),
+    ] {
+        let timestamp: Timestamp = input.parse()?;
+        let graph: GraphGenerationSummary = serde_json::from_value(serde_json::json!({
+            "generationId": null,
+            "activeGraphGeneration": 0,
+            "degradedState": null,
+            "updatedAt": input,
+        }))?;
+        assert_eq!(graph.updated_at, Some(timestamp));
+        assert_eq!(serde_json::to_value(&graph)?["updatedAt"], expected);
+        assert_eq!(serde_json::to_value(timestamp)?, expected);
+        assert_eq!(timestamp.to_rfc3339(), rfc3339);
+        assert_eq!(serde_json::from_value::<Timestamp>(serde_json::json!(input))?, timestamp);
+    }
+
+    let before_epoch: Timestamp = "1969-12-31T23:59:59.999999999Z".parse()?;
+    assert_eq!(before_epoch.unix_micros(), -1);
+    assert_eq!(before_epoch.to_rfc3339_micros(), "1969-12-31T23:59:59.999999Z");
+    assert_eq!(Timestamp::UNIX_EPOCH.to_rfc3339_micros(), "1970-01-01T00:00:00.000000Z");
+    for invalid in [
+        "2026-04-04X10:00:00Z",
+        "2026-02-29T10:00:00Z",
+        "2026-04-04T10:00:00",
+        "9999-12-31T23:59:59-01:00",
+        "2016-12-31T23:59:60Z",
+        "2017-01-01T00:59:60.500+01:00",
+    ] {
+        assert!(invalid.parse::<Timestamp>().is_err(), "accepted {invalid}");
+    }
+
+    let graph: GraphGenerationSummary = serde_json::from_value(serde_json::json!({
+        "generationId": null,
+        "activeGraphGeneration": 0,
+        "degradedState": null,
+        "updatedAt": null,
+    }))?;
+    assert_eq!(graph.updated_at, None);
+    assert_eq!(serde_json::to_value(graph)?["updatedAt"], serde_json::Value::Null);
     Ok(())
 }

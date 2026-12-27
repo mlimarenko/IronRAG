@@ -1,4 +1,3 @@
-use chrono::Utc;
 use ironrag_contracts::documents::DocumentReadiness;
 use uuid::Uuid;
 
@@ -35,7 +34,7 @@ pub struct CreateAsyncOperationCommand {
     /// Used by shared batch endpoints (batch-reprocess, …) so progress
     /// polling can aggregate child counts from a single parent id.
     pub parent_async_operation_id: Option<Uuid>,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<ironrag_contracts::Timestamp>,
     pub failure_code: Option<String>,
 }
 
@@ -43,7 +42,7 @@ pub struct CreateAsyncOperationCommand {
 pub struct UpdateAsyncOperationCommand {
     pub operation_id: Uuid,
     pub status: String,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<ironrag_contracts::Timestamp>,
     pub failure_code: Option<String>,
 }
 
@@ -52,7 +51,7 @@ pub struct UpdateAsyncOperationCommand {
 pub struct SettleAsyncOperationCommand {
     pub operation_id: Uuid,
     pub status: String,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<ironrag_contracts::Timestamp>,
     pub failure_code: Option<String>,
     /// `None` leaves the row's result null — a failed settle publishes its
     /// `failure_code`, not a payload.
@@ -97,7 +96,7 @@ pub struct DocumentReadinessInputs<'a> {
     pub prepared_revision: Option<&'a StructuredDocumentRevision>,
     pub latest_mutation: Option<&'a ContentMutation>,
     pub latest_job: Option<&'a ContentDocumentPipelineJob>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
 }
 
 /// Counters that decide a library's degraded/rebuilding/processing state.
@@ -688,7 +687,7 @@ impl OpsService {
             inputs.latest_job,
             inputs.operational_revision_failed,
         );
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let activity_status =
             state.bulk_ingest_hardening_services.ingest_activity.derive_document_activity(
                 inputs.latest_mutation,
@@ -753,7 +752,7 @@ pub struct LibraryCoverageFast {
     pub latest_generation_id: Option<Uuid>,
     pub vector_inventory_mismatch_count: i64,
     /// When the oldest claimable job in this library was queued, if any.
-    pub oldest_available_queued_job_at: Option<chrono::DateTime<Utc>>,
+    pub oldest_available_queued_job_at: Option<ironrag_contracts::Timestamp>,
 }
 
 /// How long a library may sit with claimable work and no running attempt
@@ -882,13 +881,23 @@ fn build_library_warnings_from_aggregate(
     // `derive_degraded_state` calls the library degraded rather than
     // rebuilding — the gap does not close on its own.
     if coverage.vector_inventory_mismatch_count > 0 {
-        warnings.push(derived_warning(library_id, "vector_index_gap", "error", Utc::now()));
+        warnings.push(derived_warning(
+            library_id,
+            "vector_index_gap",
+            "error",
+            ironrag_contracts::Timestamp::now(),
+        ));
     }
 
     // Ready documents not covered by the graph include text-only and partially
     // enriched publications as well as graph-capable documents without coverage.
     if missing_graph_coverage(coverage) > 0 {
-        warnings.push(derived_warning(library_id, "graph_coverage_gap", "warning", Utc::now()));
+        warnings.push(derived_warning(
+            library_id,
+            "graph_coverage_gap",
+            "warning",
+            ironrag_contracts::Timestamp::now(),
+        ));
     }
 
     // Claimable work with no running attempt is a stalled queue, not progress.
@@ -897,8 +906,8 @@ fn build_library_warnings_from_aggregate(
     if let Some(queued_since) = coverage.oldest_available_queued_job_at
         && coverage.metrics.processing == 0
         && coverage.metrics.queued > 0
-        && Utc::now().signed_duration_since(queued_since)
-            > chrono::Duration::minutes(STALLED_QUEUE_THRESHOLD_MINUTES)
+        && (ironrag_contracts::Timestamp::now() - queued_since)
+            > time::SignedDuration::minutes(STALLED_QUEUE_THRESHOLD_MINUTES)
     {
         warnings.push(derived_warning(library_id, "queue_not_progressing", "error", queued_since));
     }
@@ -1014,7 +1023,7 @@ fn derived_warning(
     library_id: Uuid,
     warning_kind: &str,
     severity: &str,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> OpsLibraryWarning {
     let warning_id = Uuid::new_v5(
         &Uuid::NAMESPACE_URL,
@@ -1040,7 +1049,7 @@ mod tests {
     };
     use crate::domains::ops::OpsLibraryWarning;
     use crate::infra::repositories::ops_repository;
-    use chrono::Utc;
+
     use ironrag_contracts::documents::{DocumentReadiness, LibraryDocumentMetrics};
     use uuid::Uuid;
 
@@ -1066,7 +1075,7 @@ mod tests {
                 graph_ready: 0,
                 graph_sparse: 0,
                 readable: 0,
-                recomputed_at: Utc::now(),
+                recomputed_at: ironrag_contracts::Timestamp::now(),
             },
             graph_snapshot: None,
             latest_generation_id: None,
@@ -1091,7 +1100,7 @@ mod tests {
                 graph_ready: 0,
                 graph_sparse: 0,
                 readable: 0,
-                recomputed_at: Utc::now(),
+                recomputed_at: ironrag_contracts::Timestamp::now(),
             },
             graph_snapshot: None,
             latest_generation_id: None,
@@ -1103,7 +1112,7 @@ mod tests {
             queue_depth: 0,
             running_attempts: 0,
             degraded_state: "ready".to_string(),
-            last_recomputed_at: Utc::now(),
+            last_recomputed_at: ironrag_contracts::Timestamp::now(),
         };
 
         let state = map_library_facts_from_aggregate(&row, &coverage, &[], false, false);
@@ -1121,7 +1130,7 @@ mod tests {
             queue_depth: 1,
             running_attempts: 1,
             degraded_state: "ready".to_string(),
-            last_recomputed_at: Utc::now(),
+            last_recomputed_at: ironrag_contracts::Timestamp::now(),
         };
         let state = map_library_facts_from_aggregate(&row, &coverage, &[], false, false);
         assert_eq!(state.readable_document_count, 2);
@@ -1148,7 +1157,7 @@ mod tests {
             queue_depth: 0,
             running_attempts: 0,
             degraded_state: "ready".to_string(),
-            last_recomputed_at: Utc::now(),
+            last_recomputed_at: ironrag_contracts::Timestamp::now(),
         };
         let state = map_library_facts_from_aggregate(&row, &coverage, &[], false, false);
         assert_eq!(state.readable_document_count, 1);
@@ -1330,7 +1339,7 @@ mod tests {
             queue_depth: 0,
             running_attempts: 0,
             degraded_state: "healthy".to_string(),
-            last_recomputed_at: Utc::now(),
+            last_recomputed_at: ironrag_contracts::Timestamp::now(),
         };
 
         let state = map_library_facts_from_aggregate(&row, &coverage, &[], false, false);
@@ -1346,8 +1355,9 @@ mod tests {
         let mut coverage = coverage_with_processing(0);
         coverage.metrics.total = 1;
         coverage.metrics.queued = 1;
-        coverage.oldest_available_queued_job_at =
-            Some(Utc::now() - chrono::Duration::minutes(queued_for_minutes));
+        coverage.oldest_available_queued_job_at = Some(
+            ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(queued_for_minutes),
+        );
         coverage
     }
 

@@ -17,7 +17,6 @@
 use crate::temp_postgres_database;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use ironrag_backend::{
     app::{config::Settings, state::AppState},
     domains::agent_runtime::{RuntimeExecutionOwnerKind, RuntimeLifecycleState, RuntimeTaskKind},
@@ -630,7 +629,7 @@ async fn incremental_append_matches_full_ingest_and_merges_only_added_chunks() -
         reconcile_and_signature(&fixture, &incremental, &parent, &[&CHUNK_A, &CHUNK_B], "parent")
             .await?;
 
-    let parent_evidence = sqlx::query_as::<_, (Uuid, Uuid, chrono::DateTime<Utc>)>(
+    let parent_evidence = sqlx::query_as::<_, (Uuid, Uuid, ironrag_contracts::Timestamp)>(
         "select id, chunk_id, created_at
          from runtime_graph_evidence
          where library_id = $1
@@ -711,7 +710,7 @@ async fn incremental_append_matches_full_ingest_and_merges_only_added_chunks() -
 
     // Write counter: carried evidence is updated in place, never deleted and
     // re-inserted, and no new row points at a carried chunk.
-    let after = sqlx::query_as::<_, (Uuid, Uuid, Uuid, chrono::DateTime<Utc>)>(
+    let after = sqlx::query_as::<_, (Uuid, Uuid, Uuid, ironrag_contracts::Timestamp)>(
         "select id, revision_id, chunk_id, created_at
          from runtime_graph_evidence
          where library_id = $1",

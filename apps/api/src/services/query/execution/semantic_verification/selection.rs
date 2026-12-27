@@ -489,7 +489,7 @@ mod tests {
     }
 
     fn block(rank: u128, text: &str) -> KnowledgeStructuredBlockRow {
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         KnowledgeStructuredBlockRow {
             block_id: Uuid::from_u128(rank),
             workspace_id: Uuid::from_u128(20),

@@ -186,6 +186,19 @@ fn pdf(pages: u32) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[test]
+fn pdf_page_selection_uses_one_based_ordinals() -> anyhow::Result<()> {
+    let document = super::input::pdf(&pdf(3)?)?;
+    for ordinal in [0, 4] {
+        assert!(super::input::pdf_page(&document, ordinal).is_err());
+        assert!(super::input::pdf_render_pixels(&document, ordinal, 72).is_err());
+    }
+    super::input::pdf_render_pixels(&document, 3, 72)?;
+    let page = super::input::pdf_page(&document, 3)?;
+    assert_eq!(super::input::pdf(&page)?.page_iter().count(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn pdf_count_uses_public_counter_above_pilot_limit_without_models() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;

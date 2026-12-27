@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::{Acquire, Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
@@ -25,7 +25,7 @@ pub struct RuntimeGraphExtractionRecordRow {
     pub normalized_output_json: serde_json::Value,
     pub glean_pass_count: i32,
     pub error_message: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]

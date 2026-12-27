@@ -185,7 +185,7 @@ pub struct SnapshotManifest {
     pub schema_version: u32,
     pub library_id: Uuid,
     pub library_slug: String,
-    pub exported_at: chrono::DateTime<chrono::Utc>,
+    pub exported_at: ironrag_contracts::Timestamp,
     pub source_version: String,
     pub include_kinds: Vec<IncludeKind>,
     pub postgres_tables: Vec<String>,

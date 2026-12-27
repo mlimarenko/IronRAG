@@ -10,8 +10,6 @@ framework's own tests exercise a registered source, and so the reference
 implementation cannot drift out of step with the adapter contract.
 """
 
-from __future__ import annotations
-
 from ...config import BaseConnectorSettings
 from ...registry import SourcePlugin
 from ...routing import PolicyOverrides
@@ -40,6 +38,6 @@ def build_echo_adapter(_settings: BaseConnectorSettings, _policies: PolicyOverri
     return EchoAdapter(dict(DEMO_PAGES))
 
 
-PLUGIN = SourcePlugin("echo", BaseConnectorSettings, build_echo_adapter)
+PLUGIN: SourcePlugin = SourcePlugin("echo", BaseConnectorSettings, build_echo_adapter)
 
 __all__ = ["DEMO_PAGES", "PLUGIN", "EchoAdapter", "EchoPage", "build_echo_adapter"]

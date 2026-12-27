@@ -4,18 +4,15 @@
 Required environment variables:
 
 * ``IRONRAG_E2E_URL`` -- host-visible IronRAG service root.
-* ``IRONRAG_UI_BOOTSTRAP_ADMIN_LOGIN`` and
+* ``IRONRAG_UI_BOOTSTRAP_ADMIN_LOGIN``, ``IRONRAG_UI_BOOTSTRAP_ADMIN_EMAIL``, and
   ``IRONRAG_UI_BOOTSTRAP_ADMIN_PASSWORD`` -- fixture admin credentials.
 * ``IRONRAG_E2E_MOCK_PROVIDER_URL`` -- Docker-internal mock provider URL.  A
   trailing ``/v1`` is added when absent.
 * ``IRONRAG_E2E_RUNTIME_FILE`` -- absolute output path.  ``.json`` writes a
   JSON environment map; every other suffix writes a dotenv file.
 
-``IRONRAG_E2E_TOKEN`` is optional.  When the server was bootstrapped through
-``IRONRAG_UI_BOOTSTRAP_ADMIN_*``, it must be that environment bootstrap's
-system API token.  On an unclaimed server the helper instead performs the
-interactive bootstrap with the mock Ollama provider and authenticates with the
-resulting session cookie.
+The helper uses a browser session: a system API token does not grant catalog
+discovery. On an unclaimed server it performs interactive bootstrap first.
 
 The helper deliberately never prints response bodies, credentials, cookies,
 or tokens.  Its runtime artifact contains a least-privilege, library-scoped
@@ -43,9 +40,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-OLLAMA_PROVIDER_ID = "00000000-0000-0000-0000-000000000104"
-OLLAMA_CHAT_MODEL_ID = "00000000-0000-0000-0000-000000000241"
-OLLAMA_EMBEDDING_MODEL_ID = "00000000-0000-0000-0000-000000000242"
+CHAT_MODEL = "qwen3:0.6b"
+EMBEDDING_MODEL = "qwen3-embedding:0.6b"
 ACCOUNT_LABEL = "youtrack-e2e-ollama-mock"
 TOKEN_LABEL = "youtrack-e2e-connector"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -53,15 +49,16 @@ MAX_RUNTIME_BYTES = 64 * 1024
 SLUG_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 BINDING_MODELS = {
-    "extract_graph": OLLAMA_CHAT_MODEL_ID,
-    "embed_chunk": OLLAMA_EMBEDDING_MODEL_ID,
-    "query_retrieve": OLLAMA_EMBEDDING_MODEL_ID,
-    "query_compile": OLLAMA_CHAT_MODEL_ID,
-    "query_answer": OLLAMA_CHAT_MODEL_ID,
+    "extract_text": CHAT_MODEL,
+    "extract_graph": CHAT_MODEL,
+    "embed_chunk": EMBEDDING_MODEL,
+    "query_compile": CHAT_MODEL,
+    "query_answer": CHAT_MODEL,
 }
 BOOTSTRAP_ONLY_KEYS = {
     "IRONRAG_UI_BOOTSTRAP_ADMIN_API_TOKEN",
     "IRONRAG_UI_BOOTSTRAP_ADMIN_LOGIN",
+    "IRONRAG_UI_BOOTSTRAP_ADMIN_EMAIL",
     "IRONRAG_UI_BOOTSTRAP_ADMIN_PASSWORD",
     "IRONRAG_CREDENTIAL_MASTER_KEY",
 }
@@ -101,8 +98,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 class Config:
     base_url: str
     admin_login: str
+    admin_email: str
     admin_password: str
-    admin_token: str | None
     mock_provider_url: str
     mock_provider_api_key: str | None
     workspace_slug: str
@@ -148,18 +145,11 @@ class Config:
         if not runtime_file.parent.is_dir():
             raise BootstrapError("IRONRAG_E2E_RUNTIME_FILE parent directory does not exist")
 
-        e2e_token = _optional_secret_env("IRONRAG_E2E_TOKEN")
-        bootstrap_token = _optional_secret_env("IRONRAG_UI_BOOTSTRAP_ADMIN_API_TOKEN")
-        if e2e_token is not None and bootstrap_token is not None and e2e_token != bootstrap_token:
-            raise BootstrapError(
-                "IRONRAG_E2E_TOKEN and IRONRAG_UI_BOOTSTRAP_ADMIN_API_TOKEN must match"
-            )
-
         return cls(
             base_url=base_url,
             admin_login=admin_login,
+            admin_email=_required_env("IRONRAG_UI_BOOTSTRAP_ADMIN_EMAIL"),
             admin_password=admin_password,
-            admin_token=e2e_token or bootstrap_token,
             mock_provider_url=_normalise_mock_provider_url(
                 _required_env("IRONRAG_E2E_MOCK_PROVIDER_URL")
             ),
@@ -194,7 +184,7 @@ class IronRagClient:
         path: str,
         payload: dict[str, Any] | None = None,
         *,
-        accepted_statuses: frozenset[int] = frozenset({200}),
+        accepted_statuses: frozenset[int] = frozenset({200, 201}),
     ) -> Any:
         data = None
         headers = {
@@ -233,7 +223,7 @@ class IronRagClient:
             return None
         try:
             return json.loads(body)
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except UnicodeDecodeError, json.JSONDecodeError:
             raise BootstrapError(f"IronRAG {method} {path} returned invalid JSON") from None
 
 
@@ -348,9 +338,7 @@ def _wait_for_bootstrap_status(client: IronRagClient, timeout_seconds: float) ->
     last_error: BootstrapError | None = None
     while time.monotonic() < deadline:
         try:
-            status = _expect_object(
-                client.request("GET", "/v1/iam/bootstrap/status"), "bootstrap status"
-            )
+            status = _expect_object(client.request("GET", "/v1/iam/bootstrap"), "bootstrap status")
             if isinstance(status.get("setupRequired"), bool):
                 return status
             raise BootstrapError("IronRAG bootstrap status omitted setupRequired")
@@ -371,6 +359,7 @@ def _authenticate_admin(
     if bootstrap_status["setupRequired"]:
         payload = {
             "login": config.admin_login,
+            "email": config.admin_email,
             "displayName": "E2E Admin",
             "password": config.admin_password,
             "aiSetup": {
@@ -380,27 +369,17 @@ def _authenticate_admin(
             },
         }
         try:
-            client.request("POST", "/v1/iam/bootstrap/setup", payload)
+            client.request("POST", "/v1/iam/bootstrap", payload)
             return
         except ApiStatusError as error:
             if error.status_code != 409:
                 raise
             # A concurrent idempotent helper may have claimed the fixture.
 
-    if config.admin_token is not None:
-        client.bearer_token = config.admin_token
-        try:
-            client.request("GET", "/v1/iam/me")
-            return
-        except ApiStatusError as error:
-            client.bearer_token = None
-            if error.status_code not in {401, 403}:
-                raise
-
     client.request(
         "POST",
-        "/v1/iam/session/login",
-        {"login": config.admin_login, "password": config.admin_password, "rememberMe": False},
+        "/v1/iam/sessions",
+        {"login": config.admin_login, "password": config.admin_password},
     )
 
 
@@ -419,13 +398,31 @@ def _library_path(workspace_id: str) -> str:
     return f"/v1/catalog/workspaces/{urllib.parse.quote(workspace_id, safe='')}/libraries"
 
 
+def _list_libraries(client: IronRagClient, workspace_id: str) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    while True:
+        page = _expect_object(
+            client.request("GET", f"{_library_path(workspace_id)}?offset={len(items)}&limit=100"),
+            "library list",
+        )
+        batch = _expect_list(page.get("items"), "library list items")
+        total = page.get("totalCount")
+        if not isinstance(total, int) or total < 0:
+            raise BootstrapError("IronRAG library list omitted totalCount")
+        items.extend(batch)
+        if len(items) >= total:
+            return items
+        if not batch:
+            raise BootstrapError("IronRAG library list pagination made no progress")
+
+
 def _get_or_create_library(
     client: IronRagClient, workspace_id: str, library_slug: str
 ) -> dict[str, Any]:
     path = _library_path(workspace_id)
 
     def find() -> dict[str, Any] | None:
-        libraries = _expect_list(client.request("GET", path), "library list")
+        libraries = _list_libraries(client, workspace_id)
         matches = [library for library in libraries if library.get("slug") == library_slug]
         if len(matches) > 1:
             raise BootstrapError("IronRAG returned duplicate fixture library slugs")
@@ -477,14 +474,14 @@ def _list_accounts(
 
 
 def _get_or_create_account(
-    client: IronRagClient, config: Config, workspace_id: str, library_id: str
+    client: IronRagClient, config: Config, workspace_id: str, library_id: str, provider_id: str
 ) -> dict[str, Any]:
     def find() -> dict[str, Any] | None:
         matches = [
             account
             for account in _list_accounts(client, workspace_id, library_id)
             if account.get("label") == ACCOUNT_LABEL
-            and account.get("providerCatalogId") == OLLAMA_PROVIDER_ID
+            and account.get("providerCatalogId") == provider_id
         ]
         if len(matches) > 1:
             raise BootstrapError("IronRAG returned duplicate fixture AI accounts")
@@ -501,7 +498,7 @@ def _get_or_create_account(
                         "scopeKind": "library",
                         "workspaceId": workspace_id,
                         "libraryId": library_id,
-                        "providerCatalogId": OLLAMA_PROVIDER_ID,
+                        "providerCatalogId": provider_id,
                         "label": ACCOUNT_LABEL,
                         "apiKey": config.mock_provider_api_key,
                         "baseUrl": config.mock_provider_url,
@@ -519,6 +516,14 @@ def _get_or_create_account(
                 ) from None
 
     account_id = _expect_string(account, "id", "AI account")
+    available = _expect_list(
+        client.request(
+            "GET", f"/v1/ai/accounts/{urllib.parse.quote(account_id, safe='')}/available-models"
+        ),
+        "available models",
+    )
+    if not {CHAT_MODEL, EMBEDDING_MODEL}.issubset({model.get("modelName") for model in available}):
+        raise BootstrapError("mock provider did not advertise all required fixture models")
     if (
         account.get("baseUrl", "").rstrip("/") != config.mock_provider_url.rstrip("/")
         or account.get("credentialState") != "active"
@@ -526,13 +531,14 @@ def _get_or_create_account(
     ):
         account = _expect_object(
             client.request(
-                "PUT",
+                "PATCH",
                 f"/v1/ai/accounts/{urllib.parse.quote(account_id, safe='')}",
                 {
                     "label": ACCOUNT_LABEL,
                     "apiKey": config.mock_provider_api_key,
                     "baseUrl": config.mock_provider_url,
                     "credentialState": "active",
+                    "expectedUpdatedAt": account["updatedAt"],
                 },
             ),
             "AI account update",
@@ -541,32 +547,42 @@ def _get_or_create_account(
     return account
 
 
-def _verify_models(
-    client: IronRagClient, workspace_id: str, library_id: str, account_id: str
-) -> None:
-    query = urllib.parse.urlencode(
-        {
-            "providerCatalogId": OLLAMA_PROVIDER_ID,
-            "workspaceId": workspace_id,
-            "libraryId": library_id,
-            "accountId": account_id,
-        }
-    )
-    models = _expect_list(client.request("GET", f"/v1/ai/models?{query}"), "AI model list")
-    by_id = {model.get("id"): model for model in models if isinstance(model.get("id"), str)}
-    expectations = {
-        OLLAMA_CHAT_MODEL_ID: {"extract_graph", "query_compile", "query_answer"},
-        OLLAMA_EMBEDDING_MODEL_ID: {"embed_chunk", "query_retrieve"},
-    }
-    for model_id, required_purposes in expectations.items():
-        model = by_id.get(model_id)
-        if model is None:
-            raise BootstrapError("IronRAG v0.5.9 Ollama fixture model is missing")
-        allowed = model.get("allowedBindingPurposes")
-        if not isinstance(allowed, list) or not required_purposes.issubset(set(allowed)):
-            raise BootstrapError("IronRAG v0.5.9 Ollama fixture model purposes are incompatible")
-        if model.get("availabilityState") != "available":
-            raise BootstrapError("mock provider did not advertise all required fixture models")
+def _fixture_models(client: IronRagClient, provider_id: str) -> dict[str, str]:
+    models = _expect_list(client.request("GET", "/v1/ai/models"), "AI model list")
+    result = {}
+    for name in {CHAT_MODEL, EMBEDDING_MODEL}:
+        purposes = sorted(purpose for purpose, model in BINDING_MODELS.items() if model == name)
+        matches = [
+            model
+            for model in models
+            if model.get("providerCatalogId") == provider_id and model.get("modelName") == name
+        ]
+        if len(matches) > 1:
+            raise BootstrapError("IronRAG returned duplicate fixture models")
+        if matches:
+            model = matches[0]
+            if not set(purposes).issubset(set(model.get("allowedBindingPurposes", []))):
+                raise BootstrapError("IronRAG fixture model purposes are incompatible")
+        else:
+            model = _expect_object(
+                client.request(
+                    "POST",
+                    "/v1/ai/models",
+                    {
+                        "providerCatalogId": provider_id,
+                        "modelName": name,
+                        "lifecycleState": "active",
+                        "allowedBindingPurposes": purposes,
+                        "contextWindow": None,
+                        "maxOutputTokens": None,
+                        "metadataJson": {},
+                        "pricing": None,
+                    },
+                ),
+                "AI model create",
+            )
+        result[name] = _expect_string(model, "id", "AI model")
+    return result
 
 
 def _list_bindings(
@@ -610,11 +626,14 @@ def _binding_update_payload(model_id: str, account_id: str) -> dict[str, Any]:
 
 
 def _ensure_bindings(
-    client: IronRagClient, workspace_id: str, library_id: str, account_id: str
+    client: IronRagClient,
+    workspace_id: str,
+    library_id: str,
+    account_id: str,
+    models: dict[str, str],
 ) -> None:
-    # Creating either vector purpose creates/updates its exact-scope counterpart
-    # in v0.5.9.  Re-listing on every iteration keeps this idempotent.
-    for purpose, model_id in BINDING_MODELS.items():
+    for purpose, model_name in BINDING_MODELS.items():
+        model_id = models[model_name]
         matches = [
             binding
             for binding in _list_bindings(client, workspace_id, library_id)
@@ -651,7 +670,7 @@ def _ensure_bindings(
             or binding.get("bindingState") != "active"
         ):
             client.request(
-                "PUT",
+                "PATCH",
                 f"/v1/ai/bindings/{urllib.parse.quote(binding_id, safe='')}",
                 _binding_update_payload(model_id, account_id),
             )
@@ -660,7 +679,8 @@ def _ensure_bindings(
         binding.get("bindingPurpose"): binding
         for binding in _list_bindings(client, workspace_id, library_id)
     }
-    for purpose, model_id in BINDING_MODELS.items():
+    for purpose, model_name in BINDING_MODELS.items():
+        model_id = models[model_name]
         final_binding = final.get(purpose)
         if (
             final_binding is None
@@ -672,9 +692,7 @@ def _ensure_bindings(
 
 
 def _verify_ingestion_ready(client: IronRagClient, workspace_id: str, library_id: str) -> None:
-    libraries = _expect_list(
-        client.request("GET", _library_path(workspace_id)), "library readiness list"
-    )
+    libraries = _list_libraries(client, workspace_id)
     library = next((item for item in libraries if item.get("id") == library_id), None)
     readiness = library.get("ingestionReadiness") if library is not None else None
     if not isinstance(readiness, dict) or readiness.get("ready") is not True:
@@ -762,9 +780,7 @@ def _runtime_token_is_reusable(
         me = _expect_object(probe.request("GET", "/v1/iam/me"), "runtime token identity")
         if not _has_exact_runtime_scope(me, library_id):
             return None
-        libraries = _expect_list(
-            probe.request("GET", _library_path(workspace_id)), "runtime token probe"
-        )
+        libraries = _list_libraries(probe, workspace_id)
     except BootstrapError:
         return None
     return token if any(library.get("id") == library_id for library in libraries) else None
@@ -887,10 +903,15 @@ def bootstrap(config: Config) -> None:
     library = _get_or_create_library(client, workspace_id, config.library_slug)
     library_id = _expect_string(library, "id", "library")
 
-    account = _get_or_create_account(client, config, workspace_id, library_id)
+    providers = _expect_list(client.request("GET", "/v1/ai/providers"), "provider list")
+    providers = [provider for provider in providers if provider.get("providerKind") == "ollama"]
+    if len(providers) != 1:
+        raise BootstrapError("IronRAG must have exactly one Ollama provider")
+    provider_id = _expect_string(providers[0], "id", "provider")
+    account = _get_or_create_account(client, config, workspace_id, library_id, provider_id)
     account_id = _expect_string(account, "id", "AI account")
-    _verify_models(client, workspace_id, library_id, account_id)
-    _ensure_bindings(client, workspace_id, library_id, account_id)
+    models = _fixture_models(client, provider_id)
+    _ensure_bindings(client, workspace_id, library_id, account_id, models)
     _verify_ingestion_ready(client, workspace_id, library_id)
 
     token = _runtime_token_is_reusable(existing_runtime, config, workspace_id, library_id)

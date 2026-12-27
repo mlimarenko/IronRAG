@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
-use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
+use ironrag_contracts::Timestamp;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use crate::{
@@ -334,7 +334,7 @@ fn graph_evidence_record(
         literal_spans: support.literal_spans,
         confidence,
         evidence_kind: support.evidence_kind,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     }
 }
 
@@ -409,7 +409,7 @@ fn graph_evidence_record_to_new_evidence(
         evidence_state: "active".to_string(),
         freshness_generation,
         created_at: Some(record.created_at),
-        updated_at: Some(Utc::now()),
+        updated_at: Some(Timestamp::now()),
     }
 }
 

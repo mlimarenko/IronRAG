@@ -18,7 +18,7 @@ use axum::{
     extract::FromRequestParts,
     http::{HeaderValue, Request, header::COOKIE},
 };
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use ironrag_contracts::assistant::semantic_verification::{
     SEMANTIC_VERIFICATION_PROTOCOL_VERSION, SemanticEvidenceScope, SemanticVerificationOutcome,
 };
@@ -123,8 +123,8 @@ struct Admission {
     build_receipt_sha256: String,
     independent_reviewer: String,
     fresh_grant_reference: String,
-    not_before: DateTime<Utc>,
-    hard_stop_at: DateTime<Utc>,
+    not_before: Timestamp,
+    hard_stop_at: Timestamp,
     max_physical_calls: usize,
     binding_id: Uuid,
     account_id: Uuid,
@@ -264,12 +264,13 @@ fn explicit_paths(
 }
 
 fn admission_window(admission: &Admission) -> Result<()> {
-    admission_window_at(admission, Utc::now())
+    admission_window_at(admission, Timestamp::now())
 }
 
-fn admission_window_at(admission: &Admission, now: DateTime<Utc>) -> Result<()> {
+fn admission_window_at(admission: &Admission, now: Timestamp) -> Result<()> {
     ensure!(
-        now >= admission.not_before && now + chrono::Duration::seconds(12) < admission.hard_stop_at,
+        now >= admission.not_before
+            && now + time::SignedDuration::seconds(12) < admission.hard_stop_at,
         "fresh admission window cannot cover another bounded operation"
     );
     Ok(())
@@ -1081,12 +1082,12 @@ fn controlled_semantic_identity_cannot_reopen_by_annotation_or_subset_change() {
 fn controlled_semantic_window_stops_before_the_provider_deadline() {
     let root = tempfile::tempdir().unwrap();
     let (_, _, mut admission) = offline_inputs(root.path());
-    let now: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+    let now: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
     admission.not_before = now;
-    admission.hard_stop_at = now + chrono::Duration::seconds(13);
+    admission.hard_stop_at = now + time::SignedDuration::seconds(13);
     assert!(admission_window_at(&admission, now).is_ok());
-    assert!(admission_window_at(&admission, now - chrono::Duration::seconds(1)).is_err());
-    assert!(admission_window_at(&admission, now + chrono::Duration::seconds(1)).is_err());
+    assert!(admission_window_at(&admission, now - time::SignedDuration::seconds(1)).is_err());
+    assert!(admission_window_at(&admission, now + time::SignedDuration::seconds(1)).is_err());
 }
 
 #[test]
@@ -1165,8 +1166,8 @@ fn offline_inputs(root: &Path) -> (Manifest, Vec<u8>, Admission) {
         "runnerSha256":hash(include_bytes!("controlled_semantic.rs")),"binarySha256":"not executed",
         "buildReceiptFile":build_receipt_path,"buildReceiptSha256":hash(&build_receipt),
         "independentReviewer":"offline fixture","freshGrantReference":"not a grant",
-        "notBefore":Utc::now() - chrono::Duration::seconds(30),
-        "hardStopAt":Utc::now() + chrono::Duration::minutes(5),"maxPhysicalCalls":1,
+        "notBefore":Timestamp::now() - time::SignedDuration::seconds(30),
+        "hardStopAt":Timestamp::now() + time::SignedDuration::minutes(5),"maxPhysicalCalls":1,
         "bindingId":id,"accountId":id,"providerCatalogId":id,"modelCatalogId":id,
         "providerKind":"not executed","modelName":"not executed","gatewayBaseUrl":"not executed"}))
         .unwrap();

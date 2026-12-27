@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::{FromRow, PgConnection, PgPool};
@@ -13,7 +13,7 @@ pub struct IngestStageEventRow {
     pub ordinal: i32,
     pub message: Option<String>,
     pub details_json: Value,
-    pub recorded_at: DateTime<Utc>,
+    pub recorded_at: Timestamp,
     pub provider_kind: Option<String>,
     pub model_name: Option<String>,
     pub prompt_tokens: Option<i32>,
@@ -23,7 +23,7 @@ pub struct IngestStageEventRow {
     pub estimated_cost: Option<Decimal>,
     pub currency_code: Option<String>,
     pub elapsed_ms: Option<i64>,
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,7 +34,7 @@ pub struct NewIngestStageEvent {
     pub ordinal: i32,
     pub message: Option<String>,
     pub details_json: Value,
-    pub recorded_at: Option<DateTime<Utc>>,
+    pub recorded_at: Option<Timestamp>,
     pub provider_kind: Option<String>,
     pub model_name: Option<String>,
     pub prompt_tokens: Option<i32>,
@@ -165,7 +165,7 @@ pub async fn append_ingest_stage_event_and_update_attempt(
     postgres: &PgPool,
     input: &NewIngestStageEvent,
     current_stage: &str,
-    heartbeat_at: DateTime<Utc>,
+    heartbeat_at: Timestamp,
     failure_message: Option<&str>,
     progress_percent: i32,
 ) -> Result<

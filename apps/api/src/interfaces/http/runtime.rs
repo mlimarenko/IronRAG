@@ -52,8 +52,8 @@ pub struct RuntimeExecutionResponse {
     failure_code: Option<String>,
     failure_summary: Option<String>,
     policy_summary: RuntimePolicySummary,
-    accepted_at: chrono::DateTime<chrono::Utc>,
-    completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    accepted_at: ironrag_contracts::Timestamp,
+    completed_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -65,8 +65,8 @@ pub struct RuntimeStageRecordResponse {
     attempt_no: i32,
     stage_state: crate::domains::agent_runtime::RuntimeStageState,
     deterministic: bool,
-    started_at: chrono::DateTime<chrono::Utc>,
-    completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    started_at: ironrag_contracts::Timestamp,
+    completed_at: Option<ironrag_contracts::Timestamp>,
     failure_code: Option<String>,
     input_summary: serde_json::Value,
     output_summary: serde_json::Value,
@@ -84,7 +84,7 @@ pub struct RuntimeActionRecordResponse {
     tool_name: Option<String>,
     usage: Option<serde_json::Value>,
     summary: serde_json::Value,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -97,7 +97,7 @@ pub struct RuntimePolicyDecisionResponse {
     decision_kind: crate::domains::agent_runtime::RuntimeDecisionKind,
     reason_code: String,
     reason_summary: String,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -293,7 +293,7 @@ fn map_runtime_trace_response(trace: RuntimeExecutionTraceView) -> RuntimeExecut
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+
     use uuid::Uuid;
 
     use super::map_runtime_execution_response;
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn public_runtime_view_ignores_legacy_persisted_graph_diagnostic() {
         let private_diagnostic = "http-runtime-view-sentinel-secret";
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let execution = RuntimeExecution {
             id: Uuid::now_v7(),
             owner_kind: RuntimeExecutionOwnerKind::GraphExtractionAttempt,

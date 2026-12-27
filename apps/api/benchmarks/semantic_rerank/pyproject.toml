@@ -1,11 +1,12 @@
 [project]
 name = "ironrag-semantic-rerank-benchmark"
 version = "0.1.0"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.15,<3.16"
 dependencies = [
     "flagembedding==1.4.2",
-    "torch==2.15.0+cpu",
-    "transformers==5.27.0",
+    "numpy==2.5.5",
+    "torch==2.16.0+cpu",
+    "transformers==5.27.1",
 ]
 
 [tool.uv.sources]

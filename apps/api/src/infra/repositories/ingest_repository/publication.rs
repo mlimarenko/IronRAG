@@ -1,11 +1,11 @@
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
     domains::{
-        ingest::{is_retry_budget_exhausted, retry_backoff_with_deferral},
+        ingest::{is_retry_budget_exhausted, retry_available_at},
         ops::OpsFailureDisposition,
         webhook::{WebhookEvent, revision_ready_event_id},
     },
@@ -163,9 +163,9 @@ pub struct PublishContentIngestSuccess {
     pub embedding_profile_key: Option<String>,
     pub text_state: String,
     pub graph_state: String,
-    pub text_readable_at: Option<DateTime<Utc>>,
-    pub graph_ready_at: Option<DateTime<Utc>>,
-    pub completed_at: DateTime<Utc>,
+    pub text_readable_at: Option<Timestamp>,
+    pub graph_ready_at: Option<Timestamp>,
+    pub completed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,9 +225,9 @@ pub struct FailContentIngestAttempt {
     /// Operational provider cooldown (a 429 `Retry-After` or rate-limit/quota
     /// cooldown). When set, the failed attempt is requeued after the deferral
     /// without consuming the attempt budget.
-    pub operational_defer: Option<chrono::Duration>,
+    pub operational_defer: Option<time::SignedDuration>,
     pub delete_vectors: bool,
-    pub failed_at: DateTime<Utc>,
+    pub failed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,8 +251,8 @@ pub struct PublishGraphRefreshSuccess {
     pub revision_id: Uuid,
     pub attempt_id: Uuid,
     pub graph_state: String,
-    pub graph_ready_at: Option<DateTime<Utc>>,
-    pub completed_at: DateTime<Utc>,
+    pub graph_ready_at: Option<Timestamp>,
+    pub completed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

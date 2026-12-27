@@ -1,7 +1,7 @@
 use std::future::Future;
 
-use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
+use ironrag_contracts::Timestamp;
 use ironrag_contracts::documents::RevisionAdmissionIdentity;
 use sha2::{Digest, Sha256};
 use sqlx::{Executor, FromRow, PgPool, Postgres};
@@ -542,8 +542,8 @@ pub struct ContentDocumentListRow {
     pub external_key: String,
     pub projection_file_name: Option<String>,
     pub document_state: String,
-    pub created_at: DateTime<Utc>,
-    pub deleted_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub deleted_at: Option<Timestamp>,
 
     // head pointers — may be absent while the document is still in flight
     pub active_revision_id: Option<Uuid>,
@@ -570,7 +570,7 @@ pub struct ContentDocumentListRow {
     pub mutation_id: Option<Uuid>,
     pub mutation_state: Option<String>,
     pub mutation_failure_code: Option<String>,
-    pub mutation_requested_at: Option<DateTime<Utc>>,
+    pub mutation_requested_at: Option<Timestamp>,
 
     // latest ingest job (only one per mutation)
     pub job_id: Option<Uuid>,
@@ -579,16 +579,16 @@ pub struct ContentDocumentListRow {
     /// ingest, the same distinction the SQL CASE makes.
     pub job_kind: Option<String>,
     pub job_queue_state: Option<String>,
-    pub job_queued_at: Option<DateTime<Utc>>,
-    pub job_completed_at: Option<DateTime<Utc>>,
+    pub job_queued_at: Option<Timestamp>,
+    pub job_completed_at: Option<Timestamp>,
 
     // latest attempt on that job
     pub attempt_current_stage: Option<String>,
-    pub attempt_started_at: Option<DateTime<Utc>>,
-    pub attempt_finished_at: Option<DateTime<Utc>>,
+    pub attempt_started_at: Option<Timestamp>,
+    pub attempt_finished_at: Option<Timestamp>,
     pub attempt_failure_code: Option<String>,
     pub attempt_retryable: Option<bool>,
-    pub attempt_heartbeat_at: Option<DateTime<Utc>>,
+    pub attempt_heartbeat_at: Option<Timestamp>,
     pub attempt_failure_message: Option<String>,
     pub attempt_progress_percent: Option<i32>,
 
@@ -598,7 +598,7 @@ pub struct ContentDocumentListRow {
     // `processingFinishedAt`.
     /// `coalesce(latest ingest_job.completed_at, latest attempt.finished_at)`.
     /// `NULL` while no attempt has finished.
-    pub finished_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<Timestamp>,
     /// Worker-holding duration in milliseconds. Mirrors the frontend
     /// `getDocumentProcessingDurationMs`: for a document whose worker is still
     /// holding the job (`processing` / `queued`) the elapsed time is measured
@@ -696,11 +696,11 @@ pub struct DocumentListFilters {
     pub file_name: FilterValues<String>,
     pub file_type: FilterValues<String>,
     pub file_size: FilterValues<i64>,
-    pub uploaded_at: FilterValues<DateTime<Utc>>,
+    pub uploaded_at: FilterValues<Timestamp>,
     pub status: FilterValues<String>,
     pub cost: FilterValues<rust_decimal::Decimal>,
     pub pipeline_time: FilterValues<i64>,
-    pub finished_at: FilterValues<DateTime<Utc>>,
+    pub finished_at: FilterValues<Timestamp>,
     /// Readable-content predicate, not a grid column: `Some(true)` keeps only
     /// documents with a current readable revision (the same canonical
     /// `content_current_revision` identity the status CASE reads),
@@ -721,18 +721,18 @@ pub struct DocumentListSearchRanges {
     /// `pipeline_time_ms` — the same projection the Time column displays.
     pub pipeline_time: Option<(i64, i64)>,
     /// Matches the upload instant OR the displayed finish instant.
-    pub date: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    pub date: Option<(Timestamp, Timestamp)>,
 }
 
 #[derive(Debug, Clone)]
 pub struct DocumentListPageCursor {
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub document_id: Uuid,
     pub text_value: Option<String>,
     pub number_value: Option<i64>,
     /// Primary timestamp value for the `finished_at` sort — carried
     /// separately from `created_at`, which is only the tie-breaker.
-    pub finished_value: Option<DateTime<Utc>>,
+    pub finished_value: Option<Timestamp>,
     pub value_is_null: bool,
 }
 
@@ -764,7 +764,7 @@ pub struct DocumentListPageQuery<'a> {
     pub search_ranges: &'a DocumentListSearchRanges,
     /// Snapshot instant captured once for the whole cursor chain so sorting a
     /// worker-holding duration is deterministic across pages.
-    pub snapshot_at: DateTime<Utc>,
+    pub snapshot_at: Timestamp,
     pub sort: DocumentListSortColumn,
     pub sort_desc: bool,
     pub status_filter: &'a [String],
@@ -787,7 +787,7 @@ pub struct DocumentListCountQuery<'a> {
     pub status_filter: &'a [String],
     /// The resolved id filter (deep link / indexing invariant) the page uses.
     pub id_filter: Option<&'a [Uuid]>,
-    pub snapshot_at: DateTime<Utc>,
+    pub snapshot_at: Timestamp,
 }
 
 /// Library-scoped request for one page of distinct facet values.
@@ -813,7 +813,7 @@ pub struct DocumentListFacetQuery<'a> {
     /// The list page's status pill. It is not the grid column's own filter, so
     /// it stays applied even when the facet self-excludes `filters.status`.
     pub status_filter: &'a [String],
-    pub snapshot_at: DateTime<Utc>,
+    pub snapshot_at: Timestamp,
     pub cursor: Option<&'a DocumentFacetCursorValue>,
     pub limit: u32,
     pub id_filter: Option<&'a [Uuid]>,
@@ -826,7 +826,7 @@ pub struct DocumentListFacetQuery<'a> {
 pub enum DocumentFacetCursorValue {
     Text(String),
     Number(i64),
-    Timestamp(DateTime<Utc>),
+    Timestamp(Timestamp),
     Decimal(rust_decimal::Decimal),
     Null,
 }
@@ -837,7 +837,7 @@ pub enum DocumentFacetCursorValue {
 pub struct DocumentFacetRow {
     pub value_text: Option<String>,
     pub value_number: Option<i64>,
-    pub value_timestamp: Option<DateTime<Utc>>,
+    pub value_timestamp: Option<Timestamp>,
     pub value_decimal: Option<rust_decimal::Decimal>,
     pub facet_count: i64,
 }
@@ -2202,7 +2202,7 @@ where
             search_ranges: &empty_ranges,
             status_filter: &[],
             id_filter: None,
-            snapshot_at: Utc::now(),
+            snapshot_at: Timestamp::now(),
         },
     )
     .await?;
@@ -2601,7 +2601,7 @@ pub struct LibraryDashboardSnapshot {
     /// waiting. Feeds the ops coverage notice's stalled-queue check so it cannot
     /// be combined with counts observed at a different instant. Library-level,
     /// like `graph_snapshot`.
-    pub oldest_available_queued_job_at: Option<DateTime<Utc>>,
+    pub oldest_available_queued_job_at: Option<Timestamp>,
 }
 
 /// Only whole-library summaries need topology counts. Document inventories
@@ -2680,7 +2680,7 @@ async fn load_query_library_context_metrics_inner(
         &mut *transaction,
         library_id,
         None,
-        Utc::now(),
+        Timestamp::now(),
         after_status_read,
     )
     .await?;
@@ -2729,7 +2729,7 @@ async fn read_dashboard_metrics_snapshot(
     transaction: &mut sqlx::PgConnection,
     library_id: Uuid,
     document_ids: Option<&[Uuid]>,
-    snapshot_at: DateTime<Utc>,
+    snapshot_at: Timestamp,
     after_status_read: impl Future<Output = ()>,
 ) -> Result<DashboardMetricsSnapshot, sqlx::Error> {
     let empty_filters = DocumentListFilters::default();
@@ -2813,7 +2813,7 @@ async fn read_dashboard_metrics_snapshot(
             graph_ready,
             graph_sparse,
             readable,
-            recomputed_at: chrono::Utc::now(),
+            recomputed_at: Timestamp::now(),
         },
         graph_snapshot: snapshot_row,
     })
@@ -2829,7 +2829,7 @@ async fn read_dashboard_snapshot(
         &mut *transaction,
         library_id,
         document_ids,
-        Utc::now(),
+        Timestamp::now(),
         after_status_read,
     )
     .await?;

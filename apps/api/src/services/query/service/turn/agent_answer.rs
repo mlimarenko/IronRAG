@@ -27,7 +27,7 @@ pub(super) async fn execute_agent_answer_stages(
     if let Err(failure) = begin_agent_answer_stage(&mut input).await {
         return *failure;
     }
-    let answer_started = Utc::now();
+    let answer_started = Timestamp::now();
     match run_mcp_tool_agent_turn(agent_turn_input(&input)).await {
         Ok(agent_result) => {
             Box::pin(complete_agent_answer_stage(&mut input, agent_result, answer_started)).await
@@ -90,7 +90,7 @@ async fn begin_agent_answer_stage(
 async fn complete_agent_answer_stage(
     input: &mut AgentAnswerStageInput<'_>,
     mut agent_result: AgentTurnResult,
-    answer_started: chrono::DateTime<Utc>,
+    answer_started: ironrag_contracts::Timestamp,
 ) -> RuntimeTerminalOutcome<QueryAnswerTaskSuccess, QueryAnswerTaskFailure> {
     record_query_runtime_stage(
         input.state.agent_runtime.executor(),
@@ -144,7 +144,7 @@ async fn run_agent_evidence_verification(
     input: &mut AgentAnswerStageInput<'_>,
     agent_result: &mut AgentTurnResult,
 ) -> AgentVerificationStageResult {
-    let verify_started = Utc::now();
+    let verify_started = Timestamp::now();
     let result = match Box::pin(verify_agent_evidence(input, agent_result)).await {
         Ok(()) => Box::pin(super::agent_semantic::finalize_selected_agent_answer(
             input.state,
@@ -304,7 +304,7 @@ async fn persist_agent_result_body(
     input: &mut AgentAnswerStageInput<'_>,
     agent_result: AgentTurnResult,
 ) -> RuntimeTerminalOutcome<QueryAnswerTaskSuccess, QueryAnswerTaskFailure> {
-    let persist_started = Utc::now();
+    let persist_started = Timestamp::now();
     if let Err(error) = super::agent_grounding::persist_admitted_search_chunks(
         input.state,
         input.auth,
@@ -412,7 +412,7 @@ fn agent_debug_snapshot(
         iterations: agent_result.debug_iterations.clone(),
         total_iterations: agent_result.debug_iterations.len(),
         final_answer: final_answer.map(str::to_owned),
-        captured_at: Utc::now(),
+        captured_at: Timestamp::now(),
         query_ir: None,
         agent_loop: agent_result.agent_loop.clone(),
         spans: Vec::new(),
@@ -426,7 +426,7 @@ mod snapshot_tests;
 async fn fail_agent_answer_stage(
     input: &mut AgentAnswerStageInput<'_>,
     agent_failure: AgentTurnFailure,
-    answer_started: chrono::DateTime<Utc>,
+    answer_started: ironrag_contracts::Timestamp,
 ) -> RuntimeTerminalOutcome<QueryAnswerTaskSuccess, QueryAnswerTaskFailure> {
     persist_failed_agent_debug_snapshot(
         input.state,

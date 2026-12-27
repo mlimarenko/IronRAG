@@ -90,8 +90,8 @@ pub(super) struct OptionalSourceContextFailure<'a> {
 /// Inputs for `append_fallback_structured_source_context`.
 pub(super) struct FallbackStructuredSourceContextInput {
     pub(super) expansion_requested: bool,
-    pub(super) slice_temporal_start: Option<chrono::DateTime<chrono::Utc>>,
-    pub(super) slice_temporal_end: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) slice_temporal_start: Option<ironrag_contracts::Timestamp>,
+    pub(super) slice_temporal_end: Option<ironrag_contracts::Timestamp>,
 }
 
 pub(super) fn prepare_source_context_candidates(
@@ -446,8 +446,8 @@ pub(super) struct OptionalSourceContextRequest<'a> {
     pub(super) fallback_structured_candidate_expansion_requested: bool,
     pub(super) promote_source_profiles: bool,
     pub(super) inventory_profile_companions: Vec<StructuredSourceCompanion>,
-    pub(super) slice_temporal_start: Option<chrono::DateTime<chrono::Utc>>,
-    pub(super) slice_temporal_end: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) slice_temporal_start: Option<ironrag_contracts::Timestamp>,
+    pub(super) slice_temporal_end: Option<ironrag_contracts::Timestamp>,
 }
 
 pub(super) async fn append_optional_source_context(

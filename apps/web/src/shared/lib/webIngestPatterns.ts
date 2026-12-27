@@ -13,7 +13,7 @@ export function formatWebIngestPattern(pattern: WebIngestPattern) {
   return `${pattern.kind}:${pattern.value}`
 }
 
-export function formatWebIngestPatterns(patterns: WebIngestPattern[]) {
+function formatWebIngestPatterns(patterns: WebIngestPattern[]) {
   return patterns.map(formatWebIngestPattern).join('\n')
 }
 

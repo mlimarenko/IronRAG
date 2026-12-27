@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -21,9 +21,9 @@ pub(super) struct PendingChunkInsert {
     /// only; None for non-temporal sources). Computed through the shared
     /// `record_jsonl::extract_chunk_temporal_bounds` helper at construction
     /// time so a single source feeds downstream persistence writers.
-    pub(super) occurred_at: Option<DateTime<Utc>>,
+    pub(super) occurred_at: Option<Timestamp>,
     /// Latest record timestamp aggregated into this chunk. Equals
     /// `occurred_at` for single-record chunks; None when `occurred_at` is
     /// None.
-    pub(super) occurred_until: Option<DateTime<Utc>>,
+    pub(super) occurred_until: Option<Timestamp>,
 }

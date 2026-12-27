@@ -115,8 +115,8 @@ fn parse_audit_sort(
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AuditCreatedAtRangeInput {
-    pub min: chrono::DateTime<chrono::Utc>,
-    pub max: chrono::DateTime<chrono::Utc>,
+    pub min: ironrag_contracts::Timestamp,
+    pub max: ironrag_contracts::Timestamp,
 }
 
 /// One canonical hint contract for global and column-local facet searches.
@@ -275,9 +275,9 @@ fn decode_audit_event_cursor(
     let value = match decoded.value {
         None => None,
         Some(raw) if sort.key.is_time() => {
-            let timestamp = chrono::DateTime::parse_from_rfc3339(&raw)
-                .map_err(|_| ApiError::BadRequest("invalid cursor timestamp".to_string()))?
-                .with_timezone(&chrono::Utc);
+            let timestamp = raw
+                .parse::<ironrag_contracts::Timestamp>()
+                .map_err(|_| ApiError::BadRequest("invalid cursor timestamp".to_string()))?;
             Some(audit_repository::AuditCursorValue::Time(timestamp))
         }
         Some(raw) => Some(audit_repository::AuditCursorValue::Text(raw)),
@@ -363,7 +363,7 @@ pub struct AuditEventResponse {
     pub result_kind: String,
     pub request_id: Option<String>,
     pub trace_id: Option<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
     pub redacted_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub internal_message: Option<String>,

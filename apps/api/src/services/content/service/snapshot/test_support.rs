@@ -8,7 +8,7 @@ pub(super) fn manifest_with_sections(
         schema_version: SNAPSHOT_SCHEMA_VERSION,
         library_id: Uuid::now_v7(),
         library_slug: "sample-library".to_string(),
-        exported_at: chrono::Utc::now(),
+        exported_at: ironrag_contracts::Timestamp::now(),
         source_version: "0.0.0-test".to_string(),
         include_kinds: if has_blobs {
             vec![IncludeKind::LibraryData, IncludeKind::Blobs]

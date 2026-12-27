@@ -527,7 +527,7 @@ mod tests {
     use crate::services::graph::extract::{
         GraphEntityCandidate, GraphExtractionCandidateSet, GraphRelationCandidate,
     };
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
 
     fn sample_document(library_id: Uuid, document_id: Uuid) -> DocumentRow {
         DocumentRow {
@@ -543,8 +543,8 @@ mod tests {
             mutation_kind: None,
             mutation_status: None,
             deleted_at: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 
@@ -557,7 +557,7 @@ mod tests {
             content: content.to_string(),
             token_count: Some(12),
             metadata_json: serde_json::json!({}),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 

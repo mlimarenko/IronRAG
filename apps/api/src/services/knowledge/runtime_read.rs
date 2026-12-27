@@ -492,7 +492,6 @@ async fn load_graph_projection_from_postgres(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
 
     use super::*;
 
@@ -526,8 +525,8 @@ mod tests {
             provenance_coverage_percent: None,
             last_built_at: None,
             last_error_message: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
+            updated_at: ironrag_contracts::Timestamp::now(),
         }
     }
 

@@ -1,4 +1,3 @@
-use chrono::Utc;
 use ironrag_contracts::assistant::semantic_verification::{
     SEMANTIC_VERIFICATION_PROTOCOL_VERSION, SemanticAnswerUnit, SemanticAssessment,
     SemanticByteSpan, SemanticClaimSupport, SemanticCompleteness, SemanticEvidenceLink,
@@ -22,7 +21,7 @@ fn execution_id() -> Uuid {
 }
 
 fn base_detail() -> AssistantExecutionDetail {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     AssistantExecutionDetail {
         context_bundle_id: Uuid::from_u128(2),
         execution: AssistantExecution {

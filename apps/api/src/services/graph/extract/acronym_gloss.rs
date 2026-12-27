@@ -38,7 +38,8 @@ const MAX_ALIASES_PER_LABEL: usize = 4;
 /// `label` is not multi-word or the chunk carries no parenthetical gloss for it.
 #[must_use]
 pub(crate) fn detect_acronym_aliases_for_label(chunk_text: &str, label: &str) -> Vec<String> {
-    let Some(label_initials) = phrase_initials(&word_tokens(label)) else {
+    let tokens = word_tokens(label).collect::<Vec<_>>();
+    let Some(label_initials) = phrase_initials(&tokens) else {
         return Vec::new();
     };
     // A meaningful acronym abbreviates at least two words.
@@ -47,7 +48,12 @@ pub(crate) fn detect_acronym_aliases_for_label(chunk_text: &str, label: &str) ->
     }
 
     let mut aliases: BTreeSet<String> = BTreeSet::new();
-    collect_parenthetical_gloss_aliases(chunk_text, label, &label_initials, &mut aliases);
+    for (preceding, short) in parenthetical_glosses(chunk_text, &label_initials) {
+        let tail = trailing_words(preceding, tokens.len());
+        if phrase_eq_ignore_case(&tail, &tokens) {
+            aliases.insert(short.to_owned());
+        }
+    }
 
     aliases.into_iter().take(MAX_ALIASES_PER_LABEL).collect()
 }
@@ -86,15 +92,29 @@ pub(crate) fn detect_fullform_aliases_for_short_label(
     let short_upper = short.to_uppercase();
 
     let mut aliases: BTreeSet<String> = BTreeSet::new();
-    collect_parenthetical_fullform_aliases(chunk_text, &short_upper, &mut aliases);
+    let short_len = short_upper.chars().count();
+    for (preceding, _) in parenthetical_glosses(chunk_text, &short_upper) {
+        let tail = trailing_words(preceding, short_len);
+        if tail.len() == short_len
+            && phrase_initials(&tail).as_deref() == Some(short_upper.as_str())
+        {
+            aliases.insert(tail.join(" "));
+        }
+    }
     aliases.into_iter().take(MAX_ALIASES_PER_LABEL).collect()
 }
 
 /// Splits `text` into maximal runs of alphanumeric characters. Punctuation and
 /// whitespace are separators, so `"<phrase> (AS)."` yields the tokens of the
 /// phrase plus `"AS"`. Unicode-aware via [`char::is_alphanumeric`].
-fn word_tokens(text: &str) -> Vec<&str> {
-    text.split(|ch: char| !ch.is_alphanumeric()).filter(|token| !token.is_empty()).collect()
+fn word_tokens(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.split(|ch: char| !ch.is_alphanumeric()).filter(|token| !token.is_empty())
+}
+
+fn trailing_words(text: &str, count: usize) -> Vec<&str> {
+    let mut tail = word_tokens(text).rev().take(count).collect::<Vec<_>>();
+    tail.reverse();
+    tail
 }
 
 /// Per-word initials of a token sequence, uppercased. `None` when fewer than
@@ -123,93 +143,20 @@ fn short_matches_initials(short: &str, label_initials: &str) -> bool {
         && short.chars().any(char::is_alphabetic)
 }
 
-/// Detector A — parenthetical gloss `<label> ( <short> )`.
-///
-/// Scans each parenthesised span; when its trimmed content is a single
-/// identifier-shaped token whose initials match the words immediately
-/// preceding the `(`, and those words spell `label`, the token is admitted.
-fn collect_parenthetical_gloss_aliases(
-    chunk_text: &str,
-    label: &str,
-    label_initials: &str,
-    aliases: &mut BTreeSet<String>,
-) {
-    let label_tokens = word_tokens(label);
-    if label_tokens.is_empty() {
-        return;
-    }
-
-    let chars: Vec<char> = chunk_text.chars().collect();
-    let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] != '(' {
-            index += 1;
-            continue;
-        }
-        let Some(close_offset) = chars[index + 1..].iter().position(|&ch| ch == ')') else {
-            break;
-        };
-        let inner: String = chars[index + 1..index + 1 + close_offset].iter().collect();
-        let preceding: String = chars[..index].iter().collect();
-        index += close_offset + 2;
-
-        let short = inner.trim();
-        if !short_matches_initials(short, label_initials) {
-            continue;
-        }
-        // The words right before the `(` must spell exactly the label.
-        let preceding_tokens = word_tokens(&preceding);
-        if preceding_tokens.len() < label_tokens.len() {
-            continue;
-        }
-        let tail = &preceding_tokens[preceding_tokens.len() - label_tokens.len()..];
-        if phrase_eq_ignore_case(tail, &label_tokens) {
-            aliases.insert(short.to_string());
-        }
-    }
-}
-
-/// Reverse detector A — parenthetical gloss `<phrase> ( <short> )` keyed by the
-/// short form rather than the full form.
-///
-/// Scans each parenthesised span; when its trimmed content is a single
-/// identifier-shaped token whose uppercase equals `short_upper`, the trailing
-/// run of words immediately preceding the `(` whose per-word initials spell
-/// `short_upper` is admitted as a full-form alias (single-spaced, original case).
-fn collect_parenthetical_fullform_aliases(
-    chunk_text: &str,
-    short_upper: &str,
-    aliases: &mut BTreeSet<String>,
-) {
-    let short_len = short_upper.chars().count();
-    let chars: Vec<char> = chunk_text.chars().collect();
-    let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] != '(' {
-            index += 1;
-            continue;
-        }
-        let Some(close_offset) = chars[index + 1..].iter().position(|&ch| ch == ')') else {
-            break;
-        };
-        let inner: String = chars[index + 1..index + 1 + close_offset].iter().collect();
-        let preceding: String = chars[..index].iter().collect();
-        index += close_offset + 2;
-
-        let short = inner.trim();
-        if !short_matches_initials(short, short_upper) {
-            continue;
-        }
-        // The trailing `short_len` words before the `(` must spell the short form.
-        let preceding_tokens = word_tokens(&preceding);
-        if preceding_tokens.len() < short_len {
-            continue;
-        }
-        let tail = &preceding_tokens[preceding_tokens.len() - short_len..];
-        if phrase_initials(tail).as_deref() == Some(short_upper) {
-            aliases.insert(tail.join(" "));
-        }
-    }
+/// Borrow the original prefix so both directions inspect only the words they need.
+fn parenthetical_glosses<'a>(
+    text: &'a str,
+    initials: &str,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let (_, after_open) = rest.split_once('(')?;
+        let (inner, after_close) = after_open.split_once(')')?;
+        rest = after_close;
+        let preceding = &text[..text.len() - after_open.len() - 1];
+        Some((preceding, inner.trim()))
+    })
+    .filter(move |(_, short)| short_matches_initials(short, initials))
 }
 
 /// Case-insensitive, Unicode-aware equality of two token sequences.

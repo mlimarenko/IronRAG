@@ -1,7 +1,5 @@
 """YouTrack Knowledge Base connector for IronRAG."""
 
-from __future__ import annotations
-
 from ...registry import SourcePlugin
 from ...routing import PolicyOverrides
 from .adapter import YouTrackAdapter
@@ -16,6 +14,6 @@ def build_youtrack_adapter(
     return YouTrackAdapter(settings, policies)
 
 
-PLUGIN = SourcePlugin("youtrack", YouTrackSettings, build_youtrack_adapter)
+PLUGIN: SourcePlugin = SourcePlugin("youtrack", YouTrackSettings, build_youtrack_adapter)
 
 __all__ = ["PLUGIN", "YouTrackAdapter", "YouTrackSettings"]

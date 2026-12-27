@@ -133,7 +133,7 @@ async fn query_runtime_stage_failure_summary_does_not_persist_diagnostic_text() 
         RuntimeStageKind::Answer,
         false,
         Some(&failure),
-        Some(chrono::Utc::now()),
+        Some(ironrag_contracts::Timestamp::now()),
     );
 
     let stage = session.trace.stages.last().expect("failed stage record");

@@ -344,9 +344,9 @@ const ORPHAN_CONTENT_MUTATION_BATCH_LIMIT: i64 = 100;
 /// document was deleted, mirroring passes 3 and 4 of
 /// `apps/api/ops/reconcile-nonterminal-owners.sql`.
 async fn reconcile_orphan_content_mutations(state: &AppState) {
-    let stale_before = chrono::Utc::now()
-        - chrono::Duration::from_std(ORPHAN_CONTENT_MUTATION_STALE_AFTER)
-            .unwrap_or(chrono::Duration::MAX);
+    let stale_before = ironrag_contracts::Timestamp::now()
+        - time::SignedDuration::try_from(ORPHAN_CONTENT_MUTATION_STALE_AFTER)
+            .unwrap_or(time::SignedDuration::MAX);
     match content_mutation_repository::reconcile_orphan_content_mutations_once(
         &state.persistence.postgres,
         stale_before,

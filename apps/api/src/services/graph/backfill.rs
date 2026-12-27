@@ -20,7 +20,7 @@
 //! publishing a revision twice.
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use crate::{
@@ -133,7 +133,7 @@ fn graph_reextract_job(
     library_id: Uuid,
     candidate: GraphReextractCandidate,
     priority: i32,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> NewIngestJob {
     NewIngestJob {
         workspace_id: candidate.workspace_id,
@@ -181,7 +181,7 @@ async fn enqueue_graph_reextract_jobs_with_priority(
 ) -> GraphReextractOutcome {
     let mut outcome =
         GraphReextractOutcome { candidates: candidates.len(), ..GraphReextractOutcome::default() };
-    let now = Utc::now();
+    let now = Timestamp::now();
     for candidate in candidates {
         let job = graph_reextract_job(library_id, *candidate, priority, now);
         let enqueue = match automatic_global_live_job_cap {
@@ -408,7 +408,7 @@ mod tests {
             library_id,
             candidate,
             EXPLICIT_GRAPH_REEXTRACT_PRIORITY,
-            Utc::now(),
+            Timestamp::now(),
         );
 
         assert_eq!(job.library_id, library_id);

@@ -50,7 +50,7 @@ fn provider_quota_exhaustion_defers_without_consuming_the_attempt_budget() {
         "billing quota is operational and self-healing: the job is parked, not terminally failed"
     );
     assert!(classification.is_retryable());
-    assert_eq!(classification.operational_defer, Some(chrono::Duration::seconds(900)));
+    assert_eq!(classification.operational_defer, Some(time::SignedDuration::seconds(900)));
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn provider_rate_limit_defers_for_the_advertised_retry_after() {
     assert_eq!(classification.failure_code, "provider_rate_limited");
     assert_eq!(classification.failure_disposition, OpsFailureDisposition::RetryExhausted);
     assert!(classification.is_retryable());
-    assert_eq!(classification.operational_defer, Some(chrono::Duration::seconds(42)));
+    assert_eq!(classification.operational_defer, Some(time::SignedDuration::seconds(42)));
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn provider_rate_limit_without_retry_after_uses_the_default_cooldown() {
 
     assert_eq!(classification.failure_code, "provider_rate_limited");
     assert!(classification.is_retryable());
-    assert_eq!(classification.operational_defer, Some(chrono::Duration::seconds(60)));
+    assert_eq!(classification.operational_defer, Some(time::SignedDuration::seconds(60)));
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn provider_rate_limit_is_found_across_the_content_service_boundary() {
 
     assert_eq!(classification.failure_code, "provider_rate_limited");
     assert!(classification.is_retryable());
-    assert_eq!(classification.operational_defer, Some(chrono::Duration::seconds(5)));
+    assert_eq!(classification.operational_defer, Some(time::SignedDuration::seconds(5)));
 }
 
 #[test]

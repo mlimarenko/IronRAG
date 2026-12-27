@@ -200,7 +200,7 @@ async fn extract_repository_crud_queries_round_trip_greenfield_extract_state() -
             chunk_result.id,
             "ready",
             None,
-            Some(chrono::Utc::now()),
+            Some(ironrag_contracts::Timestamp::now()),
             None,
         )
         .await

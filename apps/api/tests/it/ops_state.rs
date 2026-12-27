@@ -1,7 +1,6 @@
 use crate::temp_postgres_database;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use ironrag_contracts::documents::DocumentReadiness;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
@@ -162,7 +161,7 @@ impl OpsStateFixture {
                     // graph twin, so every test here failed on a real database.
                     vector_state: "accepted".to_string(),
                     graph_state: "accepted".to_string(),
-                    text_readable_at: Some(Utc::now()),
+                    text_readable_at: Some(ironrag_contracts::Timestamp::now()),
                     vector_ready_at: None,
                     graph_ready_at: None,
                     superseded_by_revision_id: None,
@@ -208,8 +207,8 @@ impl OpsStateFixture {
                 queue_state: "queued".to_string(),
                 priority: 100,
                 dedupe_key: Some(format!("ops-state-queued-{suffix}")),
-                queued_at: Some(Utc::now()),
-                available_at: Some(Utc::now()),
+                queued_at: Some(ironrag_contracts::Timestamp::now()),
+                available_at: Some(ironrag_contracts::Timestamp::now()),
                 completed_at: None,
             },
         )
@@ -230,8 +229,8 @@ impl OpsStateFixture {
                 queue_state: "leased".to_string(),
                 priority: 90,
                 dedupe_key: Some(format!("ops-state-running-{suffix}")),
-                queued_at: Some(Utc::now()),
-                available_at: Some(Utc::now()),
+                queued_at: Some(ironrag_contracts::Timestamp::now()),
+                available_at: Some(ironrag_contracts::Timestamp::now()),
                 completed_at: None,
             },
         )
@@ -247,8 +246,8 @@ impl OpsStateFixture {
                 knowledge_generation_id: Some(generation_id),
                 attempt_state: "running".to_string(),
                 current_stage: Some("projecting".to_string()),
-                started_at: Some(Utc::now()),
-                heartbeat_at: Some(Utc::now()),
+                started_at: Some(ironrag_contracts::Timestamp::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
                 finished_at: None,
                 failure_class: None,
                 failure_code: None,
@@ -287,9 +286,9 @@ impl OpsStateFixture {
                 queue_state: "failed".to_string(),
                 priority: 80,
                 dedupe_key: Some(format!("ops-state-failed-{}", Uuid::now_v7().simple())),
-                queued_at: Some(Utc::now()),
-                available_at: Some(Utc::now()),
-                completed_at: Some(Utc::now()),
+                queued_at: Some(ironrag_contracts::Timestamp::now()),
+                available_at: Some(ironrag_contracts::Timestamp::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -304,9 +303,9 @@ impl OpsStateFixture {
                 knowledge_generation_id: Some(self.generation_id),
                 attempt_state: "failed".to_string(),
                 current_stage: Some("embedding".to_string()),
-                started_at: Some(Utc::now()),
-                heartbeat_at: Some(Utc::now()),
-                finished_at: Some(Utc::now()),
+                started_at: Some(ironrag_contracts::Timestamp::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
+                finished_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_class: Some("rebuild_failed".to_string()),
                 failure_code: Some("ingest rebuild failed".to_string()),
                 failure_message: Some("ingest rebuild failed".to_string()),
@@ -338,7 +337,7 @@ impl OpsStateFixture {
                 priority: job.priority,
                 dedupe_key: job.dedupe_key,
                 available_at: job.available_at,
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -353,9 +352,9 @@ impl OpsStateFixture {
                 knowledge_generation_id: Some(self.generation_id),
                 attempt_state: "succeeded".to_string(),
                 current_stage: Some("completed".to_string()),
-                started_at: Some(Utc::now()),
-                heartbeat_at: Some(Utc::now()),
-                finished_at: Some(Utc::now()),
+                started_at: Some(ironrag_contracts::Timestamp::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
+                finished_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_class: None,
                 failure_code: None,
                 failure_message: None,
@@ -416,9 +415,9 @@ impl OpsStateFixture {
                 queue_state: "completed".to_string(),
                 priority: 80,
                 dedupe_key: Some(format!("ops-state-superseding-{}", Uuid::now_v7().simple())),
-                queued_at: Some(Utc::now()),
-                available_at: Some(Utc::now()),
-                completed_at: Some(Utc::now()),
+                queued_at: Some(ironrag_contracts::Timestamp::now()),
+                available_at: Some(ironrag_contracts::Timestamp::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -445,9 +444,9 @@ impl OpsStateFixture {
                 queue_state: "failed".to_string(),
                 priority: 80,
                 dedupe_key: Some(format!("ops-state-failed-mutation-{}", Uuid::now_v7().simple())),
-                queued_at: Some(Utc::now()),
-                available_at: Some(Utc::now()),
-                completed_at: Some(Utc::now()),
+                queued_at: Some(ironrag_contracts::Timestamp::now()),
+                available_at: Some(ironrag_contracts::Timestamp::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -465,9 +464,9 @@ impl OpsStateFixture {
                 knowledge_generation_id: Some(self.generation_id),
                 attempt_state: "failed".to_string(),
                 current_stage: Some("embedding".to_string()),
-                started_at: Some(Utc::now()),
-                heartbeat_at: Some(Utc::now()),
-                finished_at: Some(Utc::now()),
+                started_at: Some(ironrag_contracts::Timestamp::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
+                finished_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_class: Some("ingest_failed".to_string()),
                 failure_code: Some("ingest failed".to_string()),
                 failure_message: Some("ingest failed".to_string()),
@@ -506,8 +505,8 @@ impl OpsStateFixture {
                 queue_state: "queued".to_string(),
                 priority: job.priority,
                 dedupe_key: Some(format!("ops-state-queued-retry-{}", Uuid::now_v7().simple())),
-                queued_at: Some(Utc::now()),
-                available_at: Some(Utc::now()),
+                queued_at: Some(ironrag_contracts::Timestamp::now()),
+                available_at: Some(ironrag_contracts::Timestamp::now()),
                 completed_at: None,
             },
         )
@@ -612,9 +611,11 @@ impl OpsStateFixture {
                 text_state: "text_readable",
                 vector_state: "ready",
                 graph_state: "ready",
-                text_readable_at: revision.text_readable_at.or(Some(Utc::now())),
-                vector_ready_at: Some(Utc::now()),
-                graph_ready_at: Some(Utc::now()),
+                text_readable_at: revision
+                    .text_readable_at
+                    .or(Some(ironrag_contracts::Timestamp::now())),
+                vector_ready_at: Some(ironrag_contracts::Timestamp::now()),
+                graph_ready_at: Some(ironrag_contracts::Timestamp::now()),
                 superseded_by_revision_id: None,
             })
             .await
@@ -645,7 +646,7 @@ impl OpsStateFixture {
                         priority: job.priority,
                         dedupe_key: job.dedupe_key.clone(),
                         available_at: job.available_at,
-                        completed_at: Some(Utc::now()),
+                        completed_at: Some(ironrag_contracts::Timestamp::now()),
                     },
                 )
                 .await
@@ -666,8 +667,10 @@ impl OpsStateFixture {
                             knowledge_generation_id: attempt.knowledge_generation_id,
                             attempt_state: "succeeded".to_string(),
                             current_stage: Some("completed".to_string()),
-                            heartbeat_at: attempt.heartbeat_at.or(Some(Utc::now())),
-                            finished_at: Some(Utc::now()),
+                            heartbeat_at: attempt
+                                .heartbeat_at
+                                .or(Some(ironrag_contracts::Timestamp::now())),
+                            finished_at: Some(ironrag_contracts::Timestamp::now()),
                             failure_class: None,
                             failure_code: None,
                             failure_message: None,
@@ -708,7 +711,7 @@ impl OpsStateFixture {
                     turn_count: runtime_execution.turn_count,
                     failure_code: None,
                     failure_summary_redacted: None,
-                    completed_at: Some(Utc::now()),
+                    completed_at: Some(ironrag_contracts::Timestamp::now()),
                 },
             )
             .await
@@ -793,7 +796,7 @@ async fn authoritative_ops_warnings_cover_failed_rebuild_and_bundle_signals() ->
                 text_state: "text_readable",
                 vector_state: "accepted",
                 graph_state: "accepted",
-                text_readable_at: Some(Utc::now()),
+                text_readable_at: Some(ironrag_contracts::Timestamp::now()),
                 vector_ready_at: None,
                 graph_ready_at: None,
                 superseded_by_revision_id: None,
@@ -987,7 +990,7 @@ fn sample_revision_row(
     vector_state: &str,
     graph_state: &str,
 ) -> KnowledgeRevisionRow {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     KnowledgeRevisionRow {
         revision_id: Uuid::now_v7(),
         workspace_id: Uuid::now_v7(),
@@ -1024,7 +1027,7 @@ fn sample_mutation(state: &str) -> ContentMutation {
         library_id: Uuid::now_v7(),
         operation_kind: "replace".to_string(),
         mutation_state: state.to_string(),
-        requested_at: Utc::now(),
+        requested_at: ironrag_contracts::Timestamp::now(),
         completed_at: None,
         requested_by_principal_id: None,
         request_surface: "internal".to_string(),
@@ -1036,7 +1039,7 @@ fn sample_mutation(state: &str) -> ContentMutation {
 }
 
 fn sample_job(state: &str) -> ContentDocumentPipelineJob {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     ContentDocumentPipelineJob {
         id: Uuid::now_v7(),
         workspace_id: Uuid::now_v7(),
@@ -1074,7 +1077,7 @@ fn sample_prepared_revision(
         chunk_count: 1,
         typed_fact_count,
         outline: Vec::new(),
-        prepared_at: Utc::now(),
+        prepared_at: ironrag_contracts::Timestamp::now(),
     }
 }
 

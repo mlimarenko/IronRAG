@@ -356,7 +356,7 @@ fn graph_evidence_context_line_formats_delimited_row_fields() {
         page_ref: None,
         evidence_text: "Column Alpha: keep A | Column Beta: keep B".to_string(),
         confidence_score: Some(1.0),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let source_labels =
         HashMap::from([(document_id, "https://example.test/docs/alpha".to_string())]);

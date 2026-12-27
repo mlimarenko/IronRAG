@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroize as _;
@@ -115,7 +114,7 @@ pub struct SessionContextQuery {
 pub struct MintTokenRequest {
     pub workspace_id: Option<Uuid>,
     pub label: String,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
     #[serde(default)]
     pub library_ids: Vec<Uuid>,
     #[serde(default)]
@@ -132,7 +131,7 @@ pub struct MintTokenRequest {
 pub struct PatchTokenRequest {
     pub label: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub expires_at: Option<Option<DateTime<Utc>>>,
+    pub expires_at: Option<Option<ironrag_contracts::Timestamp>>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -142,8 +141,8 @@ pub struct PrincipalResponse {
     pub principal_kind: IamPrincipalKind,
     pub status: String,
     pub display_label: String,
-    pub created_at: DateTime<Utc>,
-    pub disabled_at: Option<DateTime<Utc>>,
+    pub created_at: ironrag_contracts::Timestamp,
+    pub disabled_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -254,8 +253,8 @@ pub struct WorkspaceMembershipResponse {
     pub workspace_id: Uuid,
     pub principal_id: Uuid,
     pub membership_state: String,
-    pub joined_at: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub joined_at: ironrag_contracts::Timestamp,
+    pub ended_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -265,9 +264,9 @@ pub struct TokenResponse {
     pub label: String,
     pub token_prefix: String,
     pub status: String,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
-    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
+    pub revoked_at: Option<ironrag_contracts::Timestamp>,
+    pub last_used_at: Option<ironrag_contracts::Timestamp>,
     pub issuer: Option<TokenIssuerResponse>,
     pub scope: TokenScopeResponse,
     pub grants: Vec<TokenGrantSummaryResponse>,
@@ -293,7 +292,7 @@ pub struct CreateServiceIdentityRequest {
     pub idempotency_key: String,
     pub workspace_id: Option<Uuid>,
     pub label: String,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
     #[serde(default)]
     pub library_ids: Vec<Uuid>,
     #[serde(default)]
@@ -320,7 +319,7 @@ impl IamProvisioningAuthority {
 pub struct PatchServiceIdentityRequest {
     pub label: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub expires_at: Option<Option<DateTime<Utc>>>,
+    pub expires_at: Option<Option<ironrag_contracts::Timestamp>>,
     pub library_ids: Vec<Uuid>,
     pub permission_kinds: Vec<IamPermissionKind>,
 }
@@ -345,9 +344,9 @@ pub struct ServiceIdentityResponse {
     pub label: String,
     pub credential_prefix: String,
     pub status: String,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
-    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
+    pub revoked_at: Option<ironrag_contracts::Timestamp>,
+    pub last_used_at: Option<ironrag_contracts::Timestamp>,
     pub owner: ServiceIdentityOwnerResponse,
     pub scope: TokenScopeResponse,
     pub grants: Vec<TokenGrantSummaryResponse>,
@@ -410,8 +409,8 @@ pub struct GrantResponse {
     pub resource_id: Uuid,
     pub permission_kind: IamPermissionKind,
     pub granted_by_principal_id: Option<Uuid>,
-    pub granted_at: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub granted_at: ironrag_contracts::Timestamp,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
 }
 
 /// One workspace the user has been granted access to, with the permission
@@ -578,7 +577,7 @@ pub struct SessionUserResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SessionResponse {
     pub session_id: Uuid,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: ironrag_contracts::Timestamp,
     pub user: SessionUserResponse,
 }
 

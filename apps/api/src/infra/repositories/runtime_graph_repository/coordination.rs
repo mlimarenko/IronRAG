@@ -517,9 +517,9 @@ pub enum RuntimeGraphRebuildCoordination {
     /// Do not defer lifecycle writers; concurrent changes can reject publication.
     Optimistic,
     /// Rebuild an active library in the background. Yield to writers at publication.
-    Scheduled { deadline: chrono::DateTime<chrono::Utc> },
+    Scheduled { deadline: ironrag_contracts::Timestamp },
     /// Hold the canonical library lifecycle lock through publication or rollback.
-    FenceWriters { deadline: chrono::DateTime<chrono::Utc> },
+    FenceWriters { deadline: ironrag_contracts::Timestamp },
 }
 
 const LOCK_ACTIVE_LIBRARY_FOR_PUBLICATION: &str =
@@ -1008,7 +1008,8 @@ mod tests {
         super::install_rebuild_deadline(
             &mut guarded,
             super::RuntimeGraphRebuildCoordination::Scheduled {
-                deadline: chrono::Utc::now() + chrono::Duration::milliseconds(900),
+                deadline: ironrag_contracts::Timestamp::now()
+                    + time::SignedDuration::milliseconds(900),
             },
             true,
         )

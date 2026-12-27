@@ -2,6 +2,23 @@ use super::test_prelude::*;
 use crate::domains::query_ir::{EvidenceNeed, TemporalConstraint};
 
 #[test]
+fn temporal_prefixes_cross_the_utc_year_and_stop_at_the_exclusive_end() {
+    use super::query_focus::temporal_bound_prefixes;
+
+    let start = "2026-01-01T01:00:00+02:00".parse().unwrap();
+    let end = "2026-03-01T00:00:00Z".parse().unwrap();
+    assert_eq!(
+        temporal_bound_prefixes(start, Some(end)),
+        ["2025-12", "2026-01", "2026-02", "2025-12-31"]
+    );
+    let far = "2099-12-31T23:59:59Z".parse().unwrap();
+    assert_eq!(
+        temporal_bound_prefixes(start, Some(far)),
+        ["2025", "2025-12", "2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06"]
+    );
+}
+
+#[test]
 fn typed_evidence_need_puts_temporal_anchor_ahead_of_document_focus_compounds() {
     let mut ir = QueryIR::test_with_act_scope(QueryAct::ConfigureHow, QueryScope::SingleDocument);
     ir.document_focus = Some(DocumentHint { hint: "Needle Manual".to_string() });

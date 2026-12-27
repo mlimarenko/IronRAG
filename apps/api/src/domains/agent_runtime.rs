@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -534,8 +534,8 @@ pub struct RuntimeExecution {
     pub parallel_action_limit: i32,
     pub failure_code: Option<String>,
     pub failure_summary_redacted: Option<String>,
-    pub accepted_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub accepted_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -548,8 +548,8 @@ pub struct RuntimeStageRecord {
     pub attempt_no: i32,
     pub stage_state: RuntimeStageState,
     pub deterministic: bool,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     pub input_summary_json: serde_json::Value,
     pub output_summary_json: serde_json::Value,
     pub failure_code: Option<String>,
@@ -569,7 +569,7 @@ pub struct RuntimeActionRecord {
     pub tool_name: Option<String>,
     pub usage_json: Option<serde_json::Value>,
     pub summary_json: serde_json::Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -583,7 +583,7 @@ pub struct RuntimePolicyDecision {
     pub decision_kind: RuntimeDecisionKind,
     pub reason_code: String,
     pub reason_summary_redacted: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -616,8 +616,8 @@ pub struct RuntimeExecutionSummary {
     pub failure_code: Option<String>,
     pub failure_summary_redacted: Option<String>,
     pub policy_summary: RuntimePolicySummary,
-    pub accepted_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub accepted_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
 }
 
 impl From<&RuntimeExecution> for RuntimeExecutionSummary {

@@ -49,8 +49,6 @@ now may still be valid for a page that hides it behind a feature flag
 or seasonal switch.
 """
 
-from __future__ import annotations
-
 import hashlib
 import re
 from collections.abc import AsyncIterator

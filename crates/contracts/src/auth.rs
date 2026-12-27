@@ -1,6 +1,6 @@
 //! Authentication, authorization, and bootstrap contracts.
 
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -141,7 +141,7 @@ pub struct AuthenticatedSession {
     /// Stable identifier of the session.
     pub session_id: Uuid,
     /// Time after which the session is no longer valid.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     /// User authenticated by the session.
     pub user: SessionUser,
 }
@@ -220,9 +220,9 @@ pub struct WorkspaceMembership {
     /// Current membership lifecycle state.
     pub membership_state: String,
     /// Time at which the membership began.
-    pub joined_at: DateTime<Utc>,
+    pub joined_at: Timestamp,
     /// Time at which the membership ended, if inactive.
-    pub ended_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -296,9 +296,9 @@ pub struct TokenGrant {
     /// Action permitted by the grant.
     pub permission_kind: PermissionKind,
     /// Time at which the grant became effective.
-    pub granted_at: DateTime<Utc>,
+    pub granted_at: Timestamp,
     /// Time at which the grant expires, if temporary.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]

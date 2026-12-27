@@ -1,7 +1,6 @@
 use crate::temp_postgres_database;
 
 use anyhow::Context;
-use chrono::{TimeZone, Utc};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -935,10 +934,8 @@ async fn web_ingest_run_repository_persists_cancellation_markers() -> anyhow::Re
                 },
             )
             .await?;
-        let cancel_requested_at = Utc
-            .with_ymd_and_hms(2026, 1, 2, 3, 4, 5)
-            .single()
-            .context("invalid cancel-request fixture timestamp")?;
+        let cancel_requested_at =
+            ironrag_contracts::Timestamp::from(time::macros::utc_datetime!(2026-01-02 03:04:05));
         let job: Uuid = sqlx::query_scalar("select id from ingest_job where mutation_id=$1")
             .bind(run.mutation_id)
             .fetch_one(&pool)
@@ -982,12 +979,17 @@ async fn web_ingest_run_repository_persists_cancellation_markers() -> anyhow::Re
             .context("missing discovery job")?;
         assert_eq!(canceled.queue_state, "canceled");
         ingest_repository::advance_web_ingest_run(&pool, run.id, WebRunState::Processing).await?;
-        ingest_repository::request_web_run_cancellation(&pool, run.id, Utc::now()).await?;
+        ingest_repository::request_web_run_cancellation(
+            &pool,
+            run.id,
+            ironrag_contracts::Timestamp::now(),
+        )
+        .await?;
         assert!(
             !ingest_repository::finalize_web_ingest_run(
                 &pool,
                 &run,
-                Utc::now(),
+                ironrag_contracts::Timestamp::now(),
                 Some("web_discovery_failed"),
             )
             .await?
@@ -1037,7 +1039,12 @@ async fn web_ingest_run_repository_persists_cancellation_markers() -> anyhow::Re
             .await?;
         ingest_repository::request_web_run_cancellation(&pool, pending.id, cancel_requested_at)
             .await?;
-        ingest_repository::request_web_run_cancellation(&pool, pending.id, Utc::now()).await?;
+        ingest_repository::request_web_run_cancellation(
+            &pool,
+            pending.id,
+            ironrag_contracts::Timestamp::now(),
+        )
+        .await?;
         let held: bool = sqlx::query_scalar(
             "select r.cancel_requested_at=$3 and r.run_state='processing' and o.status='processing'
                     and p.candidate_state='materialized' and p.snapshot_storage_key is not null
@@ -1094,7 +1101,7 @@ async fn web_page_settlement_waits_for_its_exact_mutation_item_before_completing
             !ingest_repository::finalize_web_ingest_run(
                 &pool,
                 &run,
-                Utc::now(),
+                ironrag_contracts::Timestamp::now(),
                 Some("web_discovery_failed"),
             )
             .await?,
@@ -1116,9 +1123,12 @@ async fn web_page_settlement_waits_for_its_exact_mutation_item_before_completing
         .execute(&pool)
         .await
         .context("settlement page disappeared while simulating pre-link callback")?;
-        let pre_link =
-            ingest_repository::settle_web_ingest_mutation_item(&pool, mutation_item_id, Utc::now())
-                .await?;
+        let pre_link = ingest_repository::settle_web_ingest_mutation_item(
+            &pool,
+            mutation_item_id,
+            ironrag_contracts::Timestamp::now(),
+        )
+        .await?;
         assert!(matches!(
             pre_link,
             ingest_repository::SettleWebIngestMutationItemOutcome::AwaitingLink {
@@ -1152,10 +1162,13 @@ async fn web_page_settlement_waits_for_its_exact_mutation_item_before_completing
         .await?
         .context("settlement page disappeared while restoring exact item link")?;
 
-        let waiting =
-            ingest_repository::settle_web_ingest_mutation_item(&pool, mutation_item_id, Utc::now())
-                .await
-                .context("failed to inspect pending web page settlement")?;
+        let waiting = ingest_repository::settle_web_ingest_mutation_item(
+            &pool,
+            mutation_item_id,
+            ironrag_contracts::Timestamp::now(),
+        )
+        .await
+        .context("failed to inspect pending web page settlement")?;
         assert!(matches!(
             waiting,
             ingest_repository::SettleWebIngestMutationItemOutcome::AwaitingItem {
@@ -1194,10 +1207,13 @@ async fn web_page_settlement_waits_for_its_exact_mutation_item_before_completing
         .await?
         .context("applied settlement item disappeared")?;
 
-        let settled =
-            ingest_repository::settle_web_ingest_mutation_item(&pool, mutation_item_id, Utc::now())
-                .await
-                .context("failed to settle applied web page")?;
+        let settled = ingest_repository::settle_web_ingest_mutation_item(
+            &pool,
+            mutation_item_id,
+            ironrag_contracts::Timestamp::now(),
+        )
+        .await
+        .context("failed to settle applied web page")?;
         assert!(matches!(
             settled,
             ingest_repository::SettleWebIngestMutationItemOutcome::Settled {
@@ -1268,9 +1284,12 @@ async fn web_page_settlement_handles_terminal_failure_without_first_item_shortcu
             .await?;
         ingest_repository::advance_web_ingest_run(&pool, run.id, WebRunState::Processing).await?;
 
-        let first =
-            ingest_repository::settle_web_ingest_mutation_item(&pool, applied_item_id, Utc::now())
-                .await?;
+        let first = ingest_repository::settle_web_ingest_mutation_item(
+            &pool,
+            applied_item_id,
+            ironrag_contracts::Timestamp::now(),
+        )
+        .await?;
         assert!(matches!(
             first,
             ingest_repository::SettleWebIngestMutationItemOutcome::Settled {
@@ -1301,9 +1320,12 @@ async fn web_page_settlement_handles_terminal_failure_without_first_item_shortcu
         )
         .await?
         .context("terminal settlement item disappeared")?;
-        let terminal =
-            ingest_repository::settle_web_ingest_mutation_item(&pool, failed_item_id, Utc::now())
-                .await?;
+        let terminal = ingest_repository::settle_web_ingest_mutation_item(
+            &pool,
+            failed_item_id,
+            ironrag_contracts::Timestamp::now(),
+        )
+        .await?;
         assert!(matches!(
             terminal,
             ingest_repository::SettleWebIngestMutationItemOutcome::Settled {

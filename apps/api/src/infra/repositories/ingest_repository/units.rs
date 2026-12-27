@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde_json::Value;
 use sqlx::{Executor, FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -31,9 +31,9 @@ pub struct ContentRevisionIngestUnitRow {
     pub elapsed_ms: Option<i64>,
     pub failure_code: Option<String>,
     pub failure_message: Option<String>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
-    pub updated_at: DateTime<Utc>,
+    pub started_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -60,7 +60,7 @@ pub struct ContentRevisionIngestUnitCompletedArtifact {
     pub content_checksum: Option<String>,
     pub details_json: Value,
     pub elapsed_ms: Option<i64>,
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
 }
 
 async fn lock_ingest_unit_write_authority(

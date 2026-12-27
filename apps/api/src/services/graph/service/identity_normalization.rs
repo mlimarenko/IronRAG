@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -166,8 +166,8 @@ pub(super) fn build_materialized_extract_candidates(
                 confidence: None,
                 extraction_method: "extract_chunk_result".to_string(),
                 candidate_state: "active".to_string(),
-                created_at: Some(Utc::now()),
-                updated_at: Some(Utc::now()),
+                created_at: Some(Timestamp::now()),
+                updated_at: Some(Timestamp::now()),
             })
         })
         .collect::<Vec<_>>();
@@ -218,8 +218,8 @@ pub(super) fn build_materialized_extract_candidates(
                 confidence: None,
                 extraction_method: "extract_chunk_result".to_string(),
                 candidate_state: "active".to_string(),
-                created_at: Some(Utc::now()),
-                updated_at: Some(Utc::now()),
+                created_at: Some(Timestamp::now()),
+                updated_at: Some(Timestamp::now()),
             })
         })
         .collect::<Vec<_>>();

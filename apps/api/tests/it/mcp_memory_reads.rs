@@ -10,7 +10,6 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use chrono::Utc;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
@@ -89,7 +88,7 @@ fn knowledge_revision_command(
         normalized_text: extracted_text.map(ToString::to_string),
         text_checksum: extracted_text.map(crate::content_lifecycle_support::fixture_checksum),
         text_state: text_state.to_string(),
-        text_readable_at: has_readable_text.then(Utc::now),
+        text_readable_at: has_readable_text.then(ironrag_contracts::Timestamp::now),
         revision_number: i64::from(revision.revision_number),
         revision_state: "active".to_string(),
         revision_kind: revision.content_source_kind.clone(),

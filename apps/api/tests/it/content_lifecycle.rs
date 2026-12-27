@@ -2,7 +2,6 @@ use crate::{content_lifecycle_support, web_ingest_support};
 
 #[cfg(feature = "test-support")]
 use anyhow::{Context, Result};
-use chrono::Utc;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -367,7 +366,7 @@ async fn irg57_materializer_copies_authoritative_lifecycle() -> Result<()> {
             .bind(document_id).execute(pool).await?;
         let before = irg57_source_snapshot(&fixture, document_id).await?;
         repositories::content_knowledge_projection_repository::materialize_knowledge_document_from_readable_head(pool, document_id).await?;
-        let lifecycle: (String, Option<chrono::DateTime<Utc>>) = sqlx::query_as("select document_state, deleted_at from knowledge_document where document_id = $1")
+        let lifecycle: (String, Option<ironrag_contracts::Timestamp>) = sqlx::query_as("select document_state, deleted_at from knowledge_document where document_id = $1")
             .bind(document_id).fetch_one(pool).await?;
         assert_eq!(lifecycle, ("active".to_string(), None));
         assert_eq!(irg57_source_snapshot(&fixture, document_id).await?, before);
@@ -423,7 +422,7 @@ async fn seed_prepared_revision_marker(
     revision_id: Uuid,
     chunk_count: i32,
 ) -> Result<()> {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     fixture
         .state
         .document_store
@@ -2019,7 +2018,7 @@ async fn authoritative_content_lifecycle_edit_mutation_persists_source_for_repro
                 UpdateMutationCommand {
                     mutation_id: edit_admission.mutation.id,
                     mutation_state: "applied".to_string(),
-                    completed_at: Some(Utc::now()),
+                    completed_at: Some(ironrag_contracts::Timestamp::now()),
                     failure_code: None,
                     conflict_code: None,
                 },
@@ -2397,7 +2396,7 @@ async fn document_list_total_count_follows_the_status_pill() -> Result<()> {
                 search_statuses: Vec::new(),
                 filters: Default::default(),
                 search_ranges: Default::default(),
-                snapshot_at: Utc::now(),
+                snapshot_at: ironrag_contracts::Timestamp::now(),
                 sort: DocumentListSortColumn::CreatedAt,
                 sort_desc: true,
                 status_filter: statuses.to_vec(),

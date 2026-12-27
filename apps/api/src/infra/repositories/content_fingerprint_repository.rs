@@ -136,7 +136,9 @@ async fn configure_projection_membership_tx(
     connection: &mut sqlx::PgConnection,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("set local work_mem = '64MB'").execute(&mut *connection).await?;
-    sqlx::query("set local plan_cache_mode = 'force_custom_plan'").execute(&mut *connection).await?;
+    sqlx::query("set local plan_cache_mode = 'force_custom_plan'")
+        .execute(&mut *connection)
+        .await?;
     Ok(())
 }
 

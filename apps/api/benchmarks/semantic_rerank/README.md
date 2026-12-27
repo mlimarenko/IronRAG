@@ -64,8 +64,10 @@ fresh export after an arm has observed its inputs.
 
 ## Local runtime
 
-From this benchmark directory, use Python 3.12 and the checked-in CPU `uv.lock`. Keep the environment, model
-weights, vector caches and run results outside the repository:
+From this benchmark directory, use Python 3.15 and the checked-in CPU
+`uv.lock`. The runtime targets Linux x86_64; `lz4` 4.4.5 currently has no
+CPython 3.15 wheel and is built from its sdist there. Keep the environment,
+model weights, vector caches and run results outside the repository:
 
 ```sh
 UV_PROJECT_ENVIRONMENT=/data/artifacts/rerank-env uv sync --locked

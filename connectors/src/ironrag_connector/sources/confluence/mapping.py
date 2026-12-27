@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 CONNECTOR_NAME = "confluence"
 KIND_PAGE = "page"
 KIND_ATTACHMENT = "attachment"

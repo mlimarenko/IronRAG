@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::Value;
@@ -80,9 +80,9 @@ pub struct DocumentAttempt {
     /// Confirmed charges for this attempt only. `null` does not mean zero.
     pub total_cost: Option<Decimal>,
     pub currency_code: Option<String>,
-    pub queue_started_at: DateTime<Utc>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub queue_started_at: Timestamp,
+    pub started_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
     pub total_elapsed_ms: Option<i64>,
     /// Completed calls, including any without a confirmed price.
     pub provider_call_count: Option<i64>,
@@ -100,8 +100,8 @@ pub struct DocumentAttempt {
 pub struct DocumentStageEvent {
     pub stage: String,
     pub status: String,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
     pub elapsed_ms: Option<i64>,
     pub provider_kind: Option<String>,
     pub model_name: Option<String>,
@@ -185,8 +185,7 @@ pub async fn load_document_lifecycle(
             let my_stages: Vec<&ingest_repository::IngestStageEventRow> =
                 stage_rows.iter().filter(|s| s.attempt_id == ar.id).copied().collect();
             let stage_events = merge_stages(&my_stages);
-            let total_elapsed_ms =
-                ar.finished_at.map(|fin| (fin - ar.started_at).num_milliseconds());
+            let total_elapsed_ms = ar.finished_at.map(|fin| fin.millis_since(ar.started_at));
 
             attempts_with_ids.push((
                 ar.id,

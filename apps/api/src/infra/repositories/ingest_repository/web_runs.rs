@@ -1,5 +1,5 @@
 use anyhow::Context as _;
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
@@ -25,10 +25,10 @@ pub struct WebIngestRunRow {
     pub materialization_block_patterns: Value,
     pub run_state: String,
     pub requested_by_principal_id: Option<Uuid>,
-    pub requested_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub requested_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     pub failure_code: Option<String>,
-    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub cancel_requested_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,10 +50,10 @@ pub struct NewWebIngestRun<'a> {
     pub materialization_block_patterns: Value,
     pub run_state: &'a str,
     pub requested_by_principal_id: Option<Uuid>,
-    pub requested_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub requested_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
     pub failure_code: Option<&'a str>,
-    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub cancel_requested_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -68,7 +68,7 @@ pub struct WebRunCountsRow {
     pub blocked: i64,
     pub failed: i64,
     pub canceled: i64,
-    pub last_activity_at: Option<DateTime<Utc>>,
+    pub last_activity_at: Option<Timestamp>,
 }
 
 /// Result of reconciling one materialized web page against the exact content
@@ -104,7 +104,7 @@ struct WebSettlementRunRow {
     library_id: Uuid,
     mode: String,
     run_state: String,
-    cancel_requested_at: Option<DateTime<Utc>>,
+    cancel_requested_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -400,7 +400,7 @@ pub async fn advance_web_ingest_run(
 pub async fn request_web_run_cancellation(
     postgres: &PgPool,
     run_id: Uuid,
-    requested_at: DateTime<Utc>,
+    requested_at: Timestamp,
 ) -> anyhow::Result<()> {
     let mut tx = postgres.begin().await?;
     let mutation_id = sqlx::query_scalar(
@@ -468,14 +468,14 @@ pub(super) async fn cancel_web_job(
         }
         None => WebCancellation::Discovery,
     };
-    cancel_web_work(tx, run, scope, Utc::now()).await
+    cancel_web_work(tx, run, scope, Timestamp::now()).await
 }
 
 async fn cancel_web_work(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     mut run: WebSettlementRunRow,
     scope: WebCancellation,
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> anyhow::Result<bool> {
     if matches!(scope, WebCancellation::Run) && run.cancel_requested_at.is_none() {
         sqlx::query("update content_web_ingest_run set cancel_requested_at = $2 where id = $1")
@@ -632,7 +632,7 @@ fn terminal_run_metadata(
 pub async fn settle_web_ingest_mutation_item(
     postgres: &PgPool,
     mutation_item_id: Uuid,
-    settled_at: DateTime<Utc>,
+    settled_at: Timestamp,
 ) -> anyhow::Result<SettleWebIngestMutationItemOutcome> {
     let Some(mutation_id) = locate_web_settlement_mutation_item(postgres, mutation_item_id).await?
     else {
@@ -926,7 +926,7 @@ async fn settle_web_page_candidate_state(
     page: &WebSettlementPageRow,
     run: &WebSettlementRunRow,
     mutation_item_id: Uuid,
-    settled_at: DateTime<Utc>,
+    settled_at: Timestamp,
     candidate_state: &str,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -1014,7 +1014,7 @@ async fn discovery_handed_off(
 pub async fn finalize_web_ingest_run(
     postgres: &PgPool,
     observed: &WebIngestRunRow,
-    settled_at: DateTime<Utc>,
+    settled_at: Timestamp,
     failure_code: Option<&str>,
 ) -> anyhow::Result<bool> {
     let mut tx = postgres.begin().await?;
@@ -1040,7 +1040,7 @@ pub async fn finalize_web_ingest_run(
 async fn complete_terminal_web_run(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run: &WebSettlementRunRow,
-    settled_at: DateTime<Utc>,
+    settled_at: Timestamp,
     failure: Option<&str>,
 ) -> anyhow::Result<String> {
     let terminal_state = if run.cancel_requested_at.is_some() {

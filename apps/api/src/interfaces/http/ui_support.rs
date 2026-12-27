@@ -1,5 +1,6 @@
 use axum::http::HeaderMap;
 use cookie::{Cookie, SameSite};
+use time::SignedDuration;
 
 pub(super) fn session_cookie_secure_for_request(
     configured_secure: bool,
@@ -23,7 +24,9 @@ pub(super) fn build_session_cookie(
         .http_only(true)
         .secure(secure)
         .same_site(SameSite::Lax)
-        .max_age(cookie::time::Duration::hours(i64::try_from(max_age_hours).unwrap_or(720)))
+        .max_age(SignedDuration::seconds(
+            i64::try_from(max_age_hours.saturating_mul(3600)).unwrap_or(720 * 3600),
+        ))
         .build()
         .to_string()
 }
@@ -34,7 +37,7 @@ pub(super) fn build_cleared_session_cookie(cookie_name: &str, secure: bool) -> S
         .http_only(true)
         .secure(secure)
         .same_site(SameSite::Lax)
-        .max_age(cookie::time::Duration::seconds(0))
+        .max_age(SignedDuration::ZERO)
         .build()
         .to_string()
 }
@@ -53,7 +56,7 @@ pub(super) fn build_oidc_attempt_cookie(
         .http_only(true)
         .secure(secure)
         .same_site(SameSite::Lax)
-        .max_age(cookie::time::Duration::seconds(i64::try_from(max_age_seconds).unwrap_or(300)))
+        .max_age(SignedDuration::seconds(i64::try_from(max_age_seconds).unwrap_or(300)))
         .build()
         .to_string()
 }
@@ -64,7 +67,7 @@ pub(super) fn build_cleared_oidc_attempt_cookie(cookie_name: &str, secure: bool)
         .http_only(true)
         .secure(secure)
         .same_site(SameSite::Lax)
-        .max_age(cookie::time::Duration::seconds(0))
+        .max_age(SignedDuration::ZERO)
         .build()
         .to_string()
 }
@@ -108,6 +111,13 @@ mod tests {
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Lax"));
         assert!(cookie.contains("Secure"));
+    }
+
+    #[test]
+    fn session_cookie_handles_hours_that_overflow_in_seconds() {
+        let hours = i64::MAX.unsigned_abs() / 3600 + 1;
+        let cookie = build_session_cookie("session", "value", hours, true);
+        assert!(cookie.contains("Max-Age=2592000"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-minimum_pre_commit_version: "3.5.0"
+minimum_pre_commit_version: "4.7.0"
 default_stages:
   - pre-commit
 default_install_hook_types:
@@ -14,9 +14,7 @@ repos:
         exclude: ^apps/web/src/shared/api/generated/|^apps/web/src/shared/api/mocks/handlers\.ts
         stages: [pre-commit]
       - id: end-of-file-fixer
-        # swagger-ui-* are vendored verbatim from swagger-ui-dist and byte-hash
-        # checked by frontend-swagger-check; appending a newline breaks the gate.
-        exclude: ^apps/web/src/shared/api/generated/|^apps/web/src/shared/api/mocks/handlers\.ts|^apps/web/public/swagger-ui
+        exclude: ^apps/web/src/shared/api/generated/|^apps/web/src/shared/api/mocks/handlers\.ts
         stages: [pre-commit]
       - id: check-merge-conflict
         stages: [pre-commit]

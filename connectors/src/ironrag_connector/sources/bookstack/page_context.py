@@ -10,8 +10,6 @@ The cache TTL is configurable; a stale-cache miss falls through to a fresh
 shelf fetch so a freshly-created shelf does not silently break routing.
 """
 
-from __future__ import annotations
-
 import time
 from dataclasses import dataclass
 from typing import Any

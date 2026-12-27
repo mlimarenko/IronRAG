@@ -119,7 +119,7 @@ pub async fn list_active_webhook_lifecycle_recipient_targets(
 pub async fn lease_webhook_lifecycle_outbox_batch(
     postgres: &PgPool,
     lease_owner: &str,
-    lease_duration: chrono::Duration,
+    lease_duration: time::SignedDuration,
     limit: i64,
 ) -> Result<WebhookLifecycleOutboxLease, sqlx::Error> {
     let lease_owner = lease_owner.trim();
@@ -129,7 +129,7 @@ pub async fn lease_webhook_lifecycle_outbox_batch(
         ));
     }
     let limit = limit.clamp(1, MAX_WEBHOOK_LIFECYCLE_OUTBOX_BATCH_LIMIT);
-    let lease_seconds = lease_duration.num_seconds().clamp(1, 60 * 60);
+    let lease_seconds = lease_duration.whole_seconds().clamp(1, 60 * 60);
     let lease_token = Uuid::now_v7();
     let events = sqlx::query_as::<_, WebhookLifecycleOutboxRow>(
         "with candidates as (
@@ -178,9 +178,9 @@ pub async fn renew_webhook_lifecycle_outbox_lease(
     postgres: &PgPool,
     outbox_id: Uuid,
     lease_token: Uuid,
-    lease_duration: chrono::Duration,
+    lease_duration: time::SignedDuration,
 ) -> Result<bool, sqlx::Error> {
-    let lease_seconds = lease_duration.num_seconds().clamp(1, 60 * 60);
+    let lease_seconds = lease_duration.whole_seconds().clamp(1, 60 * 60);
     let result = sqlx::query(
         "update webhook_lifecycle_outbox
          set lease_expires_at = now() + make_interval(secs => $3::double precision),
@@ -293,7 +293,7 @@ pub async fn fail_webhook_lifecycle_outbox_dispatch(
 pub struct WebhookLifecycleOutboxFailure<'a> {
     pub outbox_id: Uuid,
     pub lease_token: Uuid,
-    pub retry_at: DateTime<Utc>,
+    pub retry_at: Timestamp,
     pub error_code: &'a str,
     pub error_message: &'a str,
     pub max_attempts: i32,
@@ -304,7 +304,7 @@ pub struct WebhookLifecycleOutboxFailure<'a> {
 /// Dead-letter and explicitly resolved rows are retained for operator audit.
 pub async fn prune_dispatched_webhook_lifecycle_outbox(
     postgres: &PgPool,
-    dispatched_before: DateTime<Utc>,
+    dispatched_before: Timestamp,
     limit: i64,
 ) -> Result<u64, sqlx::Error> {
     let limit = limit.clamp(1, 10_000);

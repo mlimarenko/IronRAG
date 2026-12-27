@@ -43,7 +43,7 @@ use crate::{
         content::snapshot::{
             SnapshotBodySpool, authorize_snapshot_history_export,
             mark_snapshot_import_operation_failed, mark_snapshot_import_operation_ready,
-            snapshot_result_payload, spool_snapshot_body,
+            snapshot_result_payload, snapshot_timestamp, spool_snapshot_body,
         },
         router_support::ApiError,
     },
@@ -276,8 +276,7 @@ pub async fn export_workspace_snapshot(
     let stream = tokio_util::io::ReaderStream::new(reader);
     let body = Body::from_stream(stream);
 
-    let filename =
-        format!("workspace-{}-{}.tar", workspace.slug, chrono::Utc::now().format("%Y%m%dT%H%M%S"));
+    let filename = format!("workspace-{}-{}.tar", workspace.slug, snapshot_timestamp()?);
     let disposition = format!("attachment; filename=\"{filename}\"");
     // Plain (uncompressed) tar — the embedded library archives are already
     // zstd. Content-Encoding: identity opts out of the global CompressionLayer.

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -17,7 +17,7 @@ pub struct AuditEvent {
     pub result_kind: String,
     pub request_id: Option<String>,
     pub trace_id: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub redacted_message: Option<String>,
 }
 
@@ -30,7 +30,7 @@ pub struct AuditEventInternalView {
     pub result_kind: String,
     pub request_id: Option<String>,
     pub trace_id: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub redacted_message: Option<String>,
     pub internal_message: Option<String>,
 }
@@ -44,7 +44,7 @@ pub struct AuditEventRedactedView {
     pub result_kind: String,
     pub request_id: Option<String>,
     pub trace_id: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub redacted_message: Option<String>,
 }
 

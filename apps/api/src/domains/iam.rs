@@ -1,5 +1,5 @@
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use time::SignedDuration;
 use uuid::Uuid;
 
 /// Browser session lifetime policy.
@@ -23,11 +23,11 @@ pub struct SessionLifetimePolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionLifetimeSnapshot {
     /// Absolute deadline stamped at sign-in.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: ironrag_contracts::Timestamp,
     /// Last authenticated request seen on this session.
-    pub last_seen_at: DateTime<Utc>,
+    pub last_seen_at: ironrag_contracts::Timestamp,
     /// Set when the session was signed out or revoked by an operator.
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<ironrag_contracts::Timestamp>,
 }
 
 /// Why a session may or may not authenticate a request.
@@ -53,18 +53,21 @@ impl SessionLifetimeState {
 /// Convert a configured hour count into a duration, clamping a nonsensical
 /// value to at least one hour so a misconfigured deployment cannot end up
 /// expiring every session the instant it is issued.
-fn ttl_duration(hours: u64) -> Duration {
-    let hours = i64::try_from(hours.max(1)).unwrap_or(i64::MAX);
-    Duration::try_hours(hours).unwrap_or(Duration::MAX)
+fn ttl_duration(hours: u64) -> SignedDuration {
+    let seconds = hours.max(1).saturating_mul(3600);
+    SignedDuration::seconds(i64::try_from(seconds).unwrap_or(i64::MAX))
 }
 
 impl SessionLifetimePolicy {
     /// Absolute deadline to stamp on a session issued at `issued_at`.
     #[must_use]
-    pub fn absolute_expiry_at(self, issued_at: DateTime<Utc>) -> DateTime<Utc> {
+    pub fn absolute_expiry_at(
+        self,
+        issued_at: ironrag_contracts::Timestamp,
+    ) -> ironrag_contracts::Timestamp {
         issued_at
-            .checked_add_signed(ttl_duration(self.absolute_ttl_hours))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+            .checked_add(ttl_duration(self.absolute_ttl_hours))
+            .unwrap_or(ironrag_contracts::Timestamp::MAX)
     }
 
     /// Decide whether a stored session may still authenticate a request at
@@ -73,7 +76,7 @@ impl SessionLifetimePolicy {
     pub fn evaluate(
         self,
         snapshot: SessionLifetimeSnapshot,
-        now: DateTime<Utc>,
+        now: ironrag_contracts::Timestamp,
     ) -> SessionLifetimeState {
         if snapshot.revoked_at.is_some() {
             return SessionLifetimeState::Revoked;
@@ -83,8 +86,8 @@ impl SessionLifetimePolicy {
         }
         let idle_deadline = snapshot
             .last_seen_at
-            .checked_add_signed(ttl_duration(self.idle_ttl_hours))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            .checked_add(ttl_duration(self.idle_ttl_hours))
+            .unwrap_or(ironrag_contracts::Timestamp::MAX);
         if now >= idle_deadline {
             return SessionLifetimeState::IdleExpired;
         }
@@ -118,8 +121,8 @@ pub struct WorkspaceMembership {
     pub workspace_id: Uuid,
     pub principal_id: Uuid,
     pub membership_state: String,
-    pub joined_at: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub joined_at: ironrag_contracts::Timestamp,
+    pub ended_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -128,7 +131,7 @@ pub struct Principal {
     pub principal_kind: PrincipalKind,
     pub display_label: String,
     pub status: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -138,7 +141,7 @@ pub struct ApiToken {
     pub label: String,
     pub token_prefix: String,
     pub status: String,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -148,7 +151,7 @@ pub struct Grant {
     pub resource_kind: GrantResourceKind,
     pub resource_id: Uuid,
     pub permission_kind: String,
-    pub granted_at: DateTime<Utc>,
+    pub granted_at: ironrag_contracts::Timestamp,
 }
 
 #[cfg(test)]
@@ -160,8 +163,8 @@ mod tests {
     const POLICY: SessionLifetimePolicy =
         SessionLifetimePolicy { idle_ttl_hours: 72, absolute_ttl_hours: 720 };
 
-    fn at(hours_from_epoch: i64) -> DateTime<Utc> {
-        DateTime::<Utc>::UNIX_EPOCH + Duration::hours(hours_from_epoch)
+    fn at(hours_from_epoch: i64) -> ironrag_contracts::Timestamp {
+        ironrag_contracts::Timestamp::UNIX_EPOCH + SignedDuration::hours(hours_from_epoch)
     }
 
     fn snapshot(expires_at_hours: i64, last_seen_at_hours: i64) -> SessionLifetimeSnapshot {
@@ -243,6 +246,15 @@ mod tests {
             SessionLifetimeState::Active,
             "a session must not be dead the instant it is issued",
         );
+    }
+
+    #[test]
+    fn extreme_lifetimes_saturate_without_bypassing_absolute_expiry() {
+        let policy =
+            SessionLifetimePolicy { idle_ttl_hours: u64::MAX, absolute_ttl_hours: u64::MAX };
+        assert_eq!(policy.absolute_expiry_at(at(0)), ironrag_contracts::Timestamp::MAX);
+        assert_eq!(policy.evaluate(snapshot(1, 0), at(0)), SessionLifetimeState::Active);
+        assert_eq!(policy.evaluate(snapshot(1, 0), at(1)), SessionLifetimeState::AbsoluteExpired);
     }
 
     #[test]

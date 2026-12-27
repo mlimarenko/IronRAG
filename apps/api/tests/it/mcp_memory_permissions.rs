@@ -651,7 +651,7 @@ impl McpPermissionsFixture {
         .await?
         .context("missing seeded execution")?;
         // Debug reads first validate the execution's persisted provenance.
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         self.state
             .context_store
             .upsert_bundle(&KnowledgeContextBundleRow {
@@ -682,7 +682,7 @@ impl McpPermissionsFixture {
                 iterations: Vec::new(),
                 total_iterations: 0,
                 final_answer: Some(answer.to_owned()),
-                captured_at: chrono::Utc::now(),
+                captured_at: ironrag_contracts::Timestamp::now(),
                 query_ir: None,
                 agent_loop: None,
                 spans: Vec::new(),

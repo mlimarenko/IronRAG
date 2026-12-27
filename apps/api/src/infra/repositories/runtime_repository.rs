@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
 
@@ -26,8 +26,8 @@ struct RuntimeExecutionRowRecord {
     parallel_action_limit: i32,
     failure_code: Option<String>,
     failure_summary_redacted: Option<String>,
-    accepted_at: DateTime<Utc>,
-    completed_at: Option<DateTime<Utc>>,
+    accepted_at: Timestamp,
+    completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -46,8 +46,8 @@ pub struct RuntimeExecutionRow {
     pub parallel_action_limit: i32,
     pub failure_code: Option<String>,
     pub failure_summary_redacted: Option<String>,
-    pub accepted_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub accepted_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -59,8 +59,8 @@ struct RuntimeStageRecordRowRecord {
     attempt_no: i32,
     stage_state_key: String,
     deterministic: bool,
-    started_at: DateTime<Utc>,
-    completed_at: Option<DateTime<Utc>>,
+    started_at: Timestamp,
+    completed_at: Option<Timestamp>,
     input_summary_json: serde_json::Value,
     output_summary_json: serde_json::Value,
     failure_code: Option<String>,
@@ -76,8 +76,8 @@ pub struct RuntimeStageRecordRow {
     pub attempt_no: i32,
     pub stage_state: RuntimeStageState,
     pub deterministic: bool,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     pub input_summary_json: serde_json::Value,
     pub output_summary_json: serde_json::Value,
     pub failure_code: Option<String>,
@@ -96,7 +96,7 @@ struct RuntimeActionRecordRowRecord {
     tool_name: Option<String>,
     usage_json: Option<serde_json::Value>,
     summary_json: serde_json::Value,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -111,7 +111,7 @@ pub struct RuntimeActionRecordRow {
     pub tool_name: Option<String>,
     pub usage_json: Option<serde_json::Value>,
     pub summary_json: serde_json::Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -124,7 +124,7 @@ struct RuntimePolicyDecisionRowRecord {
     decision_kind_key: String,
     reason_code: String,
     reason_summary_redacted: String,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -137,7 +137,7 @@ pub struct RuntimePolicyDecisionRow {
     pub decision_kind: RuntimeDecisionKind,
     pub reason_code: String,
     pub reason_summary_redacted: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -166,7 +166,7 @@ pub struct UpdateRuntimeExecution<'a> {
     pub turn_count: i32,
     pub failure_code: Option<&'a str>,
     pub failure_summary_redacted: Option<&'a str>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -178,8 +178,8 @@ pub struct NewRuntimeStageRecord<'a> {
     pub attempt_no: i32,
     pub stage_state: &'a str,
     pub deterministic: bool,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     pub input_summary_json: serde_json::Value,
     pub output_summary_json: serde_json::Value,
     pub failure_code: Option<&'a str>,

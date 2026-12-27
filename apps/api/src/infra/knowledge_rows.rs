@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -30,7 +30,7 @@ pub struct LibraryGenerationSignals {
     #[serde(default)]
     pub has_ready_graph: bool,
     #[serde(default)]
-    pub latest_created_at: Option<DateTime<Utc>>,
+    pub latest_created_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -58,9 +58,9 @@ pub struct KnowledgeDocumentRow {
     /// (`primary` | `attachment` | `attached_context`).
     #[serde(default = "default_document_role")]
     pub document_role: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub deleted_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub deleted_at: Option<Timestamp>,
 }
 
 impl KnowledgeDocumentRow {
@@ -101,11 +101,11 @@ pub struct KnowledgeRevisionRow {
     pub text_state: String,
     pub vector_state: String,
     pub graph_state: String,
-    pub text_readable_at: Option<DateTime<Utc>>,
-    pub vector_ready_at: Option<DateTime<Utc>>,
-    pub graph_ready_at: Option<DateTime<Utc>>,
+    pub text_readable_at: Option<Timestamp>,
+    pub vector_ready_at: Option<Timestamp>,
+    pub graph_ready_at: Option<Timestamp>,
     pub superseded_by_revision_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Slim projection used by the prepared-segments inspector to
@@ -167,12 +167,12 @@ pub struct KnowledgeChunkRow {
     /// only; None for non-temporal sources). Mirrored from
     /// `content_chunk.occurred_at` so search can hard-bound by time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub occurred_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub occurred_at: Option<Timestamp>,
     /// Latest record timestamp aggregated into this chunk. Equals
     /// `occurred_at` for single-record chunks; None when `occurred_at`
     /// is None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub occurred_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub occurred_until: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -189,8 +189,8 @@ pub struct KnowledgeStructuredRevisionRow {
     pub chunk_count: i32,
     pub typed_fact_count: i32,
     pub outline_json: serde_json::Value,
-    pub prepared_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub prepared_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -212,8 +212,8 @@ pub struct KnowledgeStructuredBlockRow {
     pub parent_block_id: Option<Uuid>,
     pub table_coordinates_json: Option<serde_json::Value>,
     pub code_language: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -237,8 +237,8 @@ pub struct KnowledgeTechnicalFactRow {
     pub confidence: Option<f64>,
     pub extraction_kind: String,
     pub conflict_group_id: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -250,7 +250,7 @@ pub struct KnowledgeLibraryGenerationRow {
     pub active_vector_generation: i64,
     pub active_graph_generation: i64,
     pub degraded_state: String,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 pub const KNOWLEDGE_CHUNK_VECTOR_KIND: &str = "chunk_embedding";
@@ -270,16 +270,16 @@ pub struct KnowledgeChunkVectorRow {
     pub dimensions: i32,
     pub vector: Vec<f32>,
     pub freshness_generation: i64,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Mirror of `KnowledgeChunkRow.occurred_at` so the ANN post-filter
     /// can hard-bound by time without a per-candidate `DOCUMENT()`
     /// lookup. JSONL ingest only; None for non-temporal sources.
     /// (Architect-amendment-1.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub occurred_at: Option<DateTime<Utc>>,
+    pub occurred_at: Option<Timestamp>,
     /// Mirror of `KnowledgeChunkRow.occurred_until`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub occurred_until: Option<DateTime<Utc>>,
+    pub occurred_until: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -295,7 +295,7 @@ pub struct KnowledgeEntityVectorRow {
     pub dimensions: i32,
     pub vector: Vec<f32>,
     pub freshness_generation: i64,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -468,8 +468,8 @@ pub struct KnowledgeEntityCandidateRow {
     pub confidence: Option<f64>,
     pub extraction_method: String,
     pub candidate_state: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -490,8 +490,8 @@ pub struct KnowledgeRelationCandidateRow {
     pub confidence: Option<f64>,
     pub extraction_method: String,
     pub candidate_state: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -510,8 +510,8 @@ pub struct KnowledgeEntityRow {
     pub support_count: i64,
     pub freshness_generation: i64,
     pub entity_state: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -526,8 +526,8 @@ pub struct KnowledgeRelationRow {
     pub contradiction_state: String,
     pub freshness_generation: i64,
     pub relation_state: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -555,8 +555,8 @@ pub struct KnowledgeEvidenceRow {
     pub confidence: Option<f64>,
     pub evidence_state: String,
     pub freshness_generation: i64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -607,8 +607,8 @@ pub struct NewKnowledgeEntityCandidate {
     pub confidence: Option<f64>,
     pub extraction_method: String,
     pub candidate_state: String,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -627,8 +627,8 @@ pub struct NewKnowledgeRelationCandidate {
     pub confidence: Option<f64>,
     pub extraction_method: String,
     pub candidate_state: String,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -645,8 +645,8 @@ pub struct NewKnowledgeEntity {
     pub support_count: i64,
     pub freshness_generation: i64,
     pub entity_state: String,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -661,8 +661,8 @@ pub struct NewKnowledgeRelation {
     pub contradiction_state: String,
     pub freshness_generation: i64,
     pub relation_state: String,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -684,8 +684,8 @@ pub struct NewKnowledgeEvidence {
     pub confidence: Option<f64>,
     pub evidence_state: String,
     pub freshness_generation: i64,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -706,8 +706,8 @@ pub struct KnowledgeContextBundleRow {
     pub freshness_snapshot: serde_json::Value,
     pub candidate_summary: serde_json::Value,
     pub assembly_diagnostics: serde_json::Value,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -723,8 +723,8 @@ pub struct KnowledgeRetrievalTraceRow {
     pub dropped_reasons: serde_json::Value,
     pub timing_breakdown: serde_json::Value,
     pub diagnostics_json: serde_json::Value,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -734,7 +734,7 @@ pub struct KnowledgeBundleChunkEdgeRow {
     pub rank: i32,
     pub score: f64,
     pub inclusion_reason: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -744,7 +744,7 @@ pub struct KnowledgeBundleEntityEdgeRow {
     pub rank: i32,
     pub score: f64,
     pub inclusion_reason: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -754,7 +754,7 @@ pub struct KnowledgeBundleRelationEdgeRow {
     pub rank: i32,
     pub score: f64,
     pub inclusion_reason: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -764,7 +764,7 @@ pub struct KnowledgeBundleEvidenceEdgeRow {
     pub rank: i32,
     pub score: f64,
     pub inclusion_reason: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -774,7 +774,7 @@ pub struct KnowledgeBundleChunkReferenceRow {
     pub rank: i32,
     pub score: f64,
     pub inclusion_reason: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -784,7 +784,7 @@ pub struct KnowledgeBundleEntityReferenceRow {
     pub rank: i32,
     pub score: f64,
     pub inclusion_reason: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -794,7 +794,7 @@ pub struct KnowledgeBundleRelationReferenceRow {
     pub rank: i32,
     pub score: f64,
     pub inclusion_reason: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -804,7 +804,7 @@ pub struct KnowledgeBundleEvidenceReferenceRow {
     pub rank: i32,
     pub score: f64,
     pub inclusion_reason: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

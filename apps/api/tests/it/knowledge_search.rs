@@ -10,7 +10,6 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -94,7 +93,7 @@ async fn seed_structured_artifact(
         source_text,
         chunk_count,
     } = seed;
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let span_end = i32::try_from(source_text.chars().count())
         .context("prepared search fixture text length exceeds i32")?;
     store
@@ -529,7 +528,7 @@ async fn exact_profile_dimension_claim_is_durable_unique_and_ignores_legacy_keys
             dimensions: 3,
             vector: vec![0.1, 0.2, 0.3],
             freshness_generation: 1,
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
             occurred_at: None,
             occurred_until: None,
         };
@@ -646,7 +645,7 @@ async fn empty_library_vector_purge_removes_stale_rows_and_manifests_without_a_d
                 dimensions: 3,
                 vector: vec![0.1, 0.2, 0.3],
                 freshness_generation: 1,
-                created_at: Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
                 occurred_at: None,
                 occurred_until: None,
             })
@@ -663,7 +662,7 @@ async fn empty_library_vector_purge_removes_stale_rows_and_manifests_without_a_d
                 dimensions: 3,
                 vector: vec![0.3, 0.2, 0.1],
                 freshness_generation: 1,
-                created_at: Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
             })
             .await?;
         let source_version = repositories::catalog_repository::get_library_source_truth_version(
@@ -765,7 +764,7 @@ async fn fenced_vector_write_rolls_back_manifest_and_rows_after_source_drift() -
             dimensions: 3,
             vector: vec![0.1, 0.2, 0.3],
             freshness_generation: 1,
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
             occurred_at: None,
             occurred_until: None,
         };
@@ -830,7 +829,7 @@ async fn revision_scoped_vector_delete_survives_unrelated_source_advance() -> Re
                 dimensions: 3,
                 vector: vec![0.1 + index as f32 * 0.1, 0.2, 0.3],
                 freshness_generation: 1,
-                created_at: Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
                 occurred_at: None,
                 occurred_until: None,
             })
@@ -915,7 +914,7 @@ async fn revision_delete_and_neighbor_write_progress_during_scheduled_graph_rebu
             embedding_model_key: synthetic_embedding_profile_key(Uuid::now_v7()),
             vector_kind: KNOWLEDGE_CHUNK_VECTOR_KIND.to_string(),
             dimensions: 3, vector: vec![0.1, 0.2, 0.3],
-            freshness_generation: 1, created_at: Utc::now(),
+            freshness_generation: 1, created_at: ironrag_contracts::Timestamp::now(),
             occurred_at: None, occurred_until: None,
         }).await?;
         let source_version =
@@ -924,7 +923,7 @@ async fn revision_delete_and_neighbor_write_progress_during_scheduled_graph_rebu
         let guard = match acquire_runtime_library_graph_rebuild_guard(
             &fixture.postgres,
             library_id,
-            Policy::Scheduled { deadline: Utc::now() + chrono::Duration::seconds(30) },
+            Policy::Scheduled { deadline: ironrag_contracts::Timestamp::now() + time::SignedDuration::seconds(30) },
         )
         .await? {
             Outcome::Acquired(guard) => guard,
@@ -951,7 +950,7 @@ async fn revision_delete_and_neighbor_write_progress_during_scheduled_graph_rebu
                         embedding_model_key: profile,
                         vector_kind: KNOWLEDGE_CHUNK_VECTOR_KIND.to_string(),
                         dimensions: 3, vector: vec![0.1, 0.2, 0.3],
-                        freshness_generation: 1, created_at: Utc::now(),
+                        freshness_generation: 1, created_at: ironrag_contracts::Timestamp::now(),
                         occurred_at: None, occurred_until: None,
                     },
                 )).await.context("neighbor vector write blocked")??;
@@ -1017,7 +1016,7 @@ async fn global_vector_mutations_release_advisory_locks_while_scheduled_rebuild_
                 let guard = match acquire_runtime_library_graph_rebuild_guard(
                     &fixture.postgres,
                     library_id,
-                    Policy::Scheduled { deadline: Utc::now() + chrono::Duration::seconds(30) },
+                    Policy::Scheduled { deadline: ironrag_contracts::Timestamp::now() + time::SignedDuration::seconds(30) },
                 )
                 .await?
                 {
@@ -1077,7 +1076,7 @@ async fn global_vector_mutations_release_advisory_locks_while_scheduled_rebuild_
                                     dimensions: 3,
                                     vector: vec![0.1, 0.2, 0.3],
                                     freshness_generation: 1,
-                                    created_at: Utc::now(),
+                                    created_at: ironrag_contracts::Timestamp::now(),
                                     occurred_at: None,
                                     occurred_until: None,
                                 }],
@@ -1102,7 +1101,7 @@ async fn global_vector_mutations_release_advisory_locks_while_scheduled_rebuild_
                                     dimensions: 3,
                                     vector: vec![0.1, 0.2, 0.3],
                                     freshness_generation: 1,
-                                    created_at: Utc::now(),
+                                    created_at: ironrag_contracts::Timestamp::now(),
                                 }],
                                 &VectorWriteFence {
                                     expected_source_truth_version: source,
@@ -1149,7 +1148,7 @@ async fn global_vector_mutations_release_advisory_locks_while_scheduled_rebuild_
                             embedding_model_key: synthetic_embedding_profile_key(Uuid::now_v7()),
                             vector_kind: KNOWLEDGE_CHUNK_VECTOR_KIND.to_string(),
                             dimensions: 3, vector: vec![0.1, 0.2, 0.3],
-                            freshness_generation: 1, created_at: Utc::now(),
+                            freshness_generation: 1, created_at: ironrag_contracts::Timestamp::now(),
                             occurred_at: None, occurred_until: None,
                         },
                     )).await.context("neighbor vector write blocked during row contention")??;
@@ -1197,7 +1196,7 @@ async fn empty_purge_wins_before_queued_cross_replica_ingest_write() -> Result<(
                 dimensions: 3,
                 vector: vec![0.1, 0.2, 0.3],
                 freshness_generation: 1,
-                created_at: Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
                 occurred_at: None,
                 occurred_until: None,
             })
@@ -1250,7 +1249,7 @@ async fn empty_purge_wins_before_queued_cross_replica_ingest_write() -> Result<(
             dimensions: 3,
             vector: vec![0.3, 0.2, 0.1],
             freshness_generation: 1,
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
             occurred_at: None,
             occurred_until: None,
         };
@@ -1342,7 +1341,7 @@ async fn attempt_owned_cleanup_deletes_only_exact_vector_ids_and_reconciles_mani
             dimensions: 3,
             vector: vec![0.1, 0.2, 0.3],
             freshness_generation: 1,
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
             occurred_at: None,
             occurred_until: None,
         })
@@ -1501,7 +1500,7 @@ async fn latest_ingest_attempt_replaces_one_logical_vector_and_fences_stale_writ
             dimensions: 3,
             vector: vec![0.1, 0.2, 0.3],
             freshness_generation: 1,
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
             occurred_at: None,
             occurred_until: None,
         };
@@ -1589,7 +1588,7 @@ async fn latest_ingest_attempt_replaces_one_logical_vector_and_fences_stale_writ
         let mut new_row = old_row.clone();
         new_row.vector_id = new_vector_id;
         new_row.vector = vec![0.3, 0.2, 0.1];
-        new_row.created_at = Utc::now();
+        new_row.created_at = ironrag_contracts::Timestamp::now();
         fixture
             .search_store
             .upsert_chunk_vectors_bulk_fenced(
@@ -1757,8 +1756,8 @@ async fn graph_projection_reset_is_atomic_and_reconciles_entity_vector_manifest(
                     support_count: 1,
                     freshness_generation: 1,
                     entity_state: "active".to_string(),
-                    created_at: Some(Utc::now()),
-                    updated_at: Some(Utc::now()),
+                    created_at: Some(ironrag_contracts::Timestamp::now()),
+                    updated_at: Some(ironrag_contracts::Timestamp::now()),
                 })
                 .await?;
             fixture
@@ -1773,7 +1772,7 @@ async fn graph_projection_reset_is_atomic_and_reconciles_entity_vector_manifest(
                     dimensions: 3,
                     vector,
                     freshness_generation: 1,
-                    created_at: Utc::now(),
+                    created_at: ironrag_contracts::Timestamp::now(),
                 })
                 .await?;
         }
@@ -1895,7 +1894,7 @@ async fn graph_projection_reset_is_atomic_and_reconciles_entity_vector_manifest(
                 dimensions: 3,
                 vector: vec![0.2, 0.3, 0.1],
                 freshness_generation: 2,
-                created_at: Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
             }])
             .await?;
         let mut shared_vector_writer = fixture.postgres.begin().await?;
@@ -1968,8 +1967,8 @@ async fn graph_projection_reset_is_atomic_and_reconciles_entity_vector_manifest(
                 support_count: 1,
                 freshness_generation: 2,
                 entity_state: "active".to_string(),
-                created_at: Some(Utc::now()),
-                updated_at: Some(Utc::now()),
+                created_at: Some(ironrag_contracts::Timestamp::now()),
+                updated_at: Some(ironrag_contracts::Timestamp::now()),
             })
             .await?;
 
@@ -1985,7 +1984,7 @@ async fn graph_projection_reset_is_atomic_and_reconciles_entity_vector_manifest(
                 dimensions: 3,
                 vector: vec![0.1, 0.2, 0.3],
                 freshness_generation: 1,
-                created_at: Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
             }])
             .await;
         assert!(
@@ -2028,8 +2027,8 @@ async fn graph_projection_reset_is_atomic_and_reconciles_entity_vector_manifest(
                 support_count: 1,
                 freshness_generation: 1,
                 entity_state: "active".to_string(),
-                created_at: Some(Utc::now()),
-                updated_at: Some(Utc::now()),
+                created_at: Some(ironrag_contracts::Timestamp::now()),
+                updated_at: Some(ironrag_contracts::Timestamp::now()),
             })
             .await?;
         fixture
@@ -2044,7 +2043,7 @@ async fn graph_projection_reset_is_atomic_and_reconciles_entity_vector_manifest(
                 dimensions: 3,
                 vector: vec![0.3, 0.2, 0.1],
                 freshness_generation: 1,
-                created_at: Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
             })
             .await?;
         sqlx::raw_sql(
@@ -2097,7 +2096,7 @@ struct VectorPairSeed<'a> {
     embedding_model_key: &'a str,
     vector: Vec<f32>,
     freshness_generation: i64,
-    created_at: DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
 }
 
 async fn upsert_vector_pair(search_store: &PgSearchStore, seed: VectorPairSeed<'_>) -> Result<()> {
@@ -2716,7 +2715,7 @@ async fn seed_search_document_chunk(
     workspace_id: Uuid,
     library_id: Uuid,
     ids: &SearchSeedIds,
-    now: DateTime<Utc>,
+    now: ironrag_contracts::Timestamp,
 ) -> Result<()> {
     let SearchSeedIds { document_id, revision_id, chunk_id, .. } = *ids;
     state
@@ -2971,7 +2970,7 @@ async fn seed_entity_source_support(
             == Some(revision_id),
         "entity evidence must belong to a canonical publication"
     );
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     fixture
         .graph_store
         .upsert_evidence_with_edges(
@@ -3013,7 +3012,7 @@ async fn seed_search_technical_fact(
     workspace_id: Uuid,
     library_id: Uuid,
     ids: &SearchSeedIds,
-    now: DateTime<Utc>,
+    now: ironrag_contracts::Timestamp,
 ) -> Result<()> {
     let SearchSeedIds { fact_id, chunk_id, document_id, revision_id, .. } = *ids;
     state
@@ -3054,7 +3053,7 @@ async fn seed_search_graph_anchors(
     workspace_id: Uuid,
     library_id: Uuid,
     ids: &SearchSeedIds,
-    now: DateTime<Utc>,
+    now: ironrag_contracts::Timestamp,
 ) -> Result<()> {
     let SearchSeedIds { entity_id, relation_id, .. } = *ids;
     state
@@ -3119,7 +3118,7 @@ async fn seed_search_vectors_and_evidence(
     library_id: Uuid,
     ids: &SearchSeedIds,
     embedding_profile_key: &str,
-    now: DateTime<Utc>,
+    now: ironrag_contracts::Timestamp,
 ) -> Result<()> {
     let SearchSeedIds {
         document_id,
@@ -3298,7 +3297,7 @@ impl KnowledgeSearchHttpFixture {
             mint_library_read_token(&state.persistence.postgres, workspace_id, library_id).await?;
 
         let ids = SearchSeedIds::new();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         if seed_sources {
             seed_search_document_chunk(&state, workspace_id, library_id, &ids, now).await?;
@@ -3375,7 +3374,7 @@ impl KnowledgeSearchHttpFixture {
 
     async fn seed_vector_only_source(&self) -> Result<SearchSeedIds> {
         let ids = SearchSeedIds::new();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         seed_search_document_chunk(&self.state, self.workspace_id, self.library_id, &ids, now)
             .await?;
         let text = "neutral unrelated source";
@@ -3673,7 +3672,7 @@ async fn retained_chunk_source_membership_requires_exact_scope_owner_and_revisio
             fixture.workspace_id,
             foreign.id,
             &foreign_ids,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await?;
         let foreign_source = SelectedChunkSource {
@@ -3745,7 +3744,7 @@ async fn library_generation_signals_count_authoritative_chunk_embedding_vectors(
         let chunk_id = Uuid::now_v7();
         let model_catalog_id = Uuid::now_v7();
         let embedding_profile_key = synthetic_embedding_profile_key(model_catalog_id);
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         fixture
             .document_store
@@ -3870,7 +3869,7 @@ async fn vector_ready_revisions_missing_chunk_vectors_are_listed_by_document() -
         let replaced_head_chunk_id = Uuid::now_v7();
         let model_catalog_id = Uuid::now_v7();
         let embedding_profile_key = synthetic_embedding_profile_key(model_catalog_id);
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         // Every revision and chunk points at a logical document, so seed the
         // parent `knowledge_document` rows before the revisions to satisfy the
@@ -4367,7 +4366,7 @@ async fn lexical_chunk_search_stays_library_scoped() -> Result<()> {
         let distractor_document_id = Uuid::now_v7();
         let distractor_revision_id = Uuid::now_v7();
         let distractor_chunk_id = Uuid::now_v7();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         fixture
             .document_store
@@ -4641,8 +4640,8 @@ async fn lexical_chunk_search_hydrates_only_the_temporally_matching_readable_rev
         let current_revision_id = Uuid::now_v7();
         let stale_chunk_id = Uuid::now_v7();
         let current_chunk_id = Uuid::now_v7();
-        let now = Utc::now();
-        let occurred_at = now - chrono::TimeDelta::minutes(5);
+        let now = ironrag_contracts::Timestamp::now();
+        let occurred_at = now - time::SignedDuration::minutes(5);
         let token = "AlphaLedger_7";
         let current_content = "AlphaLedger_7 current ledger entry";
         let stale_content = "AlphaLedger_7 stale ledger entry";
@@ -4698,11 +4697,11 @@ async fn lexical_chunk_search_hydrates_only_the_temporally_matching_readable_rev
                 text_state: "text_readable".to_string(),
                 vector_state: "accepted".to_string(),
                 graph_state: "accepted".to_string(),
-                text_readable_at: Some(now - chrono::TimeDelta::seconds(1)),
+                text_readable_at: Some(now - time::SignedDuration::seconds(1)),
                 vector_ready_at: None,
                 graph_ready_at: None,
                 superseded_by_revision_id: None,
-                created_at: now - chrono::TimeDelta::seconds(1),
+                created_at: now - time::SignedDuration::seconds(1),
             },
             KnowledgeRevisionRow {
                 revision_id: current_revision_id,
@@ -4858,7 +4857,7 @@ async fn lexical_chunk_search_hydrates_only_the_temporally_matching_readable_rev
                 query: token,
                 query_origin: LexicalQueryOrigin::UserQuery,
                 limit: 4,
-                temporal_start: Some(occurred_at + chrono::TimeDelta::microseconds(1)),
+                temporal_start: Some(occurred_at + time::SignedDuration::microseconds(1)),
                 temporal_end: None,
                 text_search_config: None,
             })
@@ -4887,7 +4886,7 @@ async fn chunk_and_entity_vectors_roundtrip_with_generation_order() -> Result<()
             let entity_id = Uuid::now_v7();
             let model_catalog_id = Uuid::now_v7();
             let embedding_profile_key = synthetic_embedding_profile_key(model_catalog_id);
-            let now = Utc::now();
+            let now = ironrag_contracts::Timestamp::now();
 
             fixture
                 .document_store
@@ -5030,7 +5029,7 @@ async fn chunk_and_entity_vectors_roundtrip_with_generation_order() -> Result<()
                     dimensions: 3,
                     vector: vec![0.9, 0.8, 0.7],
                     freshness_generation: 2,
-                    created_at: now + chrono::TimeDelta::seconds(1),
+                    created_at: now + time::SignedDuration::seconds(1),
                     occurred_at: None,
                     occurred_until: None,
                 })
@@ -5065,7 +5064,7 @@ async fn chunk_and_entity_vectors_roundtrip_with_generation_order() -> Result<()
                     dimensions: 3,
                     vector: vec![2.0, 2.0, 2.0],
                     freshness_generation: 2,
-                    created_at: now + chrono::TimeDelta::seconds(1),
+                    created_at: now + time::SignedDuration::seconds(1),
                 })
                 .await
                 .context("failed to insert generation 2 entity vector")?;
@@ -5201,7 +5200,7 @@ async fn revision_replacement_updates_readiness_and_chunk_search_surface() -> Re
         let revision_two_id = Uuid::now_v7();
         let chunk_one_id = Uuid::now_v7();
         let chunk_two_id = Uuid::now_v7();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         fixture
             .document_store
@@ -5329,11 +5328,11 @@ async fn revision_replacement_updates_readiness_and_chunk_search_surface() -> Re
                 text_state: "text_readable".to_string(),
                 vector_state: "ready".to_string(),
                 graph_state: "ready".to_string(),
-                text_readable_at: Some(now + chrono::TimeDelta::seconds(1)),
-                vector_ready_at: Some(now + chrono::TimeDelta::seconds(1)),
-                graph_ready_at: Some(now + chrono::TimeDelta::seconds(1)),
+                text_readable_at: Some(now + time::SignedDuration::seconds(1)),
+                vector_ready_at: Some(now + time::SignedDuration::seconds(1)),
+                graph_ready_at: Some(now + time::SignedDuration::seconds(1)),
                 superseded_by_revision_id: None,
-                created_at: now + chrono::TimeDelta::seconds(1),
+                created_at: now + time::SignedDuration::seconds(1),
             })
             .await
             .context("failed to insert revision two")?;
@@ -5590,7 +5589,7 @@ async fn search_query_evidence_ranks_typed_facts_for_url_endpoint_method_and_par
         let method_fact_id = Uuid::now_v7();
         let parameter_fact_id = Uuid::now_v7();
         let distractor_parameter_fact_id = Uuid::now_v7();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         fixture
             .state
@@ -5777,7 +5776,7 @@ async fn test_two_libraries_different_dims_isolated() -> Result<()> {
         let revision_b_id = Uuid::now_v7();
         let profile_a_key = synthetic_embedding_profile_key(Uuid::now_v7());
         let profile_b_key = synthetic_embedding_profile_key(Uuid::now_v7());
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         // Library A writes a dim-3 vector.
         fixture
@@ -6031,8 +6030,8 @@ async fn abandoned_vector_recovery_commits_progress_beyond_one_manifest_batch() 
                 support_count: 1,
                 freshness_generation: 1,
                 entity_state: "active".to_string(),
-                created_at: Some(Utc::now()),
-                updated_at: Some(Utc::now()),
+                created_at: Some(ironrag_contracts::Timestamp::now()),
+                updated_at: Some(ironrag_contracts::Timestamp::now()),
             })
             .await?;
         let source_truth_version =
@@ -6142,7 +6141,7 @@ async fn staged_vector_promotion_is_atomic_across_chunk_and_entity_lanes() -> Re
         let same_dimension_orphan_entity_id = Uuid::now_v7();
         let document_id = Uuid::now_v7();
         let revision_id = Uuid::now_v7();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         fixture
             .document_store
@@ -6878,9 +6877,9 @@ async fn staged_vector_promotion_is_atomic_across_chunk_and_entity_lanes() -> Re
 
 struct ChannelReadinessStates<'a> {
     vector_state: &'a str,
-    vector_ready_at: Option<DateTime<Utc>>,
+    vector_ready_at: Option<ironrag_contracts::Timestamp>,
     graph_state: &'a str,
-    graph_ready_at: Option<DateTime<Utc>>,
+    graph_ready_at: Option<ironrag_contracts::Timestamp>,
 }
 
 struct ChannelReadinessPublication {
@@ -6916,7 +6915,7 @@ async fn seed_channel_readiness_revision(
         revision_id,
         revision_number,
     } = target;
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let chunk_id = Uuid::now_v7();
     let span_end = i32::try_from(CHANNEL_READINESS_TEXT.chars().count())?;
     fixture
@@ -7031,7 +7030,7 @@ async fn seed_channel_readiness_document(
     let revision_id = Uuid::now_v7();
     let entity_id = Uuid::now_v7();
     let relation_id = Uuid::now_v7();
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let chunk_id = seed_channel_readiness_revision(
         fixture,
         ChannelReadinessTarget {
@@ -7161,7 +7160,7 @@ async fn seed_channel_readiness_document(
 async fn vector_lanes_require_ready_vector_channel_on_the_current_revision() -> Result<()> {
     let fixture = KnowledgeSearchFixture::create().await?;
     let result = async {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         for (label, vector_state, vector_ready_at, admitted) in [
             ("channel-vector-processing", "processing", None, false),
             ("channel-vector-failed", "failed", None, false),
@@ -7369,7 +7368,7 @@ async fn vector_lanes_require_ready_vector_channel_on_the_current_revision() -> 
 async fn graph_lanes_require_an_eligible_current_graph_projection() -> Result<()> {
     let fixture = KnowledgeSearchFixture::create().await?;
     let result = async {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         for (label, graph_state, graph_ready_at, admitted) in [
             ("channel-graph-processing", "processing", None, false),
             ("channel-graph-failed", "failed", None, false),
@@ -7444,7 +7443,7 @@ async fn graph_lanes_require_an_eligible_current_graph_projection() -> Result<()
 async fn aggregate_entity_rejects_a_pending_contribution_even_with_ready_support() -> Result<()> {
     let fixture = KnowledgeSearchFixture::create().await?;
     let result = async {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         for (label, vector_state, graph_state, graph_visible) in [
             ("aggregate-vector-pending", "processing", "ready", true),
             ("aggregate-graph-pending", "ready", "processing", false),
@@ -7537,7 +7536,7 @@ async fn aggregate_entity_rejects_a_pending_contribution_even_with_ready_support
 async fn graph_and_vector_lanes_reject_superseded_current_revision_evidence() -> Result<()> {
     let fixture = KnowledgeSearchFixture::create().await?;
     let result = async {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let (workspace_id, library_id) =
             create_empty_vector_test_library(&fixture, "channel-currentness").await?;
         let embedding_profile_key = synthetic_embedding_profile_key(Uuid::now_v7());

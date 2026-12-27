@@ -704,7 +704,7 @@ fn source_admission_rejects_stale_heads_deleted_documents_and_cross_library_rows
     other_workspace.workspace_id = Uuid::from_u128(99);
     assert!(!super::evidence::source_scope_matches(execution, &other_workspace, &revision));
     let mut deleted = document;
-    deleted.deleted_at = Some(chrono::Utc::now());
+    deleted.deleted_at = Some(ironrag_contracts::Timestamp::now());
     assert!(!super::evidence::source_scope_matches(execution, &deleted, &revision));
     Ok(())
 }

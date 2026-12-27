@@ -36,7 +36,7 @@ pub(crate) fn parse_ingest_queue_state_filter(raw: &str) -> Result<Vec<String>, 
 /// Keyset cursor for the ingest job list: `queued_at` plus the job id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct IngestJobListCursor {
-    pub(crate) queued_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) queued_at: ironrag_contracts::Timestamp,
     pub(crate) job_id: Uuid,
 }
 
@@ -61,7 +61,7 @@ pub(crate) struct IngestAttemptListCursor {
 pub(crate) fn encode_page_cursor<T: Serialize>(cursor: &T) -> String {
     use base64::Engine;
     // Both cursor shapes below are plain structs of infallibly-serializable
-    // fields (`DateTime<Utc>` / `Uuid` / `i32`), so `to_vec` can only fail on
+    // fields (`ironrag_contracts::Timestamp` / `Uuid` / `i32`), so `to_vec` can only fail on
     // I/O errors which `Vec<u8>` never produces. Fall back to an empty token
     // on the (unreachable) error path so the caller keeps paginating rather
     // than panicking on the hot path.

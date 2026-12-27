@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
 
@@ -28,7 +28,7 @@ pub struct ContentRevisionRow {
     pub document_hint: Option<String>,
     pub storage_key: Option<String>,
     pub created_by_principal_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

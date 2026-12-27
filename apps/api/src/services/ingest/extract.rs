@@ -18,7 +18,7 @@ pub struct MaterializeChunkResultCommand {
     pub attempt_id: Uuid,
     pub extract_state: String,
     pub provider_call_id: Option<Uuid>,
-    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub finished_at: Option<ironrag_contracts::Timestamp>,
     pub failure_code: Option<String>,
     pub node_candidates: Vec<NewNodeCandidate>,
     pub edge_candidates: Vec<NewEdgeCandidate>,

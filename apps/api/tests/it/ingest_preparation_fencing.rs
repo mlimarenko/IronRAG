@@ -5,7 +5,6 @@ use crate::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use chrono::Utc;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
@@ -57,7 +56,7 @@ fn structured_artifact(
     revision_id: Uuid,
     marker: &str,
 ) -> (KnowledgeStructuredRevisionRow, KnowledgeStructuredBlockRow) {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let block_id = Uuid::new_v5(&revision_id, marker.as_bytes());
     (
         KnowledgeStructuredRevisionRow {
@@ -147,7 +146,7 @@ struct TechnicalFactSeed<'a> {
 }
 
 fn technical_fact(seed: TechnicalFactSeed<'_>) -> KnowledgeTechnicalFactRow {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     KnowledgeTechnicalFactRow {
         fact_id: Uuid::new_v5(&seed.revision_id, format!("fact:{}", seed.marker).as_bytes()),
         workspace_id: seed.workspace_id,
@@ -245,8 +244,8 @@ async fn create_leased_content_mutation_job(
             queue_state: "leased".to_string(),
             priority: 10,
             dedupe_key: Some(dedupe_key),
-            queued_at: Some(Utc::now()),
-            available_at: Some(Utc::now()),
+            queued_at: Some(ironrag_contracts::Timestamp::now()),
+            available_at: Some(ironrag_contracts::Timestamp::now()),
             completed_at: None,
         },
     )
@@ -273,8 +272,8 @@ async fn lease_content_mutation_attempt(
             knowledge_generation_id: None,
             attempt_state: "leased".to_string(),
             current_stage: Some("prepare_structure".to_string()),
-            started_at: Some(Utc::now()),
-            heartbeat_at: Some(Utc::now()),
+            started_at: Some(ironrag_contracts::Timestamp::now()),
+            heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
             finished_at: None,
             failure_class: None,
             failure_code: None,
@@ -438,7 +437,7 @@ async fn bounded_preparation_rebuilds_only_authorized_derived_chunks_without_los
                 IngestRevisionExtractArtifact::Replace {
                     normalized_text: normalized,
                     text_checksum: &extracted_checksum,
-                    text_readable_at: Some(Utc::now()),
+                    text_readable_at: Some(ironrag_contracts::Timestamp::now()),
                     image_checksum: None,
                 },
             )
@@ -1303,7 +1302,7 @@ async fn finalize_leased_attempt_success(
     let event = WebhookEvent {
         event_type: "revision.ready".to_string(),
         event_id: revision_ready_event_id(owner.revision_id),
-        occurred_at: Utc::now(),
+        occurred_at: ironrag_contracts::Timestamp::now(),
         workspace_id: owner.workspace_id,
         library_id: owner.library_id,
         payload_json: serde_json::json!({
@@ -1318,8 +1317,8 @@ async fn finalize_leased_attempt_success(
         knowledge_generation_id: attempt.knowledge_generation_id,
         attempt_state: "succeeded".to_string(),
         current_stage: attempt.current_stage.clone(),
-        heartbeat_at: Some(Utc::now()),
-        finished_at: Some(Utc::now()),
+        heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
+        finished_at: Some(ironrag_contracts::Timestamp::now()),
         failure_class: None,
         failure_code: None,
         failure_message: None,
@@ -1337,7 +1336,7 @@ async fn finalize_leased_attempt_success(
         priority: job.priority,
         dedupe_key: job.dedupe_key.clone(),
         available_at: job.available_at,
-        completed_at: Some(Utc::now()),
+        completed_at: Some(ironrag_contracts::Timestamp::now()),
     };
     ingest_repository::finalize_leased_ingest_attempt_and_update_job(
         pool,
@@ -1497,7 +1496,7 @@ async fn failure_publication_loses_authority_after_a_late_attempt_cancellation()
             retryable: true,
             operational_defer: None,
             delete_vectors: false,
-            failed_at: Utc::now(),
+            failed_at: ironrag_contracts::Timestamp::now(),
         };
         let publish_future = ingest_repository::fail_content_ingest_attempt(pool, &failure_input);
         let cancel_future = async {
@@ -1661,7 +1660,7 @@ async fn stale_attempt_cannot_replace_any_persisted_preparation_artifact() -> Re
                 IngestRevisionExtractArtifact::Replace {
                     normalized_text: "current normalized text",
                     text_checksum: "sha256:current-text",
-                    text_readable_at: Some(Utc::now()),
+                    text_readable_at: Some(ironrag_contracts::Timestamp::now()),
                     image_checksum: Some("sha256:current-image"),
                 },
             )
@@ -1676,7 +1675,7 @@ async fn stale_attempt_cannot_replace_any_persisted_preparation_artifact() -> Re
                 IngestRevisionExtractArtifact::Replace {
                     normalized_text: "current normalized text",
                     text_checksum: "sha256:current-text",
-                    text_readable_at: Some(Utc::now()),
+                    text_readable_at: Some(ironrag_contracts::Timestamp::now()),
                     image_checksum: None,
                 },
             )
@@ -2622,7 +2621,7 @@ async fn inline_record_jsonl_append_reaches_prepared_through_the_preparation_fen
             .collect::<Vec<_>>();
         let [first, second, third] =
             ["2026-04-28T09:00:00Z", "2026-04-28T09:02:00Z", "2026-04-28T09:02:00.001Z"]
-                .map(|value| value.parse::<chrono::DateTime<Utc>>().unwrap());
+                .map(|value| value.parse::<ironrag_contracts::Timestamp>().unwrap());
         assert_eq!(events, [Some(first), None, Some(second), Some(third)].map(|at| (at, at)));
         assert!(chunks.iter().any(|chunk| {
             chunk.occurred_at == Some(third)
@@ -2755,13 +2754,13 @@ async fn preparation_fence_rejects_a_checksum_that_differs_from_stored_revision_
                 IngestRevisionExtractArtifact::Replace {
                     normalized_text: "canonical normalized transcript",
                     text_checksum: "sha256:canonical-transcript",
-                    text_readable_at: Some(Utc::now()),
+                    text_readable_at: Some(ironrag_contracts::Timestamp::now()),
                     image_checksum: None,
                 },
             )
             .await?;
         assert!(matches!(extract, IngestAttemptMutationOutcome::Applied(_)));
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let preparing = store
             .replace_structured_revision_artifact_fenced(
                 authority,

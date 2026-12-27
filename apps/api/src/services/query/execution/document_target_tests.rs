@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use super::scope_resolution::document_ids_with_focus_value_contained_in_hint;
@@ -72,8 +72,8 @@ fn scoped_document_index<'a>(
                 latest_revision_no: Some(1),
                 parent_document_id: None,
                 document_role: crate::domains::content::DOCUMENT_ROLE_PRIMARY.to_string(),
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: Timestamp::now(),
+                updated_at: Timestamp::now(),
                 deleted_at: None,
                 file_name: Some(file_name.to_string()),
             },

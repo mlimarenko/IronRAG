@@ -11,6 +11,7 @@ use crate::infra::process_witness::{
     ProcessWitness, mark_ordinary_unobservable, ordinary_guard_active,
     witnessed_multiplexed_connection,
 };
+use crate::services::query::redis_delete_if_unchanged;
 
 use super::{
     CachedQueryResult, QUERY_RESULT_CACHE_LOCK_RENEW_INTERVAL, QUERY_RESULT_CACHE_LOCK_TTL_SECONDS,
@@ -255,19 +256,9 @@ pub(crate) async fn delete_cached_execution_id_if_matches(
         source_execution_id: expected_source_execution_id,
     })
     .context("encode expected query result cache payload")?;
-    let deleted: i64 = redis::cmd("EVAL")
-        .arg(
-            "if redis.call('GET', KEYS[1]) == ARGV[1] \
-             then return redis.call('DEL', KEYS[1]) \
-             else return 0 end",
-        )
-        .arg(1)
-        .arg(key)
-        .arg(expected)
-        .query_async(&mut conn)
+    redis_delete_if_unchanged(&mut conn, key, &expected)
         .await
-        .context("redis EVAL conditional query result cache delete")?;
-    Ok(deleted > 0)
+        .context("redis EVAL conditional query result cache delete")
 }
 
 /// Structural test for a Redis *availability* failure (server down,
@@ -341,19 +332,9 @@ async fn release_fill_lock(
         "connect to redis for query result cache lock release",
     )
     .await?;
-    let released: i64 = redis::cmd("EVAL")
-        .arg(
-            "if redis.call('GET', KEYS[1]) == ARGV[1] \
-             then return redis.call('DEL', KEYS[1]) \
-             else return 0 end",
-        )
-        .arg(1)
-        .arg(lock_key(key))
-        .arg(owner.to_string())
-        .query_async(&mut conn)
+    redis_delete_if_unchanged(&mut conn, &lock_key(key), owner.to_string().as_bytes())
         .await
-        .context("redis EVAL query result cache lock release")?;
-    Ok(released > 0)
+        .context("redis EVAL query result cache lock release")
 }
 
 async fn renew_fill_lock(

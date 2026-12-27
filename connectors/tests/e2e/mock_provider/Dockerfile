@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.15.3-slim-trixie
 
 ENV HOST=0.0.0.0 \
     PORT=8080 \

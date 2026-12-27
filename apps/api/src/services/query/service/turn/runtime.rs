@@ -150,7 +150,7 @@ async fn load_terminal_query_execution(
 async fn update_query_async_operation_ready(
     state: &AppState,
     operation_id: Uuid,
-    completed_at: Option<chrono::DateTime<Utc>>,
+    completed_at: Option<ironrag_contracts::Timestamp>,
 ) {
     if let Err(error) = state
         .application_services
@@ -174,7 +174,7 @@ async fn update_query_async_operation_failed(
     state: &AppState,
     operation_id: Uuid,
     outcome: &RuntimeTerminalOutcome<QueryAnswerTaskSuccess, QueryAnswerTaskFailure>,
-    completed_at: Option<chrono::DateTime<Utc>>,
+    completed_at: Option<ironrag_contracts::Timestamp>,
     failure_code: &str,
 ) {
     if let Err(error) = state
@@ -293,7 +293,7 @@ pub(super) async fn persist_failed_agent_debug_snapshot(
             iterations: failure.debug_iterations.clone(),
             total_iterations: failure.debug_iterations.len(),
             final_answer: None,
-            captured_at: Utc::now(),
+            captured_at: Timestamp::now(),
             query_ir: None,
             agent_loop: failure.agent_loop.as_deref().cloned(),
             spans: Vec::new(),
@@ -575,7 +575,7 @@ pub(super) async fn begin_query_runtime_stage(
     executor: &crate::agent_runtime::executor::RuntimeExecutor,
     session: &mut RuntimeExecutionSession,
     stage_kind: RuntimeStageKind,
-) -> Result<chrono::DateTime<chrono::Utc>, QueryAnswerTaskFailure> {
+) -> Result<ironrag_contracts::Timestamp, QueryAnswerTaskFailure> {
     executor.begin_stage(session, stage_kind).await.map_err(|error| match error {
         RuntimeExecutionError::TurnBudgetExhausted => make_query_answer_failure(
             "runtime_budget_exhausted",
@@ -609,13 +609,13 @@ pub(super) fn record_query_runtime_stage(
     stage_kind: RuntimeStageKind,
     deterministic: bool,
     failure: Option<&QueryAnswerTaskFailure>,
-    started_at: Option<chrono::DateTime<chrono::Utc>>,
+    started_at: Option<ironrag_contracts::Timestamp>,
 ) {
     // `started_at` is the real wall-clock moment the stage began,
     // threaded through from the matching `begin_query_runtime_stage`
     // call. When a stage errors out before we have a `begin` result
     // (e.g. policy rejection at stage entry), callers pass `None` and
-    // we stamp `Utc::now()` so the record still has a monotonically
+    // we stamp `Timestamp::now()` so the record still has a monotonically
     // correct pair — `started_at == completed_at` in that case, which
     // mirrors the trace viewer's "zero-duration" entry for genuinely
     // atomic policy denials.
@@ -624,7 +624,7 @@ pub(super) fn record_query_runtime_stage(
     // stage failed, its absence means it completed.
     let stage_state =
         if failure.is_some() { RuntimeStageState::Failed } else { RuntimeStageState::Completed };
-    let resolved_started_at = started_at.unwrap_or_else(chrono::Utc::now);
+    let resolved_started_at = started_at.unwrap_or_else(ironrag_contracts::Timestamp::now);
     executor.complete_stage(
         session,
         crate::agent_runtime::executor::StageCompletion {

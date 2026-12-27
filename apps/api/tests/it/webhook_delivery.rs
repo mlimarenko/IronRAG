@@ -26,7 +26,6 @@ use axum::{
     routing::post,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::Utc;
 use serde_json::json;
 use sqlx::{Row, postgres::PgPoolOptions};
 use tokio::{net::TcpListener, sync::Semaphore};
@@ -182,7 +181,7 @@ impl WebhookDeliveryFixture {
             library_id: self.library_id,
             event_type: "revision.ready".to_string(),
             event_id: event_id.clone(),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             payload_json: json!({ "revision_id": Uuid::now_v7() }),
             target_url: target_url.to_string(),
         };
@@ -899,7 +898,7 @@ async fn recent_delivery_owner_defers_duplicate_without_http_or_false_terminal_s
         let WebhookServiceError::DeliveryLeaseInFlight { retry_at, .. } = duplicate else {
             anyhow::bail!("duplicate returned the wrong typed outcome");
         };
-        assert!(retry_at > Utc::now());
+        assert!(retry_at > ironrag_contracts::Timestamp::now());
         assert_eq!(hits.load(Ordering::SeqCst), 0, "duplicate claim must not send HTTP");
 
         let persisted =
@@ -946,7 +945,7 @@ async fn in_flight_delivery_deferral_requeues_exactly_at_lease_expiry_without_bu
                 attempt_state: "leased".to_string(),
                 current_stage: Some("webhook_delivery".to_string()),
                 started_at: None,
-                heartbeat_at: Some(Utc::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
                 finished_at: None,
                 failure_class: None,
                 failure_code: None,
@@ -980,9 +979,9 @@ async fn in_flight_delivery_deferral_requeues_exactly_at_lease_expiry_without_bu
         let WebhookDeliveryClaimOutcome::InFlight { retry_at, .. } = duplicate_claim else {
             anyhow::bail!("duplicate claim should expose the current lease expiry");
         };
-        let database_now: chrono::DateTime<Utc> =
+        let database_now: ironrag_contracts::Timestamp =
             sqlx::query_scalar("select now()").fetch_one(fixture.pool()).await?;
-        let retry_delay = retry_at.signed_duration_since(database_now).num_seconds();
+        let retry_delay = (retry_at - database_now).whole_seconds();
         assert!(
             (298..=300).contains(&retry_delay),
             "delivery retry eligibility must be derived from the database clock"
@@ -1057,7 +1056,7 @@ async fn in_flight_delivery_deferral_requeues_exactly_at_lease_expiry_without_bu
                 attempt_state: "leased".to_string(),
                 current_stage: Some("webhook_delivery".to_string()),
                 started_at: None,
-                heartbeat_at: Some(Utc::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
                 finished_at: None,
                 failure_class: None,
                 failure_code: None,
@@ -1174,7 +1173,7 @@ async fn retry_handoff_atomically_retires_current_job_before_delivery_relink_is_
                 attempt_state: "leased".to_string(),
                 current_stage: Some("webhook_delivery".to_string()),
                 started_at: None,
-                heartbeat_at: Some(Utc::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
                 finished_at: None,
                 failure_class: None,
                 failure_code: None,
@@ -1227,7 +1226,7 @@ async fn retry_handoff_atomically_retires_current_job_before_delivery_relink_is_
         // requeued after the delivery link moved.
         let recovered = ingest_repository::recover_stale_ingest_leases(
             fixture.pool(),
-            chrono::Duration::zero(),
+            time::SignedDuration::ZERO,
         )
         .await?;
         assert_eq!(recovered.requeued, 0);
@@ -1297,7 +1296,7 @@ async fn newer_success_fences_stale_failure_and_retry_enqueue() -> Result<()> {
         .await?;
         assert!(delivered.is_some(), "current worker must commit its 2xx result");
 
-        let retry_at = chrono::Utc::now() + chrono::Duration::minutes(2);
+        let retry_at = ironrag_contracts::Timestamp::now() + time::SignedDuration::minutes(2);
         let stale_retry = NewIngestJob {
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
@@ -1379,7 +1378,7 @@ async fn deleting_subscription_cancels_pending_and_leased_delivery_jobs_atomical
                 library_id: fixture.library_id,
                 event_type: "revision.ready".to_string(),
                 event_id: second_event_id.clone(),
-                occurred_at: Utc::now(),
+                occurred_at: ironrag_contracts::Timestamp::now(),
                 payload_json: json!({ "revision_id": Uuid::now_v7() }),
                 target_url: url,
             },
@@ -1536,7 +1535,8 @@ async fn deleting_subscription_cancels_pending_and_leased_delivery_jobs_atomical
         .await?;
         assert_eq!(attempt_count_after_delete, 0, "completed drain may now cascade safely");
 
-        let orphan_retry_at = chrono::Utc::now() + chrono::Duration::minutes(2);
+        let orphan_retry_at =
+            ironrag_contracts::Timestamp::now() + time::SignedDuration::minutes(2);
         let orphan_retry = NewIngestJob {
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,

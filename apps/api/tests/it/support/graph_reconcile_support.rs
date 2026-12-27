@@ -6,7 +6,6 @@
 //! not the subject of either suite.
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use ironrag_backend::infra::repositories::{
     content_document_head_repository, content_knowledge_projection_repository, ingest_repository,
 };
@@ -76,7 +75,7 @@ pub(crate) async fn create_leased_ingest_job(
     pool: &PgPool,
     seed: LeasedIngestJobSeed<'_>,
 ) -> Result<ingest_repository::IngestJobRow> {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let owner = if seed.job_kind == "content_mutation" {
         let item_id = crate::content_lifecycle_support::seed_pending_revision_owner(
             pool,
@@ -129,7 +128,7 @@ pub(crate) async fn create_leased_graph_attempt(
     job_id: Uuid,
     label: &str,
 ) -> Result<ingest_repository::IngestAttemptRow> {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let attempt = ingest_repository::create_ingest_attempt(
         pool,
         &ingest_repository::NewIngestAttempt {

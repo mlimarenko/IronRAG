@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
@@ -464,8 +464,8 @@ pub(crate) fn command_dense_excerpt_for(content: &str, max_chars: usize) -> Opti
 /// A chunk's first and last event form a closed interval that must overlap `[start, end)`.
 pub(super) fn row_matches_temporal_bounds(
     row: &KnowledgeChunkRow,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 ) -> bool {
     row.occurred_at.is_some_and(|occurred_at| {
         row.occurred_until.unwrap_or(occurred_at) >= start && occurred_at < end

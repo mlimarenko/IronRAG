@@ -43,8 +43,8 @@ pub(super) fn probe_query<'a>(
     // The store uses an inclusive microsecond endpoint. Exclude the next period
     // before applying the per-term hit limit, even for fractional IR bounds.
     let temporal_end = end
-        .and_then(|at| at.checked_sub_signed(chrono::TimeDelta::nanoseconds(1)))
-        .and_then(|at| chrono::DateTime::from_timestamp_micros(at.timestamp_micros()));
+        .and_then(|at| at.checked_sub(time::SignedDuration::nanoseconds(1)))
+        .map(|at| at.truncate_to_micros());
     ChunkLexicalQuery {
         library_id,
         query,

@@ -6,7 +6,7 @@
 //! StructuredPreparationService::prepare_revision -> build_structured_chunk_windows`
 //! and then the private query row/summary decoders, without external services.
 
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -88,7 +88,7 @@ fn try_prepare(
             normalized_text: normalized.normalized_text.clone(),
             structure_hints: normalized.structure_hints,
             typed_fact_count: 0,
-            prepared_at: Utc::now(),
+            prepared_at: Timestamp::now(),
         },
         &CancellationToken::new(),
     )?;

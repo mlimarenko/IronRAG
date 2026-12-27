@@ -426,9 +426,8 @@ storage:
     forcePathStyle: true
     image:
       repository: s4core/s4core
-      # Default deployment is pinned to the current amd64 image digest.
-      tag: latest
-      digest: "sha256:517a4d51c64f3c2a50d4d6f522093f9948a1bf7f196ce36d0d17e3b65b7c2395"
+      tag: v1.4.1-post-auth-fix
+      digest: ""
       pullPolicy: IfNotPresent
     persistence:
       size: 20Gi
@@ -463,6 +462,8 @@ dependencies:
     maxConnections: 100
     sharedBuffers: 128MB
     workMem: 4MB
+    # Optional disk-specific tuning (0-1000); null retains the image default.
+    effectiveIoConcurrency: null
     maxWalSize: 1GB
     effectiveCacheSize: 4GB
     walBuffers: 16MB
@@ -470,7 +471,7 @@ dependencies:
     checkpointTimeout: 5min
     image:
       repository: pgvector/pgvector
-      tag: 0.8.7-pg19-bookworm
+      tag: 1.0.0-pg19-bookworm
       digest: ""
       pullPolicy: IfNotPresent
     persistence:
@@ -485,7 +486,7 @@ dependencies:
     port: 6379
     image:
       repository: redis
-      tag: "8.10.1"
+      tag: "8.12.2"
       digest: ""
       pullPolicy: IfNotPresent
     maxMemory: 512mb

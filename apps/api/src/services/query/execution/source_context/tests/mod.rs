@@ -1,4 +1,4 @@
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 
 use crate::domains::query_ir::{
     LiteralKind, LiteralSpan, QueryAct, QueryLanguage, QueryScope, SourceSliceDirection,
@@ -102,8 +102,8 @@ fn document_row(document_id: Uuid, revision_id: Uuid) -> KnowledgeDocumentRow {
         latest_revision_no: Some(1),
         parent_document_id: None,
         document_role: crate::domains::content::DOCUMENT_ROLE_PRIMARY.to_string(),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
         deleted_at: None,
     }
 }
@@ -132,8 +132,8 @@ fn source_unit_block(
         parent_block_id: None,
         table_coordinates_json: None,
         code_language: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     }
 }
 

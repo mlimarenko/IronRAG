@@ -1,8 +1,8 @@
 use anyhow::Context;
 
 use super::{
-    AppState, DOCUMENT_IDENTITY_SCORE_FLOOR, DateTime, HashMap, KnowledgeDocumentRow,
-    KnowledgeLibraryGenerationRow, QueryGraphIndex, Utc, Uuid,
+    AppState, DOCUMENT_IDENTITY_SCORE_FLOOR, HashMap, KnowledgeDocumentRow,
+    KnowledgeLibraryGenerationRow, QueryGraphIndex, Timestamp, Uuid,
     load_active_runtime_graph_projection, record_stage_elapsed,
 };
 
@@ -166,9 +166,9 @@ pub(super) struct QueryDocumentIndexRow {
     pub(super) latest_revision_no: Option<i64>,
     pub(super) parent_document_id: Option<Uuid>,
     pub(super) document_role: String,
-    pub(super) created_at: DateTime<Utc>,
-    pub(super) updated_at: DateTime<Utc>,
-    pub(super) deleted_at: Option<DateTime<Utc>>,
+    pub(super) created_at: Timestamp,
+    pub(super) updated_at: Timestamp,
+    pub(super) deleted_at: Option<Timestamp>,
 }
 
 pub(super) fn query_document_index_row_to_knowledge_document_row(

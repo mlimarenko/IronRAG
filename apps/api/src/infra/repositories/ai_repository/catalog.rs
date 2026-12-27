@@ -385,8 +385,12 @@ pub async fn update_provider_catalog_with_scope(
             if old_profile != desired_profile {
                 return Err(invalid());
             }
-            let stored = FinancialAdmission::transition(current, desired, chrono::Utc::now())
-                .map_err(|_| invalid())?;
+            let stored = FinancialAdmission::transition(
+                current,
+                desired,
+                ironrag_contracts::Timestamp::now(),
+            )
+            .map_err(|_| invalid())?;
             incoming.as_object_mut().ok_or_else(invalid)?.insert(
                 "financialAdmission".to_owned(),
                 serde_json::to_value(stored)

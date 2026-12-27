@@ -1,18 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import time
 from ipaddress import ip_address
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 import pytest
 from test_youtrack_live_lifecycle import ARTICLE_COUNT, LiveYouTrack, _credentials_or_skip
 
 pytestmark = [pytest.mark.live, pytest.mark.fullstack]
+
+INITIAL_BODY = (
+    "This document describes a local fixture for testing the connector. "
+    "The initial marker identifies the source while the document remains "
+    "readable and searchable. Each record contains ordinary language "
+    "so that graph extraction can select the document for processing."
+)
 
 
 def _loopback_url(name: str) -> str:
@@ -67,7 +76,7 @@ class FullStackClient:
                 response = await self._connector.get("/health")
                 if response.status_code == 200 and response.json().get("status") == "ok":
                     return
-            except (httpx.HTTPError, ValueError):
+            except httpx.HTTPError, ValueError:
                 pass
             await asyncio.sleep(0.5)
         raise AssertionError("connector did not become healthy before the deadline")
@@ -81,9 +90,8 @@ class FullStackClient:
 
     async def documents(self, *, include_deleted: bool = False) -> list[dict[str, Any]]:
         response = await self._ironrag.get(
-            "/v1/content/documents",
+            f"/v1/content/libraries/{self.library_id}/documents",
             params={
-                "libraryId": self.library_id,
                 "includeDeleted": str(include_deleted).lower(),
                 "includeTotal": "true",
                 "limit": 200,
@@ -162,17 +170,18 @@ class FullStackClient:
         _assert_status(response, 200, "download IronRAG source")
         return response.content
 
-    async def knowledge_document(self, document_id: str) -> dict[str, Any]:
-        response = await self._ironrag.get(
-            f"/v1/knowledge/libraries/{self.library_id}/documents/{document_id}"
-        )
-        _assert_status(response, 200, "get IronRAG knowledge document")
-        return _json_object(response, "get IronRAG knowledge document")
+    async def chunks(self, document_id: str) -> list[dict[str, Any]]:
+        response = await self._ironrag.get("/v1/chunks", params={"documentId": document_id})
+        _assert_status(response, 200, "list IronRAG chunks")
+        payload = response.json()
+        if not isinstance(payload, list) or not all(isinstance(item, dict) for item in payload):
+            raise AssertionError("IronRAG chunks response was not an object list")
+        return payload
 
     async def search(self, query: str) -> dict[str, Any]:
-        response = await self._ironrag.get(
-            "/v1/search/documents",
-            params={"libraryId": self.library_id, "query": query, "limit": 20},
+        response = await self._ironrag.post(
+            f"/v1/knowledge/libraries/{self.library_id}/search",
+            json={"text": query, "limit": 20},
         )
         _assert_status(response, 200, "search IronRAG documents")
         return _json_object(response, "search IronRAG documents")
@@ -217,10 +226,7 @@ def _detail_is_fully_applied(detail: dict[str, Any]) -> bool:
         and readiness.get("revision_id") == revision_id
         and readiness.get("text_state") in {"readable", "ready", "text_readable"}
         and readiness.get("vector_state") == "ready"
-        # A completed extraction with no grounded graph contributions is a
-        # stable IronRAG v0.5.9 state named ``processing``. Vector retrieval is
-        # fully usable, and the initial fixture separately proves graph-ready
-        # ingestion with a grounded deterministic entity.
+        # Graph enrichment is independent of the source and vector lifecycle.
         and readiness.get("graph_state") in {"ready", "graph_degraded", "processing"}
         and isinstance(latest_job, dict)
         and latest_job.get("queue_state") == "completed"
@@ -266,13 +272,13 @@ async def test_youtrack_connector_real_ironrag_lifecycle() -> None:
             article_ids = [
                 await youtrack.create_article(
                     summary=f"Full stack record {index:03d}",
-                    content=f"Initial marker FS{index:03d} ALPHA. {run_marker}.",
+                    content=f"Initial marker FS{index:03d} ALPHA. {run_marker}. {INITIAL_BODY}",
                 )
                 for index in range(ARTICLE_COUNT)
             ]
             issue_id = await youtrack.create_issue(
                 summary="Full stack issue comment lifecycle",
-                description=f"Stable issue body. {run_marker}.",
+                description=f"Stable issue body. Initial marker. {run_marker}. {INITIAL_BODY}",
             )
             issue_key = f"youtrack:issue:{issue_id}"
             expected_keys = {
@@ -336,8 +342,8 @@ async def test_youtrack_connector_real_ironrag_lifecycle() -> None:
 
             renamed_revisions = await stack.revisions(initial_ids[renamed_key])
             cleared_revisions = await stack.revisions(initial_ids[cleared_key])
-            assert sorted(revision["revision_number"] for revision in renamed_revisions) == [1, 2]
-            assert sorted(revision["revision_number"] for revision in cleared_revisions) == [1, 2]
+            assert sorted(revision["revision_number"] for revision in renamed_revisions) == [2]
+            assert sorted(revision["revision_number"] for revision in cleared_revisions) == [2]
             renamed_latest = max(
                 renamed_revisions, key=lambda revision: revision["revision_number"]
             )
@@ -351,21 +357,20 @@ async def test_youtrack_connector_real_ironrag_lifecycle() -> None:
             assert cleared_source.startswith(b"# Full stack record 003\n")
             assert b"Initial marker FS003 ALPHA" not in cleared_source
 
-            knowledge = await stack.knowledge_document(initial_ids[renamed_key])
-            chunks = knowledge.get("latestRevisionChunks")
-            assert isinstance(chunks, list) and chunks
-            assert any("OMEGA-002" in str(chunk.get("content_text", "")) for chunk in chunks)
+            chunks = await stack.chunks(initial_ids[renamed_key])
+            assert chunks
+            assert any("OMEGA-002" in str(chunk.get("content", "")) for chunk in chunks)
             search = await stack.search("OMEGA-002")
             hits = search.get("documentHits")
             assert isinstance(hits, list) and hits
             assert any(
-                str(hit.get("document", {}).get("document_id")) == initial_ids[renamed_key]
+                str(hit.get("document", {}).get("documentId")) == initial_ids[renamed_key]
                 for hit in hits
                 if isinstance(hit, dict)
             )
 
-            comment_alpha = f"FULLSTACK-ISSUE-COMMENT-ALPHA-{project_short_name}"
-            comment_beta = f"FULLSTACK-ISSUE-COMMENT-BETA-{project_short_name}"
+            comment_alpha = f"alpha{uuid4().hex}"
+            comment_beta = f"beta{uuid4().hex}"
             issue_comment_id = await youtrack.create_issue_comment(
                 issue_id,
                 text=comment_alpha,
@@ -382,7 +387,7 @@ async def test_youtrack_connector_real_ironrag_lifecycle() -> None:
             )
             await stack.wait_ready(expected_keys)
             issue_revisions = await stack.revisions(initial_ids[issue_key])
-            assert sorted(revision["revision_number"] for revision in issue_revisions) == [1, 2]
+            assert sorted(revision["revision_number"] for revision in issue_revisions) == [2]
             issue_latest = max(issue_revisions, key=lambda revision: revision["revision_number"])
             assert comment_alpha.encode() in await stack.source(
                 initial_ids[issue_key], str(issue_latest["id"])
@@ -405,21 +410,23 @@ async def test_youtrack_connector_real_ironrag_lifecycle() -> None:
             )
             await stack.wait_ready(expected_keys)
             issue_revisions = await stack.revisions(initial_ids[issue_key])
-            assert sorted(revision["revision_number"] for revision in issue_revisions) == [
-                1,
-                2,
-                3,
-            ]
+            assert sorted(revision["revision_number"] for revision in issue_revisions) == [3]
             issue_latest = max(issue_revisions, key=lambda revision: revision["revision_number"])
             issue_source = await stack.source(initial_ids[issue_key], str(issue_latest["id"]))
             assert comment_beta.encode() in issue_source
             assert comment_alpha.encode() not in issue_source
+            previous_revision = str(issue_latest["id"])
             comment_search = await stack.search(comment_beta)
             comment_hits = comment_search.get("documentHits")
             assert isinstance(comment_hits, list)
-            assert comment_hits
             assert any(
-                str(hit.get("document", {}).get("document_id")) == initial_ids[issue_key]
+                str(hit.get("document", {}).get("documentId")) == initial_ids[issue_key]
+                and str(hit.get("revision", {}).get("revisionId")) == previous_revision
+                and any(
+                    chunk.get("revisionId") == previous_revision
+                    and comment_beta in chunk.get("contentText", "")
+                    for chunk in hit.get("chunkHits", [])
+                )
                 for hit in comment_hits
                 if isinstance(hit, dict)
             )
@@ -437,12 +444,7 @@ async def test_youtrack_connector_real_ironrag_lifecycle() -> None:
             )
             await stack.wait_ready(expected_keys)
             issue_revisions = await stack.revisions(initial_ids[issue_key])
-            assert sorted(revision["revision_number"] for revision in issue_revisions) == [
-                1,
-                2,
-                3,
-                4,
-            ]
+            assert sorted(revision["revision_number"] for revision in issue_revisions) == [4]
             issue_latest = max(issue_revisions, key=lambda revision: revision["revision_number"])
             assert comment_beta.encode() not in await stack.source(
                 initial_ids[issue_key], str(issue_latest["id"])
@@ -450,11 +452,24 @@ async def test_youtrack_connector_real_ironrag_lifecycle() -> None:
             deleted_comment_search = await stack.search(comment_beta)
             deleted_comment_hits = deleted_comment_search.get("documentHits")
             assert isinstance(deleted_comment_hits, list)
-            assert all(
-                str(hit.get("document", {}).get("document_id")) != initial_ids[issue_key]
-                for hit in deleted_comment_hits
-                if isinstance(hit, dict)
-            )
+            result = {
+                key: value for key, value in deleted_comment_search.items() if key != "queryText"
+            }
+            serialized = json.dumps(result, ensure_ascii=False).casefold()
+            assert comment_beta.casefold() not in serialized
+            assert previous_revision.casefold() not in serialized
+            for hit in deleted_comment_hits:
+                assert isinstance(hit, dict)
+                assert hit.get("lexicalRank") is None
+                assert hit.get("lexicalScore") is None
+                assert hit.get("chunkHits") == []
+                if str(hit.get("document", {}).get("documentId")) == initial_ids[issue_key]:
+                    current_revision = str(issue_latest["id"])
+                    assert str(hit.get("revision", {}).get("revisionId")) == current_revision
+                    assert hit.get("vectorRank") is not None
+                    vectors = hit.get("vectorChunkHits")
+                    assert isinstance(vectors, list) and vectors
+                    assert all(vector.get("revisionId") == current_revision for vector in vectors)
 
             deleted_ids = {
                 article_ids[0],
@@ -495,7 +510,7 @@ async def test_youtrack_connector_real_ironrag_lifecycle() -> None:
             deleted_hits = deleted_search.get("documentHits")
             assert isinstance(deleted_hits, list)
             assert all(
-                str(hit.get("document", {}).get("document_id")) not in deleted_document_ids
+                str(hit.get("document", {}).get("documentId")) not in deleted_document_ids
                 for hit in deleted_hits
                 if isinstance(hit, dict)
             )
@@ -516,7 +531,7 @@ async def test_youtrack_connector_real_ironrag_lifecycle() -> None:
             assert sorted(
                 revision["revision_number"]
                 for revision in await stack.revisions(initial_ids[issue_key])
-            ) == [1, 2, 3, 4]
+            ) == [4]
 
             final_article_ids = (set(article_ids) - deleted_ids) | {new_id}
             for article_id in final_article_ids:

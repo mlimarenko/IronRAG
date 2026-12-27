@@ -20,8 +20,8 @@ fn absent_file_reference_reports_the_literal() {
         parent_document_id: None,
         document_role: crate::domains::content::DOCUMENT_ROLE_PRIMARY.to_string(),
         deleted_at: None,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     };
     let index = HashMap::from([(document.document_id, document)]);
 

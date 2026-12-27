@@ -1,5 +1,5 @@
 import { AlertTriangle, CheckCircle2 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 
@@ -53,6 +53,7 @@ export default function AiAdmin() {
   const [params, setParams] = useSearchParams()
   const [accountCreateRequest, setAccountCreateRequest] = useState(0)
   const [consumedAccountCreateRequest, setConsumedAccountCreateRequest] = useState(0)
+  const wizardTrigger = useRef<HTMLButtonElement>(null)
   const requestedScope = parsedScope(params.get('scope'))
   const selectedScope = reachableAiScope(
     requestedScope,
@@ -157,7 +158,12 @@ export default function AiAdmin() {
         eyebrow={adminBreadcrumb}
         title={t('admin.aiTitle')}
         actions={
-          <Button variant="default" disabled={!dataReady} onClick={() => setWizard(true)}>
+          <Button
+            ref={wizardTrigger}
+            variant="default"
+            disabled={!dataReady}
+            onClick={() => setWizard(true)}
+          >
             {t('admin.aiWizard.launch')}
           </Button>
         }
@@ -267,6 +273,7 @@ export default function AiAdmin() {
           key={`${scopeContext.workspaceId ?? ''}:${scopeContext.libraryId ?? ''}`}
           data={data}
           onOpenChange={setWizard}
+          fallbackFocus={() => wizardTrigger.current}
           selectedScope={selectedScope}
           onScopeChange={changeScope}
           scopeContext={scopeContext}

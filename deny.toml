@@ -13,17 +13,11 @@ yanked = "deny"
 # selectors; enabling all scopes emits warnings for informational advisories.
 unmaintained = "all"
 unsound = "all"
-# RUSTSEC-2023-0071 (rsa 0.9.10, Marvin Attack) has no patched release:
-# `patched = []`. IronRAG never runs an RSA private-key operation. Production
-# reaches rsa only through openidconnect's ID-token signature verification
-# against the IdP's public JWKS, and the direct dependency is the optional
-# `test-support` mock IdP. Review and remove by 2027-03-19, or earlier when a
-# release with constant-time padding ships.
 ignore = [
     # Owner-approved temporary Xberg debt (IRG-282). Recheck at every
     # Xberg update and remove when the official graph is fixed.
     { id = "RUSTSEC-2024-0436", reason = "Owner accepts unmaintained paste 1.0.15 in the pinned Xberg graph temporarily; remove with the upstream dependency update, tracked in IRG-282" },
-    { id = "RUSTSEC-2023-0071", reason = "rsa performs only public-key ID-token verification via openidconnect, and the direct dependency drives the test-support mock IdP; no RSA private-key operation runs in production and upstream has no patched release; review by 2027-03-19 or when rsa ships constant-time padding" },
+    { id = "RUSTSEC-2023-0071", reason = "openidconnect 4.1 requires rsa 0.9 for public-key ID-token verification in production. Remove when it supports rsa >=0.10, or review by 2027-03-19." },
 ]
 unused-ignored-advisory = "deny"
 

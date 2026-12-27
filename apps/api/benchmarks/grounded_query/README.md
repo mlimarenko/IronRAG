@@ -13,6 +13,8 @@
 Only the live runner calls IronRAG. Run commands from the repository root.
 Keep credentials, captures and results outside Git.
 
+Use Python 3.15.3 and the locked dependencies in this directory.
+
 ## Choose questions
 
 1. Check both `question` and every `precedingTurns[].question` against saved
@@ -80,7 +82,8 @@ make benchmark-grounded \
 The equivalent CLI command is:
 
 ```sh
-python3 apps/api/benchmarks/grounded_query/run_live_benchmark.py \
+uv run --locked --python 3.15.3 --project apps/api/benchmarks/grounded_query \
+  python apps/api/benchmarks/grounded_query/run_live_benchmark.py \
   --strict --library-id "<library-id>" --skip-upload --canonicalize-reused-library \
   --suite /path/to/selected/golden_hardening_suite.json \
   --output-dir /path/to/results
@@ -224,7 +227,8 @@ not just counts. `code_change` requires distinct builds. For `data_lifecycle`,
 use one build and distinct verified vector states collected with `--data-state-file`.
 
 ```sh
-python3 apps/api/benchmarks/grounded_query/compare_benchmarks.py \
+uv run --locked --python 3.15.3 --project apps/api/benchmarks/grounded_query \
+  python apps/api/benchmarks/grounded_query/compare_benchmarks.py \
   /path/to/baseline /path/to/candidate
 ```
 
@@ -339,7 +343,8 @@ JSON-RPC exchanges with the HTTP answer and search checks. It never retries
 or repairs an answer.
 
 ```sh
-python3 apps/api/benchmarks/grounded_query/native_surface_evidence.py \
+uv run --locked --python 3.15.3 --project apps/api/benchmarks/grounded_query \
+  python apps/api/benchmarks/grounded_query/native_surface_evidence.py \
   --suite apps/api/benchmarks/grounded_query/golden_hardening_suite.json \
   --case aurora_quorum_fixed_size \
   --capture /path/to/preserved-native-case.json \

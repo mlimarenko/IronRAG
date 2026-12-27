@@ -181,7 +181,7 @@ fn ui_agent_deadline_budget_covers_runtime_turns() {
 }
 
 fn composed_evidence_with_unadmitted_bundle_reference() -> AuthoritativeAnswerEvidence {
-    let now = chrono::Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     AuthoritativeAnswerEvidence {
         bundle: None,
         chunk_rows: vec![crate::infra::knowledge_rows::KnowledgeChunkRow {

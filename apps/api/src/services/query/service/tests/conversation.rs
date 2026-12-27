@@ -52,7 +52,7 @@ fn build_conversation_runtime_context_exports_bounded_typed_grounded_answer_tool
         author_principal_id: None,
         content_text: "which connector variants exist".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let system_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -62,7 +62,7 @@ fn build_conversation_runtime_context_exports_bounded_typed_grounded_answer_tool
         author_principal_id: None,
         content_text: "internal lifecycle note".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let tool_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -72,7 +72,7 @@ fn build_conversation_runtime_context_exports_bounded_typed_grounded_answer_tool
         author_principal_id: None,
         content_text: "tool observation".to_string(),
         execution_id: Some(Uuid::now_v7()),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let assistant_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -82,7 +82,7 @@ fn build_conversation_runtime_context_exports_bounded_typed_grounded_answer_tool
         author_principal_id: None,
         content_text: "Connector Alpha uses `alphaSecret`.".to_string(),
         execution_id: Some(Uuid::now_v7()),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let follow_up_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -92,7 +92,7 @@ fn build_conversation_runtime_context_exports_bounded_typed_grounded_answer_tool
         author_principal_id: None,
         content_text: "and limitations?".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
 
     let context = build_conversation_runtime_context(
@@ -122,7 +122,7 @@ fn build_conversation_runtime_context_keeps_short_disambiguator_for_tool_follow_
         author_principal_id: None,
         content_text: "how do I configure account connectors".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let assistant_choice_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -132,7 +132,7 @@ fn build_conversation_runtime_context_keeps_short_disambiguator_for_tool_follow_
         author_principal_id: None,
         content_text: "Available variants: Provider Alpha, Provider Beta.".to_string(),
         execution_id: Some(Uuid::now_v7()),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let disambiguator_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -142,7 +142,7 @@ fn build_conversation_runtime_context_keeps_short_disambiguator_for_tool_follow_
         author_principal_id: None,
         content_text: "Provider Alpha".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let assistant_detail_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -153,7 +153,7 @@ fn build_conversation_runtime_context_keeps_short_disambiguator_for_tool_follow_
         content_text: "Provider Alpha uses `/opt/provider-alpha/connector.conf` with `alphaUrl`."
             .to_string(),
         execution_id: Some(Uuid::now_v7()),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let second_user_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -163,7 +163,7 @@ fn build_conversation_runtime_context_keeps_short_disambiguator_for_tool_follow_
         author_principal_id: None,
         content_text: "show how to configure it".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let second_assistant_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -173,7 +173,7 @@ fn build_conversation_runtime_context_keeps_short_disambiguator_for_tool_follow_
         author_principal_id: None,
         content_text: "Set `alphaSecret` and `alphaTimeout`.".to_string(),
         execution_id: Some(Uuid::now_v7()),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let follow_up_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -183,7 +183,7 @@ fn build_conversation_runtime_context_keeps_short_disambiguator_for_tool_follow_
         author_principal_id: None,
         content_text: "ready config please".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
 
     let context = build_conversation_runtime_context(
@@ -223,7 +223,7 @@ fn build_conversation_runtime_context_preserves_dense_assistant_literals_in_tool
         author_principal_id: None,
         content_text: "which package-like modules exist".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let assistant_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -236,7 +236,7 @@ fn build_conversation_runtime_context_preserves_dense_assistant_literals_in_tool
             "long filler ".repeat(260)
         ),
         execution_id: Some(Uuid::now_v7()),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let follow_up_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -246,7 +246,7 @@ fn build_conversation_runtime_context_preserves_dense_assistant_literals_in_tool
         author_principal_id: None,
         content_text: "describe each item".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
 
     let context = build_conversation_runtime_context(
@@ -297,7 +297,7 @@ fn build_conversation_runtime_context_preserves_long_path_literals_in_tool_histo
         author_principal_id: None,
         content_text: "how do I configure Provider Alpha".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let assistant_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -310,7 +310,7 @@ fn build_conversation_runtime_context_preserves_long_path_literals_in_tool_histo
             "long filler ".repeat(260)
         ),
         execution_id: Some(Uuid::now_v7()),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let follow_up_turn = query_repository::QueryTurnRow {
         id: Uuid::now_v7(),
@@ -320,7 +320,7 @@ fn build_conversation_runtime_context_preserves_long_path_literals_in_tool_histo
         author_principal_id: None,
         content_text: "show the config".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
 
     let context = build_conversation_runtime_context(
@@ -351,7 +351,7 @@ fn build_conversation_runtime_context_separates_external_history_from_current_te
         author_principal_id: None,
         content_text: "now enumerate the integration variants and missing limits".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let external_prior_turns = vec![ExternalConversationTurn {
         turn_kind: QueryTurnKind::User,
@@ -388,7 +388,7 @@ fn build_conversation_runtime_context_keeps_compacted_literals_case_insensitive(
         author_principal_id: None,
         content_text: "describe the settings".to_string(),
         execution_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let external_prior_turns = vec![ExternalConversationTurn {
         turn_kind: QueryTurnKind::Assistant,
@@ -533,7 +533,7 @@ fn revoked_admitted_search_chunk_is_omitted_from_replay_evidence() {
         rank: 1,
         score: 1.0,
         inclusion_reason: Some("admitted_search_chunk".to_string()),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let mut chunk = test_chunk_row(library_id, chunk_id, "admitted search chunk text", &["Setup"]);
     chunk.workspace_id = workspace_id;
@@ -897,7 +897,7 @@ fn prior_grounded_answer_replay_selection_preserves_newest_first_order() {
     let older_id = Uuid::now_v7();
     let failed_id = Uuid::now_v7();
     let foreign_id = Uuid::now_v7();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let executions = vec![
         test_query_execution_row(
             library_id,
@@ -962,7 +962,7 @@ fn test_chunk_reference(chunk_id: Uuid, rank: i32, score: f64) -> KnowledgeBundl
         rank,
         score,
         inclusion_reason: Some("synthetic".to_string()),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     }
 }
 
@@ -972,7 +972,7 @@ fn test_query_execution_row(
     runtime_lifecycle_state: RuntimeLifecycleState,
     failure_code: Option<&str>,
     query_text: &str,
-    started_at: chrono::DateTime<Utc>,
+    started_at: ironrag_contracts::Timestamp,
 ) -> query_repository::QueryExecutionRow {
     query_repository::QueryExecutionRow {
         id: execution_id,
@@ -1002,7 +1002,7 @@ fn test_query_execution_row(
 fn runtime_summary_view_does_not_expose_persisted_diagnostic_or_query_text() {
     let library_id = Uuid::now_v7();
     let execution_id = Uuid::now_v7();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let private_query = "view-sentinel-private-query";
     let private_diagnostic = "view-sentinel-secret-diagnostic";
     let mut row = test_query_execution_row(

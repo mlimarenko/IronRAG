@@ -1,5 +1,4 @@
 use super::*;
-use chrono::{DateTime, Utc};
 
 use crate::domains::billing::CostRollupFreshness;
 
@@ -60,7 +59,7 @@ pub async fn get_document_by_external_key(
                 search_statuses: Vec::new(),
                 filters: Default::default(),
                 search_ranges: Default::default(),
-                snapshot_at: Utc::now(),
+                snapshot_at: ironrag_contracts::Timestamp::now(),
                 sort: DocumentListSortColumn::CreatedAt,
                 sort_desc: true,
                 status_filter: Vec::new(),
@@ -176,7 +175,7 @@ pub async fn list_documents(
             }
             value.snapshot_at
         }
-        None => query.snapshot_at.unwrap_or_else(Utc::now),
+        None => query.snapshot_at.unwrap_or_else(ironrag_contracts::Timestamp::now),
     };
 
     let id_filter =
@@ -443,7 +442,7 @@ struct DocumentGridCountScope<'a> {
     normalized_search: Option<&'a str>,
     terms: &'a DocumentGridTerms,
     id_filter: Option<&'a [Uuid]>,
-    snapshot_at: DateTime<Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
 }
 
 /// The count/cost-guard query for an already-parsed grid scope.
@@ -543,7 +542,7 @@ pub async fn list_document_facets(
             }
             cursor.snapshot_at
         }
-        None => query.snapshot_at.unwrap_or_else(Utc::now),
+        None => query.snapshot_at.unwrap_or_else(ironrag_contracts::Timestamp::now),
     };
     let cursor_value = match &decoded_cursor {
         Some(cursor) => Some(cursor.to_repository()?),
@@ -672,9 +671,7 @@ fn facet_value_for_column(
         }
         DocumentFacetColumn::UploadedAt | DocumentFacetColumn::FinishedAt => {
             match row.value_timestamp {
-                Some(timestamp) => {
-                    FacetValue::Text(timestamp.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
-                }
+                Some(timestamp) => FacetValue::Text(timestamp.to_rfc3339_micros()),
                 None => FacetValue::Null(()),
             }
         }
@@ -687,7 +684,7 @@ fn facet_value_for_column(
 }
 
 fn facet_cursor_from_row(
-    snapshot_at: DateTime<Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
     column: DocumentFacetColumn,
     row: &content_document_list_repository::DocumentFacetRow,
 ) -> DocumentFacetCursor {
@@ -710,9 +707,7 @@ fn facet_cursor_from_row(
             cursor.value_is_null = row.value_number.is_none();
         }
         DocumentFacetColumn::UploadedAt | DocumentFacetColumn::FinishedAt => {
-            cursor.value = row
-                .value_timestamp
-                .map(|timestamp| timestamp.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+            cursor.value = row.value_timestamp.map(|timestamp| timestamp.to_rfc3339_micros());
             cursor.value_is_null = row.value_timestamp.is_none();
         }
         DocumentFacetColumn::Cost => {

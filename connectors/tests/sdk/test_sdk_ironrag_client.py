@@ -101,6 +101,38 @@ async def test_visibility_contract_receipt_replay_retains_original_floor() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 503])
+async def test_visibility_json_write_retries_identical_utf8_body(status: int) -> None:
+    attempts: list[bytes] = []
+    request = _visibility_request().model_copy(update={"source_identity": "страница"})
+    receipt = {**_visibility_receipt(), "sourceIdentity": request.source_identity}
+
+    def handle(http_request: httpx.Request) -> httpx.Response:
+        assert http_request.headers["content-type"] == "application/json"
+        attempts.append(http_request.content)
+        if len(attempts) == 1:
+            if status == 503:
+                return httpx.Response(503, json=_problem("database_contention", status=503))
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        return httpx.Response(201, json=receipt)
+
+    client = _client(httpx.MockTransport(handle))
+    result = await client.create_visibility_intent(DOC, request=request)
+    assert result.source_identity == request.source_identity
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert json.loads(attempts[0]) == request.model_dump(mode="json", by_alias=True)
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_visibility_receipt_rejects_invalid_json() -> None:
+    client = _client(httpx.MockTransport(lambda _: httpx.Response(201, content=b"{")))
+    with pytest.raises(IronRagError, match="invalid receipt"):
+        await client.create_visibility_intent(DOC, request=_visibility_request())
+    await client.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "capability",
     [None, "visibility-policy/1", "visibility-intent/1", 1, "absent"],
@@ -1238,6 +1270,73 @@ async def test_get_document_returns_none_on_404() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "attempts"),
+    [
+        ({"code": "database_contention", "status": 503}, 3),
+        ({"code": "database_contention", "status": 500}, 1),
+        ({"code": "database_contention"}, 1),
+        ({"code": "unavailable", "status": 503}, 1),
+    ],
+)
+async def test_create_retries_only_explicit_contention_within_budget(
+    body: dict[str, object], attempts: int
+) -> None:
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if request.url.path == "/v1/version":
+            return httpx.Response(200, json={"contentVisibilityContract": "visibility-intent/2"})
+        calls += 1
+        return httpx.Response(503, json=body)
+
+    async with httpx.AsyncClient(
+        base_url="http://ironrag.example.com", transport=httpx.MockTransport(handle)
+    ) as transport:
+        settings = _settings().model_copy(update={"ironrag_retry_max": 2})
+        client = IronRagClient(settings, client=transport)
+        with pytest.raises(IronRagProblemError):
+            await client.create_document(LIB, external_key="issue:1")
+        assert calls == attempts
+
+
+@pytest.mark.asyncio
+async def test_sixteen_concurrent_creates_retry_only_rejected_documents() -> None:
+    barrier = asyncio.Barrier(16)
+    attempts: dict[str, int] = {}
+    accepted: set[str] = set()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/version":
+            return httpx.Response(200, json={"contentVisibilityContract": "visibility-intent/2"})
+        key = json.loads(request.content)["externalKey"]
+        attempts[key] = attempts.get(key, 0) + 1
+        if attempts[key] == 1:
+            await asyncio.wait_for(barrier.wait(), timeout=5)
+            if key != "issue:1":
+                return httpx.Response(503, json=_problem("database_contention", status=503))
+        assert key not in accepted
+        accepted.add(key)
+        document = {
+            "id": str(UUID(int=len(accepted))),
+            "library_id": str(LIB),
+            "external_key": key,
+            "document_state": "active",
+        }
+        return httpx.Response(201, json={"document": {"document": document, "head": None}})
+
+    async with httpx.AsyncClient(
+        base_url="http://ironrag.example.com", transport=httpx.MockTransport(handle)
+    ) as transport:
+        client = IronRagClient(_settings(), client=transport)
+        keys = {f"issue:{i}" for i in range(16)}
+        await asyncio.gather(*(client.create_document(LIB, external_key=k) for k in keys))
+        assert accepted == keys
+        assert sum(attempts.values()) == 31
+
+
+@pytest.mark.asyncio
 async def test_create_document_json_path_sends_camel_case_body() -> None:
     bodies: list[bytes] = []
 
@@ -1460,6 +1559,8 @@ async def test_create_revision_replace_multipart_file(guard: UUID | None) -> Non
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.headers["content-type"].startswith("multipart/form-data")
         bodies.append(request.content)
+        if len(bodies) == 1:
+            return httpx.Response(503, json=_problem("database_contention", status=503))
         receipt = _payload_receipt()
         if guard is not None:
             receipt["visibilityIntentId"] = str(OP)
@@ -1477,6 +1578,8 @@ async def test_create_revision_replace_multipart_file(guard: UUID | None) -> Non
     await client.aclose()
 
     assert handle_result.operation_id == OP
+    assert len(bodies) == 2
+    assert all(b"idem-2" in body and b"new bytes" in body for body in bodies)
     assert b'name="idempotency_key"' in bodies[0]
     field = b'name="pending_intent_operation_id"'
     if guard is None:

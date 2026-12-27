@@ -6,8 +6,6 @@ hand it our adapter (which knows how to parse the external_key back
 into `(kind, item_id)`).
 """
 
-from __future__ import annotations
-
 from ironrag_connector import seed_cursor
 
 from .adapter import BookStackAdapter

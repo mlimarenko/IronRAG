@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use chrono::{Duration, Utc};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -79,10 +78,10 @@ async fn create_queue_job(
             queue_state: queue_state.to_string(),
             priority: 10,
             dedupe_key: Some(dedupe_key.to_string()),
-            queued_at: Some(Utc::now()),
-            available_at: Some(Utc::now()),
+            queued_at: Some(ironrag_contracts::Timestamp::now()),
+            available_at: Some(ironrag_contracts::Timestamp::now()),
             completed_at: if matches!(queue_state, "completed" | "failed" | "canceled") {
-                Some(Utc::now())
+                Some(ironrag_contracts::Timestamp::now())
             } else {
                 None
             },
@@ -130,10 +129,10 @@ fn graph_refresh_job_input_for_scope(
         queue_state: queue_state.to_string(),
         priority: 200,
         dedupe_key: Some(dedupe_key.to_string()),
-        queued_at: Some(Utc::now()),
-        available_at: Some(Utc::now()),
+        queued_at: Some(ironrag_contracts::Timestamp::now()),
+        available_at: Some(ironrag_contracts::Timestamp::now()),
         completed_at: if matches!(queue_state, "completed" | "failed" | "canceled") {
-            Some(Utc::now())
+            Some(ironrag_contracts::Timestamp::now())
         } else {
             None
         },
@@ -184,8 +183,8 @@ async fn create_inline_job_with_operation(
             queue_state: "queued".to_string(),
             priority: 10,
             dedupe_key: Some(dedupe_key.to_string()),
-            queued_at: Some(Utc::now()),
-            available_at: Some(Utc::now()),
+            queued_at: Some(ironrag_contracts::Timestamp::now()),
+            available_at: Some(ironrag_contracts::Timestamp::now()),
             completed_at: None,
         },
     )
@@ -203,7 +202,7 @@ fn new_inline_attempt(job_id: Uuid, lease_token: &str) -> ingest_repository::New
         attempt_state: "leased".to_string(),
         current_stage: Some("extract_content".to_string()),
         started_at: None,
-        heartbeat_at: Some(Utc::now()),
+        heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
         finished_at: None,
         failure_class: None,
         failure_code: None,
@@ -216,7 +215,7 @@ fn new_inline_attempt(job_id: Uuid, lease_token: &str) -> ingest_repository::New
 async fn set_job_queue_lease(
     pool: &PgPool,
     job_id: Uuid,
-    leased_at: chrono::DateTime<Utc>,
+    leased_at: ironrag_contracts::Timestamp,
     token: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
@@ -370,7 +369,7 @@ async fn terminal_linked_operation_is_not_reopened_by_inline_attempt_lease() -> 
 
     let result = async {
         let operation = create_linked_operation(&fixture, Uuid::now_v7()).await?;
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         ops_repository::update_async_operation(
             &fixture.pool,
             operation.id,
@@ -424,8 +423,13 @@ async fn queue_lease_and_pause_recheck_job_library_after_parent_lock_wait() -> R
 
     let result = async {
         let job = create_queue_job(&fixture, "leased", "library-lock-race").await?;
-        set_job_queue_lease(&fixture.pool, job.id, Utc::now(), Some("library-lock-race-token"))
-            .await?;
+        set_job_queue_lease(
+            &fixture.pool,
+            job.id,
+            ironrag_contracts::Timestamp::now(),
+            Some("library-lock-race-token"),
+        )
+        .await?;
         let replacement_library = catalog_repository::create_library(
             &fixture.pool,
             fixture.workspace_id,
@@ -630,7 +634,7 @@ async fn recovery_race_keeps_job_leased_when_fresh_attempt_appears_under_lock() 
     let fixture = IngestRepositoryFixture::create().await?;
 
     let result = async {
-        let stale_time = Utc::now() - Duration::minutes(10);
+        let stale_time = ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(10);
         let job = create_queue_job(&fixture, "leased", "recover-race-fresh-attempt").await?;
         set_job_queue_lease(&fixture.pool, job.id, stale_time, Some("recover-race-token")).await?;
 
@@ -643,8 +647,11 @@ async fn recovery_race_keeps_job_leased_when_fresh_attempt_appears_under_lock() 
 
         let recover_pool = fixture.pool.clone();
         let recover = tokio::spawn(async move {
-            ingest_repository::recover_stale_ingest_leases(&recover_pool, Duration::minutes(5))
-                .await
+            ingest_repository::recover_stale_ingest_leases(
+                &recover_pool,
+                time::SignedDuration::minutes(5),
+            )
+            .await
         });
         tokio::task::yield_now().await;
 
@@ -702,7 +709,7 @@ async fn retry_race_returns_none_when_fresh_attempt_appears_under_lock() -> Resu
     let fixture = IngestRepositoryFixture::create().await?;
 
     let result = async {
-        let stale_time = Utc::now() - Duration::minutes(10);
+        let stale_time = ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(10);
         let job = create_queue_job(&fixture, "leased", "retry-race-fresh-attempt").await?;
         set_job_queue_lease(&fixture.pool, job.id, stale_time, Some("retry-race-token")).await?;
 
@@ -718,8 +725,8 @@ async fn retry_race_returns_none_when_fresh_attempt_appears_under_lock() -> Resu
             ingest_repository::retry_or_requeue_ingest_job(
                 &retry_pool,
                 job.id,
-                Duration::minutes(5),
-                Utc::now(),
+                time::SignedDuration::minutes(5),
+                ironrag_contracts::Timestamp::now(),
             )
             .await
         });
@@ -832,11 +839,13 @@ async fn stale_paused_and_queued_orphan_attempts_recover_without_changing_jobs()
         let queued = create_queue_job(&fixture, "queued", "queued-orphan").await?;
         let fresh = create_queue_job(&fixture, "paused", "paused-fresh").await?;
         let finished = create_queue_job(&fixture, "paused", "paused-finished").await?;
-        let stale_time = Utc::now() - Duration::minutes(10);
+        let stale_time = ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(10);
         let mut ids = Vec::new();
-        for (job_id, heartbeat) in
-            [(paused.id, stale_time), (queued.id, stale_time), (fresh.id, Utc::now())]
-        {
+        for (job_id, heartbeat) in [
+            (paused.id, stale_time),
+            (queued.id, stale_time),
+            (fresh.id, ironrag_contracts::Timestamp::now()),
+        ] {
             let attempt = ingest_repository::create_ingest_attempt(
                 &fixture.pool,
                 &ingest_repository::NewIngestAttempt {
@@ -902,7 +911,7 @@ async fn stale_paused_and_queued_orphan_attempts_recover_without_changing_jobs()
             },
         )
         .await?;
-        let before: (String, chrono::DateTime<Utc>, i32) = sqlx::query_as(
+        let before: (String, ironrag_contracts::Timestamp, i32) = sqlx::query_as(
             "select queue_state::text, available_at, priority from ingest_job where id=$1",
         )
         .bind(queued.id)
@@ -913,15 +922,17 @@ async fn stale_paused_and_queued_orphan_attempts_recover_without_changing_jobs()
             let retry = ingest_repository::retry_or_requeue_ingest_job(
                 &fixture.pool,
                 id,
-                Duration::minutes(5),
-                Utc::now(),
+                time::SignedDuration::minutes(5),
+                ironrag_contracts::Timestamp::now(),
             )
             .await?;
             assert!(retry.is_none(), "retry bypassed an unresolved attempt");
         }
-        let recovery =
-            ingest_repository::recover_stale_ingest_leases(&fixture.pool, Duration::minutes(5))
-                .await?;
+        let recovery = ingest_repository::recover_stale_ingest_leases(
+            &fixture.pool,
+            time::SignedDuration::minutes(5),
+        )
+        .await?;
         assert_eq!(recovery.requeued, 0);
         assert_eq!(recovery.orphaned, 2);
         for id in &ids[..2] {
@@ -952,7 +963,7 @@ async fn stale_paused_and_queued_orphan_attempts_recover_without_changing_jobs()
         assert_eq!(finished_after.attempt_state, "leased");
         assert_eq!(finished_after.failure_code.as_deref(), Some("finished-history"));
         assert_eq!(finished_after.finished_at, finished_attempt.finished_at);
-        let after: (String, chrono::DateTime<Utc>, i32) = sqlx::query_as(
+        let after: (String, ironrag_contracts::Timestamp, i32) = sqlx::query_as(
             "select queue_state::text, available_at, priority from ingest_job where id=$1",
         )
         .bind(queued.id)
@@ -981,11 +992,16 @@ async fn stale_orphaned_queue_lease_recovers_but_fresh_active_and_terminal_do_no
         let active_stale = create_queue_job(&fixture, "leased", "active-stale").await?;
         let terminal = create_queue_job(&fixture, "completed", "terminal-completed").await?;
 
-        let stale_time = Utc::now() - Duration::minutes(10);
+        let stale_time = ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(10);
         set_job_queue_lease(&fixture.pool, stale_orphan.id, stale_time, Some("stale-token"))
             .await?;
-        set_job_queue_lease(&fixture.pool, fresh_orphan.id, Utc::now(), Some("fresh-token"))
-            .await?;
+        set_job_queue_lease(
+            &fixture.pool,
+            fresh_orphan.id,
+            ironrag_contracts::Timestamp::now(),
+            Some("fresh-token"),
+        )
+        .await?;
         set_job_queue_lease(&fixture.pool, active_stale.id, stale_time, Some("active-token"))
             .await?;
         let mut terminal_attempt = None;
@@ -1020,10 +1036,12 @@ async fn stale_orphaned_queue_lease_recovers_but_fresh_active_and_terminal_do_no
         }
         let terminal_attempt = terminal_attempt.context("terminal attempt not created")?;
 
-        let recovered =
-            ingest_repository::recover_stale_ingest_leases(&fixture.pool, Duration::minutes(5))
-                .await
-                .context("failed to recover stale leases")?;
+        let recovered = ingest_repository::recover_stale_ingest_leases(
+            &fixture.pool,
+            time::SignedDuration::minutes(5),
+        )
+        .await
+        .context("failed to recover stale leases")?;
         assert_eq!(recovered.requeued, 2);
         assert_eq!(recovered.orphaned, 1);
 
@@ -1117,7 +1135,7 @@ async fn delayed_worker_cannot_create_attempt_after_queue_lease_token_changes() 
         set_job_queue_lease(
             &fixture.pool,
             job.id,
-            Utc::now() - Duration::seconds(40),
+            ironrag_contracts::Timestamp::now() - time::SignedDuration::seconds(40),
             Some("queue-token-a"),
         )
         .await?;
@@ -1125,7 +1143,10 @@ async fn delayed_worker_cannot_create_attempt_after_queue_lease_token_changes() 
             &fixture,
             job.id,
             "with candidate_jobs",
-            ingest_repository::recover_stale_ingest_leases(&fixture.pool, Duration::seconds(30)),
+            ingest_repository::recover_stale_ingest_leases(
+                &fixture.pool,
+                time::SignedDuration::seconds(30),
+            ),
         )
         .await?;
         assert_eq!(recovered.requeued, 1);
@@ -1171,7 +1192,7 @@ async fn delayed_worker_cannot_create_attempt_after_queue_lease_token_changes() 
                 attempt_state: "leased".to_string(),
                 current_stage: Some("extract_content".to_string()),
                 started_at: None,
-                heartbeat_at: Some(Utc::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
                 finished_at: None,
                 failure_class: None,
                 failure_code: None,
@@ -1212,7 +1233,7 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
     let fixture = IngestRepositoryFixture::create().await?;
 
     let result = async {
-        let stale_time = Utc::now() - Duration::minutes(10);
+        let stale_time = ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(10);
         let operation = create_linked_operation(&fixture, Uuid::now_v7()).await?;
         let mut job = create_queue_job(&fixture, "leased", "atomic-finalize").await?;
         job.async_operation_id = sqlx::query_scalar(
@@ -1248,7 +1269,7 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
         let ready_event = WebhookEvent {
             event_type: "revision.ready".to_string(),
             event_id: revision_ready_event_id(ready_revision_id),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             payload_json: serde_json::json!({
@@ -1267,8 +1288,8 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
                 knowledge_generation_id: attempt.knowledge_generation_id,
                 attempt_state: "succeeded".to_string(),
                 current_stage: Some("embed_chunk".to_string()),
-                heartbeat_at: Some(Utc::now()),
-                finished_at: Some(Utc::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
+                finished_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_class: None,
                 failure_code: None,
                 failure_message: None,
@@ -1286,7 +1307,7 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
                 priority: job.priority,
                 dedupe_key: job.dedupe_key.clone(),
                 available_at: job.available_at,
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
         };
         let finalize = || ingest_repository::finalize_leased_ingest_attempt_and_update_job(
             &fixture.pool, attempt.id, &outcome, &completed, Some(&ready_event),
@@ -1330,7 +1351,7 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
         assert_eq!(finalized.attempt_state, "succeeded");
 
         let recovered =
-            ingest_repository::recover_stale_ingest_leases(&fixture.pool, Duration::minutes(5))
+            ingest_repository::recover_stale_ingest_leases(&fixture.pool, time::SignedDuration::minutes(5))
                 .await?;
         assert_eq!(recovered.requeued, 0);
         assert_eq!(recovered.orphaned, 0);
@@ -1387,7 +1408,7 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
         let stale_event = WebhookEvent {
             event_type: "revision.ready".to_string(),
             event_id: revision_ready_event_id(stale_revision_id),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             payload_json: serde_json::json!({
@@ -1425,8 +1446,8 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
                 knowledge_generation_id: stale_attempt.knowledge_generation_id,
                 attempt_state: "failed".to_string(),
                 current_stage: stale_attempt.current_stage,
-                heartbeat_at: Some(Utc::now()),
-                finished_at: Some(Utc::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
+                finished_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_class: Some("queue_state".to_string()),
                 failure_code: Some("lease_lost".to_string()),
                 failure_message: Some("linked job lease was lost".to_string()),
@@ -2105,7 +2126,7 @@ async fn ingest_job_crud_and_ordering_round_trip() -> Result<()> {
     let fixture = IngestRepositoryFixture::create().await?;
 
     let result = async {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let high_priority = ingest_repository::create_ingest_job(
             &fixture.pool,
             &ingest_repository::NewIngestJob {
@@ -2143,8 +2164,8 @@ async fn ingest_job_crud_and_ordering_round_trip() -> Result<()> {
                 queue_state: "queued".to_string(),
                 priority: 10,
                 dedupe_key: Some("job-delayed".to_string()),
-                queued_at: Some(now + Duration::seconds(1)),
-                available_at: Some(now + Duration::minutes(5)),
+                queued_at: Some(now + time::SignedDuration::seconds(1)),
+                available_at: Some(now + time::SignedDuration::minutes(5)),
                 completed_at: None,
             },
         )
@@ -2165,7 +2186,7 @@ async fn ingest_job_crud_and_ordering_round_trip() -> Result<()> {
                 queue_state: "queued".to_string(),
                 priority: 100,
                 dedupe_key: Some("job-low".to_string()),
-                queued_at: Some(now + Duration::seconds(2)),
+                queued_at: Some(now + time::SignedDuration::seconds(2)),
                 available_at: Some(now),
                 completed_at: None,
             },
@@ -2195,7 +2216,7 @@ async fn ingest_job_crud_and_ordering_round_trip() -> Result<()> {
         .context("missing dedupe-matched ingest job")?;
         assert_eq!(deduped.id, high_priority.id);
 
-        let completed_at = now + Duration::minutes(10);
+        let completed_at = now + time::SignedDuration::minutes(10);
         let updated = ingest_repository::update_ingest_job(
             &fixture.pool,
             high_priority.id,
@@ -2219,8 +2240,8 @@ async fn ingest_job_crud_and_ordering_round_trip() -> Result<()> {
         assert_eq!(updated.queue_state, "completed");
         assert_eq!(updated.priority, 5);
         assert_eq!(
-            updated.completed_at.map(|value| value.timestamp_micros()),
-            Some(completed_at.timestamp_micros())
+            updated.completed_at.map(|value| value.unix_micros()),
+            Some(completed_at.unix_micros())
         );
 
         let reloaded = ingest_repository::get_ingest_job_by_id(&fixture.pool, high_priority.id)
@@ -2229,8 +2250,8 @@ async fn ingest_job_crud_and_ordering_round_trip() -> Result<()> {
             .context("reloaded ingest job missing")?;
         assert_eq!(reloaded.queue_state, "completed");
         assert_eq!(
-            reloaded.completed_at.map(|value| value.timestamp_micros()),
-            Some(completed_at.timestamp_micros())
+            reloaded.completed_at.map(|value| value.unix_micros()),
+            Some(completed_at.unix_micros())
         );
 
         Ok(())
@@ -2262,8 +2283,8 @@ async fn ingest_attempts_and_stage_events_round_trip_with_ordered_queries() -> R
                 queue_state: "leased".to_string(),
                 priority: 10,
                 dedupe_key: Some("attempt-job".to_string()),
-                queued_at: Some(Utc::now()),
-                available_at: Some(Utc::now()),
+                queued_at: Some(ironrag_contracts::Timestamp::now()),
+                available_at: Some(ironrag_contracts::Timestamp::now()),
                 completed_at: None,
             },
         )
@@ -2280,7 +2301,9 @@ async fn ingest_attempts_and_stage_events_round_trip_with_ordered_queries() -> R
                 knowledge_generation_id: None,
                 attempt_state: "running".to_string(),
                 current_stage: Some("extract_graph".to_string()),
-                started_at: Some(Utc::now() + Duration::seconds(5)),
+                started_at: Some(
+                    ironrag_contracts::Timestamp::now() + time::SignedDuration::seconds(5),
+                ),
                 heartbeat_at: None,
                 finished_at: None,
                 failure_class: None,
@@ -2302,7 +2325,7 @@ async fn ingest_attempts_and_stage_events_round_trip_with_ordered_queries() -> R
                 knowledge_generation_id: None,
                 attempt_state: "leased".to_string(),
                 current_stage: Some("queued".to_string()),
-                started_at: Some(Utc::now()),
+                started_at: Some(ironrag_contracts::Timestamp::now()),
                 heartbeat_at: None,
                 finished_at: None,
                 failure_class: None,
@@ -2331,8 +2354,12 @@ async fn ingest_attempts_and_stage_events_round_trip_with_ordered_queries() -> R
                 knowledge_generation_id: None,
                 attempt_state: "failed".to_string(),
                 current_stage: Some("extract_text".to_string()),
-                heartbeat_at: Some(Utc::now() + Duration::seconds(30)),
-                finished_at: Some(Utc::now() + Duration::seconds(60)),
+                heartbeat_at: Some(
+                    ironrag_contracts::Timestamp::now() + time::SignedDuration::seconds(30),
+                ),
+                finished_at: Some(
+                    ironrag_contracts::Timestamp::now() + time::SignedDuration::seconds(60),
+                ),
                 failure_class: Some("upstream_timeout".to_string()),
                 failure_code: Some("timeout".to_string()),
                 failure_message: Some("upstream timed out".to_string()),
@@ -2361,7 +2388,9 @@ async fn ingest_attempts_and_stage_events_round_trip_with_ordered_queries() -> R
                 ordinal: 2,
                 message: Some("graph extraction complete".to_string()),
                 details_json: serde_json::json!({ "chunks": 3 }),
-                recorded_at: Some(Utc::now() + Duration::seconds(90)),
+                recorded_at: Some(
+                    ironrag_contracts::Timestamp::now() + time::SignedDuration::seconds(90),
+                ),
                 provider_kind: None,
                 model_name: None,
                 prompt_tokens: None,
@@ -2384,7 +2413,9 @@ async fn ingest_attempts_and_stage_events_round_trip_with_ordered_queries() -> R
                 ordinal: 1,
                 message: Some("text extraction started".to_string()),
                 details_json: serde_json::json!({ "chunks": 3 }),
-                recorded_at: Some(Utc::now() + Duration::seconds(80)),
+                recorded_at: Some(
+                    ironrag_contracts::Timestamp::now() + time::SignedDuration::seconds(80),
+                ),
                 provider_kind: None,
                 model_name: None,
                 prompt_tokens: None,
@@ -2407,7 +2438,9 @@ async fn ingest_attempts_and_stage_events_round_trip_with_ordered_queries() -> R
                 ordinal: 1,
                 message: Some("first attempt failed".to_string()),
                 details_json: serde_json::json!({ "reason": "timeout" }),
-                recorded_at: Some(Utc::now() + Duration::seconds(40)),
+                recorded_at: Some(
+                    ironrag_contracts::Timestamp::now() + time::SignedDuration::seconds(40),
+                ),
                 provider_kind: None,
                 model_name: None,
                 prompt_tokens: None,

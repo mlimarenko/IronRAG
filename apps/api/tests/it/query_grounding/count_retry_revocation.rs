@@ -467,8 +467,9 @@ async fn seed_tool_document(
         structured_blocks: vec![block],
         technical_facts: Vec::new(),
     };
-    let revision_document_ids =
-        fixture.seed_authoritative_document_revisions(&seed, chrono::Utc::now(), 1).await?;
+    let revision_document_ids = fixture
+        .seed_authoritative_document_revisions(&seed, ironrag_contracts::Timestamp::now(), 1)
+        .await?;
     // `resolve_query_readable_content_coverage` only admits a library whose
     // current revision has a ready chunk and a prepared structured artifact.
     // A document and revision alone leave `has_readable_content` false.

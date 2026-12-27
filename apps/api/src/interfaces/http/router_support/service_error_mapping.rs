@@ -248,7 +248,7 @@ pub fn map_library_create_error(error: SqlxError, workspace_id: Uuid, slug: &str
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
-    use chrono::Utc;
+
     use uuid::Uuid;
 
     use super::{
@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn maps_webhook_delivery_lease_contention_to_conflict_without_internal_ids() {
-        let retry_at = Utc::now();
+        let retry_at = ironrag_contracts::Timestamp::now();
         let attempt_id = Uuid::now_v7();
         let job_id = Uuid::now_v7();
         let error = ApiError::from(WebhookServiceError::DeliveryLeaseInFlight {

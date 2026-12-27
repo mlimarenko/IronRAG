@@ -1,9 +1,6 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{SetOnce, broadcast};
 
 #[derive(Clone, Debug)]
 pub struct ShutdownSignal {
@@ -12,8 +9,7 @@ pub struct ShutdownSignal {
 
 #[derive(Debug)]
 struct ShutdownState {
-    triggered: AtomicBool,
-    notify: Notify,
+    triggered: SetOnce<()>,
     tx: broadcast::Sender<()>,
 }
 
@@ -21,13 +17,7 @@ impl ShutdownSignal {
     #[must_use]
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(8);
-        Self {
-            state: Arc::new(ShutdownState {
-                triggered: AtomicBool::new(false),
-                notify: Notify::new(),
-                tx,
-            }),
-        }
+        Self { state: Arc::new(ShutdownState { triggered: SetOnce::new(), tx }) }
     }
 
     #[must_use]
@@ -36,28 +26,21 @@ impl ShutdownSignal {
     }
 
     pub async fn wait(&self) {
-        while !self.is_triggered() {
-            let notified = self.state.notify.notified();
-            if self.is_triggered() {
-                return;
-            }
-            notified.await;
-        }
+        self.state.triggered.wait().await;
     }
 
     #[must_use]
     pub fn trigger(&self) -> bool {
-        if self.state.triggered.swap(true, Ordering::SeqCst) {
+        if self.state.triggered.set(()).is_err() {
             return false;
         }
-        self.state.notify.notify_waiters();
         let _ = self.state.tx.send(());
         true
     }
 
     #[must_use]
     pub fn is_triggered(&self) -> bool {
-        self.state.triggered.load(Ordering::SeqCst)
+        self.state.triggered.initialized()
     }
 }
 
@@ -69,23 +52,19 @@ impl Default for ShutdownSignal {
 
 pub async fn wait_for_termination_signal() -> &'static str {
     #[cfg(unix)]
-    {
+    let mut terminate = {
         use tokio::signal::unix::{SignalKind, signal};
 
-        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+        let Ok(terminate) = signal(SignalKind::terminate()) else {
             let _ = tokio::signal::ctrl_c().await;
             return "SIGINT";
         };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => "SIGINT",
-            _ = terminate.recv() => "SIGTERM",
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        "SIGINT"
+        terminate
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => "SIGINT",
+        #[cfg(unix)]
+        _ = terminate.recv() => "SIGTERM",
     }
 }
 

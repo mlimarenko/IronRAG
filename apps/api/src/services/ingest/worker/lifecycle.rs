@@ -1,5 +1,5 @@
 use anyhow::Context;
-use chrono::Utc;
+
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -179,9 +179,12 @@ async fn finalize_special_failure(
     Ok(true)
 }
 
-fn log_webhook_deferral(lifecycle: &IngestAttemptLifecycle<'_>, retry_at: &chrono::DateTime<Utc>) {
+fn log_webhook_deferral(
+    lifecycle: &IngestAttemptLifecycle<'_>,
+    retry_at: &ironrag_contracts::Timestamp,
+) {
     info!(worker_id = %lifecycle.worker_id, job_id = %lifecycle.job.id,
-        attempt_id = %lifecycle.attempt_id, retry_at = %retry_at,
+        attempt_id = %lifecycle.attempt_id, retry_at = %retry_at.to_rfc3339(),
         "deferred duplicate webhook job until the current delivery lease expires");
 }
 
@@ -335,7 +338,7 @@ async fn publish_content_ingest_failure(
             delete_vectors: error
                 .downcast_ref::<ContentPipelineFailure>()
                 .is_some_and(|failure| failure.delete_vectors),
-            failed_at: Utc::now(),
+            failed_at: ironrag_contracts::Timestamp::now(),
         },
     )
     .await;
@@ -631,7 +634,7 @@ mod tests {
         let mut classification = classify_content_ingest_failure(&anyhow::anyhow!("failure"));
         classification.failure_class = "provider";
         classification.failure_code = "provider_rate_limited".to_string();
-        classification.operational_defer = Some(chrono::Duration::seconds(60));
+        classification.operational_defer = Some(time::SignedDuration::seconds(60));
         let extract_error =
             ContentExtractionError::extraction_failed("extract_failed", "extraction failed");
         assert_eq!(

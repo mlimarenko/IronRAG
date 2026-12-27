@@ -23,7 +23,6 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool, Type};
 use thiserror::Error;
@@ -161,17 +160,17 @@ pub struct MaintenanceJobRun {
     pub state: MaintenanceRunState,
     pub cursor_json: serde_json::Value,
     pub attempts: i32,
-    pub last_started_at: Option<DateTime<Utc>>,
-    pub heartbeat_at: Option<DateTime<Utc>>,
-    pub last_completed_at: Option<DateTime<Utc>>,
-    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_started_at: Option<ironrag_contracts::Timestamp>,
+    pub heartbeat_at: Option<ironrag_contracts::Timestamp>,
+    pub last_completed_at: Option<ironrag_contracts::Timestamp>,
+    pub last_success_at: Option<ironrag_contracts::Timestamp>,
     pub rows_removed_total: i64,
     pub bytes_reclaimed_total: i64,
     pub error_code: Option<String>,
     pub error_text: Option<String>,
-    pub next_due_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub next_due_at: ironrag_contracts::Timestamp,
+    pub created_at: ironrag_contracts::Timestamp,
+    pub updated_at: ironrag_contracts::Timestamp,
 }
 
 impl MaintenanceJobRun {
@@ -247,7 +246,7 @@ pub async fn ensure_row(
     pool: &PgPool,
     class: MaintenanceClass,
     scope: Scope,
-    next_due_at: Option<DateTime<Utc>>,
+    next_due_at: Option<ironrag_contracts::Timestamp>,
 ) -> Result<(), LeaseError> {
     let kind = scope.kind();
     let scope_id = scope.id();

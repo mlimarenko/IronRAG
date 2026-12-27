@@ -16,7 +16,6 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -154,8 +153,8 @@ async fn seed_processing_extraction_for_attempt(
     library_id: Uuid,
     document_id: Uuid,
     attempt_id: Uuid,
-    created_at: chrono::DateTime<Utc>,
-    accepted_at: chrono::DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
+    accepted_at: ironrag_contracts::Timestamp,
 ) -> Result<SeededRuntimeRows> {
     let extraction_id = Uuid::now_v7();
     let execution_id = Uuid::now_v7();
@@ -231,7 +230,7 @@ async fn set_attempt_state(pool: &PgPool, attempt_id: Uuid, state: &str) -> Resu
 async fn seed_reconcile_case(
     fixture: &ContentLifecycleFixture,
     attempt_state: Option<&str>,
-    seeded_at: chrono::DateTime<Utc>,
+    seeded_at: ironrag_contracts::Timestamp,
 ) -> Result<SeededRuntimeRows> {
     let pool = &fixture.state.persistence.postgres;
     let document_id = seed_content_document(pool, fixture.workspace_id, fixture.library_id).await?;
@@ -264,8 +263,8 @@ async fn seed_reconcile_case(
     .await
 }
 
-fn two_hours_ago() -> chrono::DateTime<Utc> {
-    Utc::now() - chrono::Duration::hours(2)
+fn two_hours_ago() -> ironrag_contracts::Timestamp {
+    ironrag_contracts::Timestamp::now() - time::SignedDuration::hours(2)
 }
 
 async fn load_attempt(
@@ -358,8 +357,8 @@ async fn worker_abort_guard_finalizes_attempt_and_its_runtime_rows() -> Result<(
             fixture.library_id,
             document_id,
             attempt.id,
-            Utc::now(),
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await?;
 
@@ -418,8 +417,8 @@ async fn worker_abort_guard_disarmed_on_normal_path_does_not_finalize() -> Resul
             fixture.library_id,
             document_id,
             attempt.id,
-            Utc::now(),
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await?;
 
@@ -471,8 +470,8 @@ async fn cancel_ingest_job_terminalizes_activated_runtime_rows_in_same_transacti
             fixture.library_id,
             document_id,
             attempt.id,
-            Utc::now(),
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await?;
 
@@ -581,7 +580,9 @@ async fn reconciler_leaves_recent_rows_untouched() -> Result<()> {
     let fixture = ContentLifecycleFixture::create().await?;
     let result = async {
         let pool = fixture.state.persistence.postgres.clone();
-        let seeded = seed_reconcile_case(&fixture, Some("failed"), Utc::now()).await?;
+        let seeded =
+            seed_reconcile_case(&fixture, Some("failed"), ironrag_contracts::Timestamp::now())
+                .await?;
 
         let counts =
             reconcile_orphan_runtime_rows_once(&pool, Duration::from_secs(3600), 10).await?;
@@ -718,7 +719,7 @@ async fn insert_query_operation(
     library_id: Uuid,
     subject_id: Option<Uuid>,
     status: &str,
-    created_at: DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> Result<Uuid> {
     let operation_id = Uuid::now_v7();
     sqlx::query(
@@ -747,7 +748,7 @@ async fn seed_query_execution_with_runtime(
     workspace_id: Uuid,
     library_id: Uuid,
     runtime_state: &str,
-    created_at: DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> Result<Uuid> {
     let execution_id = Uuid::now_v7();
     let runtime_id = Uuid::now_v7();
@@ -834,7 +835,7 @@ async fn seed_processing_query_operation(
 async fn reconcile_query_operations(pool: &PgPool) -> Result<u64> {
     query_repository::reconcile_orphan_query_operations_once(
         pool,
-        Utc::now() - chrono::Duration::hours(1),
+        ironrag_contracts::Timestamp::now() - time::SignedDuration::hours(1),
         100,
     )
     .await
@@ -856,7 +857,7 @@ async fn reconcile_content_mutations(
 ) -> Result<content_mutation_repository::ContentMutationReconcileCounts> {
     content_mutation_repository::reconcile_orphan_content_mutations_once(
         pool,
-        Utc::now() - chrono::Duration::hours(1),
+        ironrag_contracts::Timestamp::now() - time::SignedDuration::hours(1),
         100,
     )
     .await
@@ -995,7 +996,7 @@ async fn reconcile_query_operations_leaves_recent_orphan_untouched() -> Result<(
             fixture.library_id,
             Some(Uuid::now_v7()),
             "processing",
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await?;
 
@@ -1026,7 +1027,7 @@ async fn reconcile_query_operations_leaves_running_and_accepted_runtimes_untouch
             fixture.workspace_id,
             fixture.library_id,
             "running",
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await?;
         let running_operation = seed_processing_query_operation(
@@ -1041,7 +1042,7 @@ async fn reconcile_query_operations_leaves_running_and_accepted_runtimes_untouch
             fixture.workspace_id,
             fixture.library_id,
             "accepted",
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await?;
         let accepted_operation = seed_processing_query_operation(
@@ -1080,7 +1081,7 @@ async fn insert_content_mutation_operation(
     workspace_id: Uuid,
     library_id: Uuid,
     subject_id: Uuid,
-    created_at: DateTime<Utc>,
+    created_at: ironrag_contracts::Timestamp,
 ) -> Result<Uuid> {
     let operation_id = Uuid::now_v7();
     sqlx::query(
@@ -1110,7 +1111,7 @@ struct AcceptedContentMutationSeed<'a> {
     operation_kind: &'a str,
     document_state: &'a str,
     document_deleted: bool,
-    requested_at: DateTime<Utc>,
+    requested_at: ironrag_contracts::Timestamp,
 }
 
 /// Seeds an accepted `content_mutation` with one pending item on a document in

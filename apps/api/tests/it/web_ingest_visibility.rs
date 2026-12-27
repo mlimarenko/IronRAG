@@ -175,7 +175,7 @@ async fn partial_handoff_preserves_the_page_owner_and_the_aggregate_outcome() ->
             let parent = || {
                 sqlx::query_as::<
                     _,
-                    (String, String, String, Option<chrono::DateTime<chrono::Utc>>, Option<String>),
+                    (String, String, String, Option<ironrag_contracts::Timestamp>, Option<String>),
                 >(
                     "select r.run_state::text,m.mutation_state::text,o.status::text,
                         r.completed_at,r.failure_code

@@ -1,3 +1,4 @@
+use super::super::technical_literals::iso_date_literal;
 use super::{
     BTreeSet, EvidenceNeed, LiteralKind, MAX_GRAPH_EVIDENCE_DB_TEXT_QUERIES, QueryIR,
     RuntimeMatchedChunk, RuntimeQueryPlan, SETUP_FOCUS_DOCUMENT_CHUNK_CAP, Uuid, repositories,
@@ -78,7 +79,7 @@ pub(super) fn diversify_chunks_by_document(
 ///
 /// Structural only: a shape check plus calendar validity. No natural-language
 /// date vocabulary is recognised at this layer.
-pub(crate) fn explicit_calendar_dates(text: &str) -> Vec<chrono::NaiveDate> {
+pub(crate) fn explicit_calendar_dates(text: &str) -> Vec<time::Date> {
     let bytes = text.as_bytes();
     let mut dates = Vec::new();
     let mut index = 0;
@@ -93,23 +94,14 @@ pub(crate) fn explicit_calendar_dates(text: &str) -> Vec<chrono::NaiveDate> {
     dates
 }
 
-fn calendar_date_at(bytes: &[u8], start: usize) -> Option<chrono::NaiveDate> {
-    let candidate = bytes.get(start..start + 10)?;
-    let shaped = candidate[..4].iter().all(u8::is_ascii_digit)
-        && candidate[4] == b'-'
-        && candidate[5..7].iter().all(u8::is_ascii_digit)
-        && candidate[7] == b'-'
-        && candidate[8..10].iter().all(u8::is_ascii_digit);
+fn calendar_date_at(bytes: &[u8], start: usize) -> Option<time::Date> {
     let bounded_left =
         start.checked_sub(1).is_none_or(|previous| !bytes[previous].is_ascii_digit());
     let bounded_right = bytes.get(start + 10).is_none_or(|next| !next.is_ascii_digit());
-    if !shaped || !bounded_left || !bounded_right {
+    if !bounded_left || !bounded_right {
         return None;
     }
-    let digits = |range: std::ops::Range<usize>| -> u32 {
-        candidate[range].iter().fold(0, |value, digit| value * 10 + u32::from(digit - b'0'))
-    };
-    chrono::NaiveDate::from_ymd_opt(i32::try_from(digits(0..4)).ok()?, digits(5..7), digits(8..10))
+    iso_date_literal(bytes.get(start..start + 10)?)
 }
 
 /// `true` when `text` carries a version-shaped token: two or more numeric
@@ -174,7 +166,7 @@ fn text_contains_version_literal(text: &str, literal: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EvidenceOrderKey {
     rank: u8,
-    date: Option<chrono::NaiveDate>,
+    date: Option<time::Date>,
 }
 
 fn evidence_order_key(

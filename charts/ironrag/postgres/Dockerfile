@@ -1,4 +1,4 @@
-FROM docker.io/pgvector/pgvector:0.8.7-pg19-bookworm AS postgres
+FROM docker.io/pgvector/pgvector:1.0.0-pg19-bookworm AS postgres
 
 ARG PERL_VERSION=5.36.0-7+deb12u4
 ARG APT_VERSION=2.6.2
@@ -68,7 +68,7 @@ RUN set -eu; \
         'postgres (PostgreSQL) 19.0'|'postgres (PostgreSQL) 19.0 '*) ;; \
         *) exit 1 ;; \
     esac; \
-    grep -Eq "^default_version[[:space:]]*=[[:space:]]*'0[.]8[.]7'[[:space:]]*$" \
+    grep -Eq "^default_version[[:space:]]*=[[:space:]]*'1[.]0[.]0'[[:space:]]*$" \
         /usr/share/postgresql/19/extension/vector.control; \
     rm -rf /var/lib/apt/lists/*; \
     rm -f /tmp/packages.before /tmp/packages.after /tmp/packages.changing \

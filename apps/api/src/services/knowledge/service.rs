@@ -25,7 +25,7 @@ use crate::{
 /// Extract-state projection result: the persisted text state plus the
 /// optional readability timestamp. Named so the projection does not carry a
 /// long nested `Result` type in its signature.
-type RevisionTextStateChange = (&'static str, Option<chrono::DateTime<chrono::Utc>>);
+type RevisionTextStateChange = (&'static str, Option<ironrag_contracts::Timestamp>);
 
 /// Cohesive text-content payload for a revision text-state update.
 #[derive(Debug, Clone)]
@@ -33,7 +33,7 @@ pub struct RevisionTextContent<'a> {
     pub text_state: &'a str,
     pub normalized_text: Option<&'a str>,
     pub text_checksum: Option<&'a str>,
-    pub text_readable_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub text_readable_at: Option<ironrag_contracts::Timestamp>,
 }
 
 /// Cohesive extract payload for an ingest-fenced revision extract update.
@@ -59,7 +59,7 @@ fn revision_text_state_from_extract_state(
         }
     };
     let text_readable_at = (extract_state == "ready")
-        .then_some(chrono::Utc::now())
+        .then_some(ironrag_contracts::Timestamp::now())
         .filter(|_| normalized_text.is_some_and(|text| !text.trim().is_empty()));
     Ok((text_state, text_readable_at))
 }
@@ -96,9 +96,9 @@ pub struct CreateKnowledgeRevisionCommand {
     pub text_state: String,
     pub vector_state: String,
     pub graph_state: String,
-    pub text_readable_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub vector_ready_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub graph_ready_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub text_readable_at: Option<ironrag_contracts::Timestamp>,
+    pub vector_ready_at: Option<ironrag_contracts::Timestamp>,
+    pub graph_ready_at: Option<ironrag_contracts::Timestamp>,
     pub superseded_by_revision_id: Option<Uuid>,
 }
 
@@ -121,7 +121,7 @@ impl KnowledgeService {
         state: &AppState,
         command: CreateKnowledgeDocumentCommand,
     ) -> Result<KnowledgeDocument, ApiError> {
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let row = state
             .document_store
             .upsert_document(&crate::infra::knowledge_rows::KnowledgeDocumentRow {
@@ -183,7 +183,7 @@ impl KnowledgeService {
                 vector_ready_at: command.vector_ready_at,
                 graph_ready_at: command.graph_ready_at,
                 superseded_by_revision_id: command.superseded_by_revision_id,
-                created_at: chrono::Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
             })
             .await
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
@@ -584,7 +584,7 @@ impl KnowledgeService {
             active_vector_generation: signals.active_vector_generation,
             active_graph_generation: signals.active_graph_generation,
             degraded_state: degraded_state.to_string(),
-            updated_at: signals.latest_created_at.unwrap_or_else(chrono::Utc::now),
+            updated_at: signals.latest_created_at.unwrap_or_else(ironrag_contracts::Timestamp::now),
         }])
     }
 }
@@ -866,7 +866,7 @@ mod tests {
                     graph_ready: 0,
                     graph_sparse: 1,
                     readable: 2,
-                    recomputed_at: chrono::Utc::now(),
+                    recomputed_at: ironrag_contracts::Timestamp::now(),
                 },
                 graph_snapshot: None,
                 typed_fact_document_count: 3,
@@ -894,7 +894,8 @@ mod tests {
         assert!(!summary.document_counts_by_status.contains_key("graph_sparse"));
         assert_eq!(summary.graph_updated_at, None);
 
-        let updated_at = chrono::DateTime::UNIX_EPOCH + chrono::Duration::minutes(1);
+        let updated_at =
+            ironrag_contracts::Timestamp::UNIX_EPOCH + time::SignedDuration::minutes(1);
         snapshot.dashboard.graph_snapshot = Some(repositories::RuntimeGraphSnapshotRow {
             library_id: Uuid::nil(),
             graph_status: "stale".into(),
@@ -903,9 +904,9 @@ mod tests {
             node_count: 1,
             edge_count: 0,
             provenance_coverage_percent: None,
-            last_built_at: Some(chrono::DateTime::UNIX_EPOCH),
+            last_built_at: Some(ironrag_contracts::Timestamp::UNIX_EPOCH),
             last_error_message: None,
-            created_at: chrono::DateTime::UNIX_EPOCH,
+            created_at: ironrag_contracts::Timestamp::UNIX_EPOCH,
             updated_at,
         });
         snapshot.graph_counts = repositories::RuntimeGraphProjectionCountsRow {

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde_json::Value;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -21,8 +21,8 @@ pub struct AiBindingRow {
     pub extra_parameters_json: Value,
     pub binding_state: String,
     pub updated_by_principal_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -37,7 +37,7 @@ pub struct EffectiveBindingIdentityRow {
     pub id: Uuid,
     pub account_id: Uuid,
     pub model_catalog_id: Uuid,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 /// Values required to create an AI binding.
@@ -181,7 +181,7 @@ pub struct AiBindingValidationRow {
     pub id: Uuid,
     pub binding_id: Uuid,
     pub validation_state: String,
-    pub checked_at: DateTime<Utc>,
+    pub checked_at: Timestamp,
     pub failure_code: Option<String>,
     pub message: Option<String>,
 }

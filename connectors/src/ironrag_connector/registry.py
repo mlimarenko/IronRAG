@@ -1,22 +1,10 @@
-"""The set of sources this distribution ships, and how to build each one.
+"""List shipped sources without loading vendor clients before dispatch."""
 
-An in-tree dict rather than a packaging entry-point group: a string-keyed
-entry point is wire indirection that defeats reachability analysis — a
-registration deleted by mistake leaves code that looks used, a typo fails
-only at runtime, and neither is visible to mypy or to the repository's
-dead-code gates. A dict is checked at type-check time and enumerated by a
-test.
-
-Imports are deferred into `_sources()` so selecting one source does not import
-the other four: an operator running the BookStack image never loads the git or
-YouTrack clients.
-"""
-
-from __future__ import annotations
-
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+
+lazy from .sources import bookstack, confluence, echo, gitrepos, youtrack
 
 if TYPE_CHECKING:
     from .config import BaseConnectorSettings
@@ -53,24 +41,23 @@ class UnknownSourceError(ValueError):
         super().__init__(f"unknown source {name!r}; available: {', '.join(available)}")
 
 
-def _sources() -> Mapping[str, SourcePlugin]:
-    from .sources.bookstack import PLUGIN as BOOKSTACK
-    from .sources.confluence import PLUGIN as CONFLUENCE
-    from .sources.echo import PLUGIN as ECHO
-    from .sources.gitrepos import PLUGIN as GITREPOS
-    from .sources.youtrack import PLUGIN as YOUTRACK
-
-    return {plugin.name: plugin for plugin in (BOOKSTACK, CONFLUENCE, ECHO, GITREPOS, YOUTRACK)}
+_SOURCES: frozendict[str, Callable[[], SourcePlugin]] = frozendict(
+    bookstack=lambda: bookstack.PLUGIN,
+    confluence=lambda: confluence.PLUGIN,
+    echo=lambda: echo.PLUGIN,
+    gitrepos=lambda: gitrepos.PLUGIN,
+    youtrack=lambda: youtrack.PLUGIN,
+)
 
 
 def available_sources() -> tuple[str, ...]:
     """Every source name this build can run, sorted."""
-    return tuple(sorted(_sources()))
+    return tuple(sorted(_SOURCES))
 
 
 def load_source(name: str) -> SourcePlugin:
     """Resolve one source by name, or say which names exist."""
-    try:
-        return _sources()[name]
-    except KeyError:
-        raise UnknownSourceError(name, available_sources()) from None
+    load = _SOURCES.get(name)
+    if load is None:
+        raise UnknownSourceError(name, available_sources())
+    return load()

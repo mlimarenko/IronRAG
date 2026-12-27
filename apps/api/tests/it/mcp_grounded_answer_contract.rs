@@ -1,4 +1,3 @@
-use chrono::{DateTime, TimeZone, Utc};
 use ironrag_backend::interfaces::http::mcp::grounded_answer_contract_payload;
 use ironrag_contracts::assistant::{
     AssistantAnswerDisposition, AssistantChunkReference, AssistantClarification,
@@ -629,8 +628,8 @@ fn score(index: usize) -> f64 {
     clippy::expect_used,
     reason = "the compile-time fixture timestamp is fixed and intentionally invariant"
 )]
-fn fixed_time() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).single().expect("fixed timestamp is valid")
+fn fixed_time() -> ironrag_contracts::Timestamp {
+    ironrag_contracts::Timestamp::from(time::macros::utc_datetime!(2026-01-02 03:04:05))
 }
 
 fn stage_label(stage_kind: &str) -> &str {

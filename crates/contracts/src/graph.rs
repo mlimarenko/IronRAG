@@ -1,6 +1,6 @@
 //! Knowledge-graph topology and inspection contracts.
 
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -73,7 +73,7 @@ pub struct GraphGenerationSummary {
     /// Machine-readable degraded-state code, if the generation is impaired.
     pub degraded_state: Option<String>,
     /// Creation time of the latest library revision in this summary.
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -93,7 +93,7 @@ pub struct GraphReadinessSummary {
     /// Most recent generation metadata when a generation exists.
     pub latest_generation: Option<GraphGenerationSummary>,
     /// Time at which this coverage snapshot was assembled.
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -165,7 +165,7 @@ pub struct GraphSurface {
     /// Documents contributing typed facts to the active graph.
     pub typed_fact_document_count: i32,
     /// Last update to the stored graph snapshot, or null if no snapshot exists.
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
     /// Nodes included in the current topology response.
     pub nodes: Vec<GraphNode>,
     /// Directed relations included in the current topology response.

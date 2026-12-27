@@ -1,4 +1,3 @@
-use chrono::Utc;
 use uuid::Uuid;
 
 use ironrag_backend::services::ingest::structured_preparation::PrepareStructuredRevisionCommand;
@@ -35,6 +34,6 @@ pub(crate) fn authoritative_prepare_command() -> PrepareStructuredRevisionComman
         normalized_text: text.clone(),
         structure_hints: build_text_layout_from_content(&text).structure_hints,
         typed_fact_count: 0,
-        prepared_at: Utc::now(),
+        prepared_at: ironrag_contracts::Timestamp::now(),
     }
 }

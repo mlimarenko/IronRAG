@@ -596,7 +596,7 @@ async fn targeted_admission_requires_every_source_and_scopes_incident_edges() ->
                 graph_state: state,
                 text_readable_at: revision.text_readable_at,
                 vector_ready_at: revision.vector_ready_at,
-                graph_ready_at: (state == "ready").then(chrono::Utc::now),
+                graph_ready_at: (state == "ready").then(ironrag_contracts::Timestamp::now),
                 superseded_by_revision_id: revision.superseded_by_revision_id,
             }).await?.context("update graph channel")?;
             let measured = summary().await?.graph_counts;

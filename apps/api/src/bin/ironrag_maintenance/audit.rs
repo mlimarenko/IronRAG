@@ -13,7 +13,7 @@ struct StorageRow {
     n_live_tup: Option<i64>,
     n_dead_tup: Option<i64>,
     dead_pct: Option<f64>,
-    last_autovacuum: Option<chrono::DateTime<chrono::Utc>>,
+    last_autovacuum: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,8 +32,8 @@ struct NullHeadRow {
     document_id: Uuid,
     recovery_attempts_count: i32,
     last_recovery_error_code: Option<String>,
-    last_recovery_attempt_at: Option<chrono::DateTime<chrono::Utc>>,
-    dead_letter_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_recovery_attempt_at: Option<ironrag_contracts::Timestamp>,
+    dead_letter_at: Option<ironrag_contracts::Timestamp>,
     /// Current independent visibility obligation, not the latest payload owner.
     current_visibility_intent_id: Option<Uuid>,
     visibility_intent_item_state: Option<String>,
@@ -241,7 +241,7 @@ pub(super) mod audit_commands {
     }
 
     pub(crate) fn webhook_outbox_audit_cursor(
-        before_created_at: Option<chrono::DateTime<chrono::Utc>>,
+        before_created_at: Option<ironrag_contracts::Timestamp>,
         before_id: Option<Uuid>,
     ) -> Result<Option<WebhookLifecycleOutboxAuditCursor>> {
         match (before_created_at, before_id) {
@@ -285,7 +285,7 @@ async fn audit_storage_summary(pool: &PgPool, limit: i64) -> Result<Vec<StorageR
         String,
         Option<i64>,
         Option<i64>,
-        Option<chrono::DateTime<chrono::Utc>>,
+        Option<ironrag_contracts::Timestamp>,
     )>(
         "select \
             n.nspname || '.' || c.relname as table_name, \
@@ -375,8 +375,8 @@ async fn audit_null_head_docs(
             Uuid,
             i32,
             Option<String>,
-            Option<chrono::DateTime<chrono::Utc>>,
-            Option<chrono::DateTime<chrono::Utc>>,
+            Option<ironrag_contracts::Timestamp>,
+            Option<ironrag_contracts::Timestamp>,
             Option<Uuid>,
             Option<String>,
         ),

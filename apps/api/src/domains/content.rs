@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -16,7 +16,7 @@ pub struct ContentDocument {
     pub library_id: Uuid,
     pub external_key: String,
     pub document_state: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -27,7 +27,7 @@ pub struct ContentDocumentHead {
     pub readable_revision_id: Option<Uuid>,
     pub latest_mutation_id: Option<Uuid>,
     pub latest_successful_attempt_id: Option<Uuid>,
-    pub head_updated_at: DateTime<Utc>,
+    pub head_updated_at: Timestamp,
     pub document_summary: Option<String>,
 }
 
@@ -66,7 +66,7 @@ pub struct ContentRevision {
     pub document_hint: Option<String>,
     pub storage_key: Option<String>,
     pub created_by_principal_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
@@ -98,9 +98,9 @@ pub struct ContentRevisionReadiness {
     pub text_state: String,
     pub vector_state: String,
     pub graph_state: String,
-    pub text_readable_at: Option<DateTime<Utc>>,
-    pub vector_ready_at: Option<DateTime<Utc>>,
-    pub graph_ready_at: Option<DateTime<Utc>>,
+    pub text_readable_at: Option<Timestamp>,
+    pub vector_ready_at: Option<Timestamp>,
+    pub graph_ready_at: Option<Timestamp>,
 }
 
 /// `full` (default) publishes text, computes embeddings, summarizes the
@@ -132,8 +132,8 @@ pub struct ContentMutation {
     pub library_id: Uuid,
     pub operation_kind: String,
     pub mutation_state: String,
-    pub requested_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub requested_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     pub requested_by_principal_id: Option<Uuid>,
     pub request_surface: String,
     pub idempotency_key: Option<String>,
@@ -155,11 +155,11 @@ pub struct ContentChunk {
     /// Earliest record timestamp aggregated into this chunk (JSONL ingest
     /// only; None for non-temporal sources like PDF/image/markdown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub occurred_at: Option<DateTime<Utc>>,
+    pub occurred_at: Option<Timestamp>,
     /// Latest record timestamp aggregated into this chunk. Equals
     /// `occurred_at` for single-record chunks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub occurred_until: Option<DateTime<Utc>>,
+    pub occurred_until: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -384,11 +384,11 @@ pub struct ContentDocumentPipelineJob {
     pub async_operation_id: Option<Uuid>,
     pub job_kind: String,
     pub queue_state: String,
-    pub queued_at: DateTime<Utc>,
-    pub available_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
-    pub claimed_at: Option<DateTime<Utc>>,
-    pub last_activity_at: Option<DateTime<Utc>>,
+    pub queued_at: Timestamp,
+    pub available_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
+    pub claimed_at: Option<Timestamp>,
+    pub last_activity_at: Option<Timestamp>,
     pub current_stage: Option<String>,
     pub failure_code: Option<String>,
     pub retryable: bool,
@@ -413,7 +413,7 @@ pub struct DocumentReadinessSummary {
     pub typed_fact_coverage: Option<f64>,
     pub last_mutation_id: Option<Uuid>,
     pub last_job_stage: Option<String>,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

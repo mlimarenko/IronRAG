@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -257,8 +257,8 @@ struct QueryConversationRowRecord {
     title: Option<String>,
     conversation_state_text: String,
     request_surface: String,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -270,8 +270,8 @@ pub struct QueryConversationRow {
     pub title: Option<String>,
     pub conversation_state: QueryConversationState,
     pub request_surface: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -283,7 +283,7 @@ struct QueryTurnRowRecord {
     author_principal_id: Option<Uuid>,
     content_text: String,
     execution_id: Option<Uuid>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -295,7 +295,7 @@ pub struct QueryTurnRow {
     pub author_principal_id: Option<Uuid>,
     pub content_text: String,
     pub execution_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -317,9 +317,9 @@ struct QueryExecutionRowRecord {
     query_text: String,
     failure_code: Option<String>,
     failure_summary_redacted: Option<String>,
-    started_at: DateTime<Utc>,
-    runtime_accepted_at: DateTime<Utc>,
-    runtime_completed_at: Option<DateTime<Utc>>,
+    started_at: Timestamp,
+    runtime_accepted_at: Timestamp,
+    runtime_completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -341,9 +341,9 @@ pub struct QueryExecutionRow {
     pub query_text: String,
     pub failure_code: Option<String>,
     pub failure_summary_redacted: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub runtime_accepted_at: DateTime<Utc>,
-    pub runtime_completed_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub runtime_accepted_at: Timestamp,
+    pub runtime_completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]

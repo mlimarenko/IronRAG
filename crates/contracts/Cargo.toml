@@ -28,8 +28,15 @@ print_stderr = "deny"
 # style preference does not apply to derive-macro-generated code.
 option_if_let_else = "allow"
 
+[build-dependencies]
+utoipa-config.workspace = true
+
+[features]
+postgres = ["dep:sqlx"]
+
 [dependencies]
-chrono.workspace = true
+time.workspace = true
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "time", "derive"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 utoipa.workspace = true

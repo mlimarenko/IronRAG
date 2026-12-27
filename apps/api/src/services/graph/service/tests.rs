@@ -13,7 +13,7 @@ use crate::{
 
 fn materialization_fixture()
 -> (KnowledgeRevisionRow, repositories::extract_repository::ExtractChunkResultRow) {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let revision = KnowledgeRevisionRow {
         revision_id: Uuid::now_v7(),
         workspace_id: Uuid::now_v7(),
@@ -162,8 +162,8 @@ fn reconcile_entity_candidate_row_rejects_mismatched_persisted_key() {
         confidence: None,
         extraction_method: "extract_chunk_result".to_string(),
         candidate_state: "active".to_string(),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     };
 
     assert!(reconcile_entity_candidate_row(row, &entity_key_index).is_none());
@@ -187,8 +187,8 @@ fn reconcile_relation_candidate_row_rejects_mismatched_endpoint_keys() {
         confidence: None,
         extraction_method: "extract_chunk_result".to_string(),
         candidate_state: "active".to_string(),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     };
 
     assert!(reconcile_relation_candidate_row(row, &entity_key_index).is_none());
@@ -212,8 +212,8 @@ fn reconcile_relation_candidate_row_rejects_missing_identity_without_labels() {
         confidence: None,
         extraction_method: "extract_chunk_result".to_string(),
         candidate_state: "active".to_string(),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     };
 
     assert!(reconcile_relation_candidate_row(row, &entity_key_index).is_none());
@@ -237,8 +237,8 @@ fn reconcile_entity_candidate_row_preserves_matching_type_key() {
         confidence: None,
         extraction_method: "graph_extract".to_string(),
         candidate_state: "active".to_string(),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     };
 
     let reconciled = reconcile_entity_candidate_row(row, &entity_key_index)
@@ -265,8 +265,8 @@ fn build_prefixed_entity_key_aliases_collapses_unbranded_product_keys() {
             confidence: None,
             extraction_method: "graph_extract".to_string(),
             candidate_state: "active".to_string(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
     };
     let unbranded = ReconciledEntityCandidate {
@@ -284,8 +284,8 @@ fn build_prefixed_entity_key_aliases_collapses_unbranded_product_keys() {
             confidence: None,
             extraction_method: "graph_extract".to_string(),
             candidate_state: "active".to_string(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
     };
 
@@ -315,8 +315,8 @@ fn apply_entity_key_aliases_to_relation_candidate_rebuilds_assertion() {
             confidence: None,
             extraction_method: "graph_extract".to_string(),
             candidate_state: "active".to_string(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
         subject_candidate_key: "entity:operations_console".to_string(),
         predicate: "manages".to_string(),
@@ -491,7 +491,7 @@ fn resolve_entity_evidence_support_prefers_matching_fact_support() {
         confidence: Some(0.91),
         extraction_kind: "parser".to_string(),
         conflict_group_id: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
 
     let support =

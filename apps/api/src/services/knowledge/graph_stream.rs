@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -51,7 +51,7 @@ fn empty_topology(
         library_id,
         projection_version,
         topology_generation,
-        generated_at: Utc::now(),
+        generated_at: ironrag_contracts::Timestamp::now(),
         id_map: HashMap::new(),
         documents: Vec::new(),
         entities: Vec::new(),
@@ -63,7 +63,7 @@ struct CompactTopology {
     library_id: Uuid,
     projection_version: i64,
     topology_generation: i64,
-    generated_at: DateTime<Utc>,
+    generated_at: ironrag_contracts::Timestamp,
     /// UUID → dense u32 id used in every downstream section.
     id_map: HashMap<Uuid, u32>,
     documents: Vec<CompactDocument>,
@@ -266,7 +266,7 @@ async fn build_compact_topology(
         library_id,
         projection_version,
         topology_generation,
-        generated_at: Utc::now(),
+        generated_at: ironrag_contracts::Timestamp::now(),
         id_map,
         documents: compact_documents,
         entities: compact_entities,

@@ -13,7 +13,6 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::{Row, postgres::PgPoolOptions};
@@ -575,7 +574,7 @@ async fn webhook_management_lists_use_bounded_keysets_and_minimal_projections() 
                     library_id: fixture.library_id,
                     event_type: "revision.ready".to_string(),
                     event_id: format!("pagination-event-{suffix}-{}", Uuid::now_v7()),
-                    occurred_at: Utc::now(),
+                    occurred_at: ironrag_contracts::Timestamp::now(),
                     payload_json: json!({"privatePayload": "must-never-reach-management-api"}),
                     target_url: "https://example.com/attempt?token=compatibility-value".to_string(),
                 },
@@ -1116,7 +1115,7 @@ async fn webhook_outbound_publishes_revision_ready_through_lifecycle_outbox() ->
         let event = WebhookEvent {
             event_type: "revision.ready".to_string(),
             event_id: event_id.clone(),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             payload_json: json!({ "revision_id": Uuid::now_v7() }),
@@ -1181,7 +1180,7 @@ async fn webhook_outbound_duplicate_event_is_atomic_and_idempotent() -> Result<(
         let event = WebhookEvent {
             event_type: "revision.ready".to_string(),
             event_id: Uuid::now_v7().to_string(),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             payload_json: json!({ "revision_id": Uuid::now_v7() }),
@@ -1259,7 +1258,7 @@ async fn webhook_lifecycle_outbox_drains_once_and_preserves_event_identity() -> 
         let event = WebhookEvent {
             event_type: "revision.ready".to_string(),
             event_id: revision_ready_event_id(revision_id),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             payload_json: json!({
@@ -1413,7 +1412,7 @@ async fn webhook_lifecycle_outbox_drains_once_and_preserves_event_identity() -> 
         .await?;
         let pruned = webhook_outbox_repository::prune_dispatched_webhook_lifecycle_outbox(
             fixture.pool(),
-            Utc::now() - chrono::Duration::days(30),
+            ironrag_contracts::Timestamp::now() - time::SignedDuration::days(30),
             100,
         )
         .await?;
@@ -1434,7 +1433,7 @@ async fn webhook_lifecycle_outbox_fences_stale_lease_tokens() -> Result<()> {
         let event = WebhookEvent {
             event_type: "revision.ready".to_string(),
             event_id: revision_ready_event_id(revision_id),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             payload_json: json!({ "revision_id": revision_id }),
@@ -1447,7 +1446,7 @@ async fn webhook_lifecycle_outbox_fences_stale_lease_tokens() -> Result<()> {
         let lease = webhook_outbox_repository::lease_webhook_lifecycle_outbox_batch(
             fixture.pool(),
             "webhook-outbox-fencing-test",
-            chrono::Duration::minutes(5),
+            time::SignedDuration::minutes(5),
             1,
         )
         .await?;
@@ -1467,7 +1466,7 @@ async fn webhook_lifecycle_outbox_fences_stale_lease_tokens() -> Result<()> {
             webhook_outbox_repository::WebhookLifecycleOutboxFailure {
                 outbox_id: leased.id,
                 lease_token: lease.lease_token,
-                retry_at: Utc::now(),
+                retry_at: ironrag_contracts::Timestamp::now(),
                 error_code: "fanout_failed",
                 error_message: "redacted synthetic failure",
                 max_attempts: 12,
@@ -1509,7 +1508,7 @@ async fn webhook_outbound_skips_inactive_subscriptions() -> Result<()> {
         let event = WebhookEvent {
             event_type: "document.deleted".to_string(),
             event_id: event_id.clone(),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             payload_json: json!({ "document_id": Uuid::now_v7() }),
@@ -1563,7 +1562,7 @@ async fn webhook_outbound_skips_event_type_mismatch() -> Result<()> {
         let event = WebhookEvent {
             event_type: "document.deleted".to_string(), // different event type
             event_id: event_id.clone(),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             payload_json: json!({}),
@@ -1591,7 +1590,7 @@ async fn webhook_outbound_skips_event_type_mismatch() -> Result<()> {
         let matching_event = WebhookEvent {
             event_type: "revision.ready".to_string(),
             event_id: matching_event_id.clone(),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             payload_json: json!({ "revision_id": Uuid::now_v7() }),
@@ -1661,7 +1660,7 @@ async fn webhook_outbound_library_scoping() -> Result<()> {
         let event_l2 = WebhookEvent {
             event_type: "revision.ready".to_string(),
             event_id: event_id_l2.clone(),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: fixture.workspace_id,
             library_id: other_library.id,
             payload_json: json!({}),
@@ -1695,7 +1694,7 @@ async fn webhook_outbound_library_scoping() -> Result<()> {
         let event_l1 = WebhookEvent {
             event_type: "revision.ready".to_string(),
             event_id: event_id_l1.clone(),
-            occurred_at: Utc::now(),
+            occurred_at: ironrag_contracts::Timestamp::now(),
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             payload_json: json!({}),

@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use sqlx::{Connection as _, PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -834,7 +833,7 @@ async fn runtime_graph_scheduler_enforces_physical_budget_and_replays_lost_curso
             .last_completed_at
             .context("busy scheduler dispatch did not complete its lease")?;
         assert_eq!(
-            after_busy_scheduler.next_due_at.signed_duration_since(busy_completed_at).num_seconds(),
+            (after_busy_scheduler.next_due_at - busy_completed_at).whole_seconds(),
             maintenance_scheduler::ACTIVE_INGEST_RETRY.as_secs() as i64,
         );
         let scheduler_blocked_node_count = sqlx::query_scalar::<_, i64>(
@@ -1037,7 +1036,7 @@ async fn maintenance_tick_drains_a_batch_and_leaves_rows_pending_without_overdue
             "synthetic overdue rows must be present before the tick",
         );
 
-        let tick_started_at = Utc::now();
+        let tick_started_at = ironrag_contracts::Timestamp::now();
         maintenance_scheduler::run_tick_for_test(&fixture.state, "maintenance-tick-batch").await;
 
         let processed = sqlx::query_scalar::<_, i64>(
@@ -1150,7 +1149,7 @@ async fn maintenance_tick_does_not_starve_fresh_rows_behind_a_mid_sweep_populati
         .execute(pool)
         .await?;
 
-        let tick_started_at = Utc::now();
+        let tick_started_at = ironrag_contracts::Timestamp::now();
         maintenance_scheduler::run_tick_for_test(&fixture.state, "maintenance-tick-fairness").await;
 
         let fresh = maintenance_lease::load(
@@ -1265,7 +1264,7 @@ async fn load_library_runtime_graph_row(
 /// Assert a row was leased, swept and cleanly re-queued within this tick.
 fn assert_row_was_swept(
     row: &maintenance_lease::MaintenanceJobRun,
-    tick_started_at: DateTime<Utc>,
+    tick_started_at: ironrag_contracts::Timestamp,
 ) {
     assert!(
         row.last_completed_at.is_some_and(|completed| completed >= tick_started_at),
@@ -1278,7 +1277,10 @@ fn assert_row_was_swept(
         "a completed row releases its owner; saw {:?}",
         row.owner_node
     );
-    assert!(row.next_due_at > Utc::now(), "a swept row is re-queued into the future");
+    assert!(
+        row.next_due_at > ironrag_contracts::Timestamp::now(),
+        "a swept row is re-queued into the future"
+    );
 }
 
 /// An unchanged library whose `next_due_at` deadline is still ahead stays
@@ -1317,7 +1319,7 @@ async fn maintenance_tick_skips_a_row_whose_next_due_at_is_still_ahead() -> Resu
             "a skipped row keeps its completion record",
         );
         assert!(
-            after.next_due_at > Utc::now(),
+            after.next_due_at > ironrag_contracts::Timestamp::now(),
             "a non-overdue row keeps a future next_due_at; saw {}",
             after.next_due_at,
         );
@@ -1345,7 +1347,7 @@ async fn maintenance_tick_leases_a_row_whose_next_due_at_passed() -> Result<()> 
         set_library_source_truth_secs_ago(pool, fixture.library_id, 2.0 * 3600.0).await?;
         seed_due_idle_runtime_graph_row(pool, fixture.library_id, 300.0).await?;
 
-        let tick_started_at = Utc::now();
+        let tick_started_at = ironrag_contracts::Timestamp::now();
         maintenance_scheduler::run_tick_for_test(&fixture.state, "maintenance-tick-overdue").await;
 
         let after = load_library_runtime_graph_row(pool, fixture.library_id).await?;
@@ -1382,7 +1384,7 @@ async fn maintenance_completion_rearms_at_the_full_pass_deadline() -> Result<()>
         .execute(pool)
         .await?;
 
-        let tick_started_at = Utc::now();
+        let tick_started_at = ironrag_contracts::Timestamp::now();
         maintenance_scheduler::run_tick_for_test(&fixture.state, "maintenance-tick-rearm").await;
 
         let after = maintenance_lease::load(
@@ -1397,7 +1399,7 @@ async fn maintenance_completion_rearms_at_the_full_pass_deadline() -> Result<()>
             after.last_completed_at.context("a swept row must record its completion")?;
         let full_pass = fixture.state.settings.maintenance_full_pass_interval_seconds as i64;
         assert_eq!(
-            after.next_due_at.signed_duration_since(completed).num_seconds(),
+            (after.next_due_at - completed).whole_seconds(),
             full_pass,
             "a finished sweep must re-arm at next_due_at = completion + full_pass_interval",
         );
@@ -1425,7 +1427,7 @@ async fn maintenance_tick_dispatches_library_whose_source_truth_advanced() -> Re
         let full_pass = fixture.state.settings.maintenance_full_pass_interval_seconds as f64;
         seed_runtime_graph_row(pool, fixture.library_id, "{}", 2.0 * 3600.0, full_pass).await?;
 
-        let tick_started_at = Utc::now();
+        let tick_started_at = ironrag_contracts::Timestamp::now();
         maintenance_scheduler::run_tick_for_test(&fixture.state, "maintenance-tick-advanced").await;
 
         let after = load_library_runtime_graph_row(pool, fixture.library_id).await?;
@@ -1449,7 +1451,7 @@ async fn maintenance_tick_continues_a_mid_sweep_row_without_a_generation_advance
         set_library_source_truth_secs_ago(pool, fixture.library_id, 2.0 * 3600.0).await?;
         seed_due_mid_sweep_runtime_graph_row(pool, fixture.library_id, 300.0).await?;
 
-        let tick_started_at = Utc::now();
+        let tick_started_at = ironrag_contracts::Timestamp::now();
         maintenance_scheduler::run_tick_for_test(&fixture.state, "maintenance-tick-mid-sweep")
             .await;
 
@@ -1478,7 +1480,7 @@ async fn maintenance_tick_runs_a_full_pass_after_the_safety_interval() -> Result
         set_library_source_truth_secs_ago(pool, fixture.library_id, 48.0 * 3600.0).await?;
         seed_due_idle_runtime_graph_row(pool, fixture.library_id, 25.0 * 3600.0).await?;
 
-        let tick_started_at = Utc::now();
+        let tick_started_at = ironrag_contracts::Timestamp::now();
         maintenance_scheduler::run_tick_for_test(&fixture.state, "maintenance-tick-full-pass")
             .await;
 
@@ -1610,8 +1612,8 @@ fn knowledge_revision_command(
         // `accepted` is the admitted-but-not-yet-processed state;
         // `knowledge_revision_graph_state_canonical_check` rejects `pending`.
         graph_state: "accepted".to_string(),
-        text_readable_at: Some(Utc::now()),
-        vector_ready_at: Some(Utc::now()),
+        text_readable_at: Some(ironrag_contracts::Timestamp::now()),
+        vector_ready_at: Some(ironrag_contracts::Timestamp::now()),
         graph_ready_at: None,
         superseded_by_revision_id: None,
     }
@@ -1660,7 +1662,7 @@ async fn write_vector(
             dimensions,
             vector,
             freshness_generation: 1,
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
             occurred_at: None,
             occurred_until: None,
         })
@@ -1697,7 +1699,7 @@ async fn publish_authoritative_content_head(
     active_revision_id: Option<Uuid>,
     readable_revision_id: Option<Uuid>,
 ) -> Result<()> {
-    let deleted_at = (document_state == "deleted").then(Utc::now);
+    let deleted_at = (document_state == "deleted").then(ironrag_contracts::Timestamp::now);
     sqlx::query(
         "insert into content_document (
             id, workspace_id, library_id, external_key, document_state,
@@ -2256,7 +2258,7 @@ async fn authoritative_knowledge_lifecycle_materializes_append_replace_and_delet
                 dimensions: 2,
                 vector: vec![0.1, 0.2],
                 freshness_generation: 1,
-                created_at: Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
                 occurred_at: None,
                 occurred_until: None,
             })
@@ -2525,7 +2527,7 @@ async fn deleted_document_revision_cleanup_is_not_capped_at_one_hundred_revision
                         dimensions: 2,
                         vector: vec![0.1, 0.2],
                         freshness_generation: 1,
-                        created_at: Utc::now(),
+                        created_at: ironrag_contracts::Timestamp::now(),
                         occurred_at: None,
                         occurred_until: None,
                     })
@@ -2845,7 +2847,7 @@ async fn projection_purge_reconciles_chunk_vector_manifest_atomically() -> Resul
                 dimensions: 2,
                 vector: vec![0.2, 0.1],
                 freshness_generation: 1,
-                created_at: Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
                 occurred_at: None,
                 occurred_until: None,
             }])
@@ -2982,7 +2984,7 @@ async fn projection_purge_reconciles_chunk_vector_manifest_atomically() -> Resul
                 dimensions: 2,
                 vector: vec![0.2, 0.1],
                 freshness_generation: 1,
-                created_at: Utc::now(),
+                created_at: ironrag_contracts::Timestamp::now(),
                 occurred_at: None,
                 occurred_until: None,
             }])
@@ -3583,7 +3585,7 @@ async fn vector_sweep_preserves_leased_replacement_after_preflight_with_retained
         ).await?.into_bundle();
         let c = admitted.revision.as_ref().context("C admission revision")?;
         let job = admitted.job.as_ref().context("C admission job")?;
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let lease = ingest_repository::create_ingest_attempt_for_inline_lease(pg,
             &ingest_repository::NewIngestAttempt {
                 job_id: job.id, attempt_number: 1, worker_principal_id: None,

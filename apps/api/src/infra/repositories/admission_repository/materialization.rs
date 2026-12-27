@@ -547,7 +547,7 @@ mod tests {
             document_hint: Some("alpha".to_owned()),
             storage_key: Some("captures/alpha".to_owned()),
             created_by_principal_id: None,
-            created_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
         }
     }
 

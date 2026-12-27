@@ -463,7 +463,7 @@ async fn embed_rebuild_chunk_batch_rows(
                 )?,
                 vector: embedding.clone(),
                 freshness_generation: *freshness_generation,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 occurred_at: chunk.occurred_at,
                 occurred_until: chunk.occurred_until,
             })

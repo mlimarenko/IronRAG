@@ -4,7 +4,7 @@ use axum::{
     extract::FromRequestParts,
     http::{HeaderMap, header, request::Parts},
 };
-use chrono::Utc;
+
 use tracing::warn;
 use uuid::Uuid;
 
@@ -47,10 +47,11 @@ pub async fn resolve_optional_auth_context_from_headers(
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?
         .ok_or(ApiError::Unauthorized)?;
 
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         if auth_activity_refresh_due(token_row.last_used_at, now) {
             let postgres = state.persistence.postgres.clone();
-            let stale_before = now - chrono::Duration::seconds(AUTH_ACTIVITY_REFRESH_INTERVAL_SECS);
+            let stale_before =
+                now - time::SignedDuration::seconds(AUTH_ACTIVITY_REFRESH_INTERVAL_SECS);
             let principal_id = token_row.principal_id;
             tokio::spawn(async move {
                 if let Err(error) =
@@ -91,7 +92,7 @@ pub async fn resolve_optional_auth_context_from_headers(
         .await
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?
         .ok_or(ApiError::Unauthorized)?;
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let lifetime = session_lifetime(state, &session_row, now);
     if !lifetime.is_active() {
         if matches!(
@@ -114,7 +115,7 @@ pub async fn resolve_optional_auth_context_from_headers(
     // forward; the expiry decision above deliberately runs first.
     if auth_activity_refresh_due(Some(session_row.last_seen_at), now) {
         let postgres = state.persistence.postgres.clone();
-        let stale_before = now - chrono::Duration::seconds(AUTH_ACTIVITY_REFRESH_INTERVAL_SECS);
+        let stale_before = now - time::SignedDuration::seconds(AUTH_ACTIVITY_REFRESH_INTERVAL_SECS);
         tokio::spawn(async move {
             if let Err(error) =
                 iam_repository::touch_session_if_stale(&postgres, session_id, stale_before).await
@@ -143,7 +144,7 @@ pub async fn resolve_optional_auth_context_from_headers(
 fn session_lifetime(
     state: &AppState,
     session: &iam_repository::IamSessionRow,
-    now: chrono::DateTime<Utc>,
+    now: ironrag_contracts::Timestamp,
 ) -> SessionLifetimeState {
     state.ui_session_cookie.lifetime.evaluate(
         SessionLifetimeSnapshot {
@@ -191,7 +192,7 @@ pub(crate) async fn lock_document_read_authority(
                 iam_repository::lock_request_session(connection, auth.token_id, auth.principal_id)
                     .await?;
             anyhow::ensure!(
-                session_lifetime(state, &session, Utc::now()).is_active(),
+                session_lifetime(state, &session, ironrag_contracts::Timestamp::now()).is_active(),
                 ApiError::Unauthorized
             );
         }
@@ -210,7 +211,7 @@ pub(crate) async fn lock_document_read_authority(
             );
         }
     }
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     auth.grants.retain(|grant| {
         locked.iter().any(|row| {
             row.id == grant.id
@@ -246,7 +247,7 @@ pub(crate) async fn reload_request_authority(
         .map_err(lookup)?
         .filter(|principal| principal.status == "active")
         .ok_or(ApiError::Unauthorized)?;
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let workspace_id = match auth.token_kind {
         AuthTokenKind::Session => {
             let session = iam_repository::get_session_by_id(pool, auth.token_id)
@@ -289,13 +290,12 @@ pub(crate) async fn reload_request_authority(
 }
 
 fn auth_activity_refresh_due(
-    last_seen_at: Option<chrono::DateTime<chrono::Utc>>,
-    now: chrono::DateTime<chrono::Utc>,
+    last_seen_at: Option<ironrag_contracts::Timestamp>,
+    now: ironrag_contracts::Timestamp,
 ) -> bool {
     match last_seen_at {
         Some(last_seen_at) => {
-            now.signed_duration_since(last_seen_at).num_seconds()
-                >= AUTH_ACTIVITY_REFRESH_INTERVAL_SECS
+            (now - last_seen_at).whole_seconds() >= AUTH_ACTIVITY_REFRESH_INTERVAL_SECS
         }
         None => true,
     }
@@ -443,29 +443,31 @@ impl FromRequestParts<AppState> for AuthContext {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone, Utc};
 
     use super::{AUTH_ACTIVITY_REFRESH_INTERVAL_SECS, auth_activity_refresh_due};
 
     #[test]
     fn auth_activity_refresh_is_skipped_inside_refresh_window() {
-        let now = Utc.timestamp_opt(1_700_000_000, 0).single().expect("valid timestamp");
-        let last_seen_at = now - chrono::Duration::seconds(29);
+        let now =
+            ironrag_contracts::Timestamp::UNIX_EPOCH + time::SignedDuration::seconds(1_700_000_000);
+        let last_seen_at = now - time::SignedDuration::seconds(29);
 
         assert!(!auth_activity_refresh_due(Some(last_seen_at), now));
     }
 
     #[test]
     fn auth_activity_refresh_is_due_at_threshold() {
-        let now = Utc.timestamp_opt(1_700_000_000, 0).single().expect("valid timestamp");
-        let last_seen_at = now - chrono::Duration::seconds(AUTH_ACTIVITY_REFRESH_INTERVAL_SECS);
+        let now =
+            ironrag_contracts::Timestamp::UNIX_EPOCH + time::SignedDuration::seconds(1_700_000_000);
+        let last_seen_at = now - time::SignedDuration::seconds(AUTH_ACTIVITY_REFRESH_INTERVAL_SECS);
 
         assert!(auth_activity_refresh_due(Some(last_seen_at), now));
     }
 
     #[test]
     fn auth_activity_refresh_is_due_when_timestamp_missing() {
-        let now = Utc.timestamp_opt(1_700_000_000, 0).single().expect("valid timestamp");
+        let now =
+            ironrag_contracts::Timestamp::UNIX_EPOCH + time::SignedDuration::seconds(1_700_000_000);
 
         assert!(auth_activity_refresh_due(None, now));
     }

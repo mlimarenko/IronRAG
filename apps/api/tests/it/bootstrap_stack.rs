@@ -290,8 +290,8 @@ async fn source_truth_version(postgres: &PgPool, library_id: Uuid) -> Result<i64
 async fn instance_account_updated_at(
     postgres: &PgPool,
     provider_kind: &str,
-) -> Result<chrono::DateTime<chrono::Utc>> {
-    sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+) -> Result<ironrag_contracts::Timestamp> {
+    sqlx::query_scalar::<_, ironrag_contracts::Timestamp>(
         "select account.updated_at
          from ai_account account
          join ai_provider_catalog provider on provider.id = account.provider_catalog_id
@@ -336,7 +336,7 @@ async fn financial_admission_charges_every_attempt_and_never_refunds() -> Result
             provider_id,
             scope_id,
             policy_fingerprint: String::new(),
-            cutoff: chrono::Utc::now() + chrono::Duration::hours(1),
+            cutoff: ironrag_contracts::Timestamp::now() + time::SignedDuration::hours(1),
             state: FinancialAdmissionState::Active,
             grant_microusd: 10_000,
             global_limit: 10,
@@ -458,7 +458,7 @@ async fn financial_admission_denials_consume_no_attempt() -> Result<()> {
             provider_id,
             scope_id,
             policy_fingerprint: String::new(),
-            cutoff: chrono::Utc::now() + chrono::Duration::hours(1),
+            cutoff: ironrag_contracts::Timestamp::now() + time::SignedDuration::hours(1),
             state: FinancialAdmissionState::Active,
             grant_microusd: 5_000,
             global_limit: 5,
@@ -567,7 +567,7 @@ async fn financial_admission_denials_consume_no_attempt() -> Result<()> {
 
         // Expired.
         let mut expired = base.clone();
-        expired.cutoff = chrono::Utc::now() - chrono::Duration::seconds(1);
+        expired.cutoff = ironrag_contracts::Timestamp::now() - time::SignedDuration::seconds(1);
         expired.policy_fingerprint = expired.immutable_fingerprint()?;
         let expired_scope = RequiredFinancialScope {
             provider_id,
@@ -626,7 +626,7 @@ async fn successor_admission_activates_through_catalog_write() -> Result<()> {
                 .await?;
         let before =
             get_provider_catalog_by_id(postgres, provider_id).await?.expect("provider row");
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let envelope = FinancialRequestEnvelope::Chat {
             allowed_service_tiers: vec!["default".into(), "flex".into()],
             max_input_bytes: 65_536,
@@ -639,7 +639,7 @@ async fn successor_admission_activates_through_catalog_write() -> Result<()> {
             provider_id,
             scope_id: Uuid::new_v4(),
             policy_fingerprint: String::new(),
-            cutoff: now + chrono::Duration::hours(1),
+            cutoff: now + time::SignedDuration::hours(1),
             state: FinancialAdmissionState::Closed,
             grant_microusd: 10_000,
             global_limit: 10,
@@ -665,7 +665,7 @@ async fn successor_admission_activates_through_catalog_write() -> Result<()> {
         successor.state = FinancialAdmissionState::Prepared;
         successor.global_consumed = 0;
         successor.models.get_mut("gpt-6-luna").expect("model").consumed = 0;
-        successor.cutoff = now + chrono::Duration::hours(2);
+        successor.cutoff = now + time::SignedDuration::hours(2);
         successor.history.clear();
         successor.policy_fingerprint = successor.immutable_fingerprint()?;
         let scope = RequiredFinancialScope {

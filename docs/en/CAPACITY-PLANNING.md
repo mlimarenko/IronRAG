@@ -143,7 +143,8 @@ Check the running database:
 
 ```sql
 SELECT name, setting, unit, source FROM pg_settings
-WHERE name IN ('shared_buffers', 'work_mem', 'max_connections', 'maintenance_work_mem');
+WHERE name IN ('shared_buffers', 'work_mem', 'max_connections', 'maintenance_work_mem',
+               'io_method', 'effective_io_concurrency', 'maintenance_io_concurrency');
 
 SELECT round(100.0 * sum(heap_blks_hit)
              / nullif(sum(heap_blks_hit + heap_blks_read), 0), 1) AS hit_pct
@@ -160,6 +161,12 @@ FROM pg_statio_user_tables;
 - PostgreSQL 19 uses `io_min_workers` and `io_max_workers` for `io_method=worker`,
   not `io_workers`. After `REINDEX INDEX CONCURRENTLY` on an expression index,
   run `ANALYZE` on its table and compare estimated and actual row counts.
+- pgvector 1.0 supports asynchronous index reads. For bundled PostgreSQL, set
+  `IRONRAG_POSTGRES_EFFECTIVE_IO_CONCURRENCY` in Compose or
+  `dependencies.postgres.effectiveIoConcurrency` in Helm (0–1000). Leave it
+  unset to use the server default. Zero disables prefetching. Measure on the
+  target disks with an index larger than the cache; a warm run does not
+  establish the best value. Configure external servers separately.
 
 For vector storage, multiply rows by dimensions and by 4 bytes for `vector`
 up to 2000 dimensions or 2 bytes for `halfvec` above 2000. One million
@@ -189,3 +196,11 @@ Queries filtered by library and model have separate settings:
 An approximate search that returns too few results can retry with an exact
 search on small sets. The last setting caps eligibility by manifest row count;
 `0` disables the retry. Compare recall, latency and memory together.
+
+Use `EXPLAIN (ANALYZE, BUFFERS, SETTINGS)` on representative read queries.
+Check the index name, rows removed by filters and actual versus estimated
+rows. IronRAG sets `hnsw.iterative_scan = strict_order` locally. That
+maintains distance order, not an exact result set. Compare the top-k IDs
+against exact search with the same library, model, time and visibility
+filters. Record p95, p99 and CPU on the same query set. A full result page
+alone does not prove recall.

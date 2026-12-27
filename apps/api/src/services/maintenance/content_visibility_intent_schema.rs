@@ -208,7 +208,7 @@ enum SourceEvidence {
         normalized_text_sha256: Option<String>,
         text_checksum: Option<String>,
         text_state: Option<String>,
-        text_readable_at: Option<chrono::DateTime<chrono::Utc>>,
+        text_readable_at: Option<ironrag_contracts::Timestamp>,
     },
 }
 
@@ -385,7 +385,7 @@ struct ReadableRevision {
     normalized_text_sha256: Option<String>,
     text_checksum: Option<String>,
     text_state: Option<String>,
-    text_readable_at: Option<chrono::DateTime<chrono::Utc>>,
+    text_readable_at: Option<ironrag_contracts::Timestamp>,
 }
 
 fn validate_revision_binding(

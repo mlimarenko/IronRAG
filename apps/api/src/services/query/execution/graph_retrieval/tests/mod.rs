@@ -1,4 +1,4 @@
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -56,8 +56,8 @@ fn node(label: &str, node_type: &str, summary: Option<&str>) -> RuntimeGraphQuer
         summary: summary.map(str::to_string),
         support_count: 1,
         projection_version: 1,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     }
 }
 
@@ -77,8 +77,8 @@ fn edge(
         weight: None,
         support_count: 1,
         projection_version: 1,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     }
 }
 

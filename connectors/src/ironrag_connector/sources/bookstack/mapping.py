@@ -9,8 +9,6 @@ Three independent ``kind`` values, all under the ``bookstack:`` prefix:
   document.
 """
 
-from __future__ import annotations
-
 CONNECTOR_NAME = "bookstack"
 KIND_PAGE = "page"
 KIND_ATTACHMENT = "attachment"

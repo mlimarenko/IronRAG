@@ -156,12 +156,12 @@ pub async fn resolve_dead_letter_webhook_lifecycle_outbox(
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone as _, Utc};
 
     use super::*;
 
     fn redacted_entry() -> WebhookLifecycleOutboxAuditRow {
-        let timestamp = Utc.timestamp_opt(1_750_000_000, 0).single().expect("valid timestamp");
+        let timestamp =
+            ironrag_contracts::Timestamp::UNIX_EPOCH + time::SignedDuration::seconds(1_750_000_000);
         WebhookLifecycleOutboxAuditRow {
             id: Uuid::nil(),
             event_type: "revision.ready".to_string(),
@@ -229,8 +229,8 @@ mod tests {
         let first = redacted_entry();
         let second = WebhookLifecycleOutboxAuditRow {
             id: Uuid::from_u128(3),
-            created_at: first.created_at - chrono::Duration::seconds(1),
-            updated_at: first.updated_at + chrono::Duration::seconds(1),
+            created_at: first.created_at - time::SignedDuration::seconds(1),
+            updated_at: first.updated_at + time::SignedDuration::seconds(1),
             ..first.clone()
         };
         let (entries, has_more, next_cursor) = bounded_page(vec![first.clone(), second], 1);

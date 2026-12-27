@@ -8,7 +8,7 @@ struct ChunkVectorSearchSetup {
     relation_name: String,
     manifest_row_count: u64,
     relation: String,
-    query_literal: String,
+    query_vector: pgvector::Vector,
     cast_type: &'static str,
     search_params: PgHnswSearchParams,
 }
@@ -76,8 +76,8 @@ impl ChunkVectorSearchSetup {
 struct ChunkVectorQuery<'a> {
     library_id: Uuid,
     embedding_model_key: &'a str,
-    temporal_start: Option<&'a DateTime<Utc>>,
-    temporal_end: Option<&'a DateTime<Utc>>,
+    temporal_start: Option<&'a Timestamp>,
+    temporal_end: Option<&'a Timestamp>,
     limit: i64,
 }
 
@@ -123,7 +123,7 @@ impl ChunkVectorQuery<'_> {
         sqlx::query_as::<_, PgChunkVectorSearchRow>(sqlx::AssertSqlSafe(sql))
             .bind(self.library_id)
             .bind(self.embedding_model_key)
-            .bind(&setup.query_literal)
+            .bind(&setup.query_vector)
             .bind(self.temporal_start)
             .bind(self.temporal_end)
             .bind(KNOWLEDGE_CHUNK_VECTOR_KIND)
@@ -179,8 +179,8 @@ impl PgSearchStore {
         &self,
         input: VectorSimilaritySearchInput<'_>,
         limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
+        temporal_start: Option<Timestamp>,
+        temporal_end: Option<Timestamp>,
     ) -> anyhow::Result<Vec<KnowledgeChunkVectorSearchRow>> {
         let library_id = input.library_id;
         let embedding_model_key = input.embedding_model_key;
@@ -191,8 +191,7 @@ impl PgSearchStore {
         let query_limit_i64 =
             i64::try_from(query_limit).context("chunk ANN limit overflowed i64")?;
         let mut tx = self.pool.begin().await?;
-        configure_hnsw_search(&mut tx, setup.search_params).await?;
-        force_custom_chunk_vector_plan(&mut tx).await?;
+        configure_hnsw_search(&mut tx, setup.search_params, VectorPlan::PrimaryChunk).await?;
         let query = ChunkVectorQuery {
             library_id,
             embedding_model_key,
@@ -223,8 +222,8 @@ impl PgSearchStore {
         &self,
         input: VectorSimilaritySearchInput<'_>,
         document_limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
+        temporal_start: Option<Timestamp>,
+        temporal_end: Option<Timestamp>,
     ) -> anyhow::Result<Vec<KnowledgeChunkVectorSearchRow>> {
         let library_id = input.library_id;
         let embedding_model_key = input.embedding_model_key;
@@ -235,7 +234,7 @@ impl PgSearchStore {
         let ann_limit = document_limit.saturating_mul(2);
         let ann_limit_i64 = i64::try_from(ann_limit).context("chunk ANN limit overflowed i64")?;
         let mut tx = self.pool.begin().await?;
-        configure_hnsw_search(&mut tx, setup.search_params).await?;
+        configure_hnsw_search(&mut tx, setup.search_params, VectorPlan::Session).await?;
         let document_query = ChunkVectorQuery {
             limit: ann_limit_i64,
             temporal_end: temporal_end.as_ref(),
@@ -279,7 +278,7 @@ impl PgSearchStore {
             ))
             .bind(library_id)
             .bind(embedding_model_key)
-            .bind(&setup.query_literal)
+            .bind(&setup.query_vector)
             .bind(temporal_start.as_ref())
             .bind(temporal_end.as_ref())
             .bind(KNOWLEDGE_CHUNK_VECTOR_KIND)
@@ -334,7 +333,7 @@ impl PgSearchStore {
             relation: quote_identifier(&search_lane.relation_name)?,
             relation_name: search_lane.relation_name,
             manifest_row_count: search_lane.manifest_row_count,
-            query_literal: pgvector_literal(input.query_vector)?,
+            query_vector: pg_embedding(input.query_vector)?,
             cast_type: PgVectorStorage::for_dim(input.dim).cast_type(),
             search_params: pg_hnsw_search_params(input.n_probe),
         }))
@@ -368,7 +367,7 @@ impl PgSearchStore {
         let relation_name = search_lane.relation_name;
         let manifest_row_count = search_lane.manifest_row_count;
         let relation = quote_identifier(&relation_name)?;
-        let query_literal = pgvector_literal(query_vector)?;
+        let query_vector = pg_embedding(query_vector)?;
         let storage = PgVectorStorage::for_dim(dim);
         let cast_type = storage.cast_type();
         let search_params = pg_hnsw_search_params(n_probe);
@@ -376,13 +375,13 @@ impl PgSearchStore {
         let query_limit_i64 =
             i64::try_from(query_limit).context("entity ANN limit overflowed i64")?;
         let mut tx = self.pool.begin().await?;
-        configure_hnsw_search(&mut tx, search_params).await?;
+        configure_hnsw_search(&mut tx, search_params, VectorPlan::Session).await?;
         let mut rows = sqlx::query_as::<_, PgEntityVectorSearchRow>(sqlx::AssertSqlSafe(
             entity_vector_similarity_sql(&relation, cast_type),
         ))
         .bind(library_id)
         .bind(embedding_model_key)
-        .bind(&query_literal)
+        .bind(&query_vector)
         .bind(KNOWLEDGE_ENTITY_VECTOR_KIND)
         .bind(query_limit_i64)
         .fetch_all(&mut *tx)
@@ -401,7 +400,7 @@ impl PgSearchStore {
                 ))
                 .bind(library_id)
                 .bind(embedding_model_key)
-                .bind(&query_literal)
+                .bind(&query_vector)
                 .bind(KNOWLEDGE_ENTITY_VECTOR_KIND)
                 .bind(query_limit_i64)
                 .fetch_all(&mut *tx)

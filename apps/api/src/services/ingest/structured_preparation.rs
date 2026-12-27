@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -54,7 +53,7 @@ pub struct PrepareStructuredRevisionCommand {
     pub normalized_text: String,
     pub structure_hints: ExtractionStructureHints,
     pub typed_fact_count: i32,
-    pub prepared_at: DateTime<Utc>,
+    pub prepared_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -70,8 +69,12 @@ impl PreparedStructuredRevision {
     /// record block can date it, even if the body contains a quoted header.
     pub(crate) fn chunks_with_event_bounds(
         &self,
-    ) -> impl Iterator<Item = (&StructuredChunkWindow, Option<(DateTime<Utc>, DateTime<Utc>)>)>
-    {
+    ) -> impl Iterator<
+        Item = (
+            &StructuredChunkWindow,
+            Option<(ironrag_contracts::Timestamp, ironrag_contracts::Timestamp)>,
+        ),
+    > {
         let times = self
             .ordered_blocks
             .iter()

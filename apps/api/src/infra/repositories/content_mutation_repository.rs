@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{Executor, FromRow, PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection};
 use uuid::Uuid;
 
@@ -13,8 +13,8 @@ pub struct ContentMutationRow {
     pub idempotency_key: Option<String>,
     pub source_identity: Option<String>,
     pub mutation_state: String,
-    pub requested_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub requested_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     pub failure_code: Option<String>,
     pub conflict_code: Option<String>,
     pub request_fingerprint: Option<String>,
@@ -412,7 +412,7 @@ pub async fn update_mutation_status(
     postgres: &PgPool,
     mutation_id: Uuid,
     mutation_state: &str,
-    completed_at: Option<DateTime<Utc>>,
+    completed_at: Option<Timestamp>,
     failure_code: Option<&str>,
     conflict_code: Option<&str>,
 ) -> Result<Option<ContentMutationRow>, sqlx::Error> {
@@ -588,7 +588,7 @@ pub struct ContentMutationReconcileCounts {
 /// Returns any `SQLx` error raised while updating the mutation rows.
 pub async fn reconcile_orphan_content_mutations_once(
     postgres: &PgPool,
-    stale_before: DateTime<Utc>,
+    stale_before: Timestamp,
     batch_limit: i64,
 ) -> Result<ContentMutationReconcileCounts, sqlx::Error> {
     let limit = batch_limit.max(1);

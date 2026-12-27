@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
 from typing import Any, ClassVar
@@ -22,7 +24,12 @@ from ironrag_connector.config import BaseConnectorSettings, RunMode
 from ironrag_connector.ironrag import IronRagCatalogError, IronRagError
 from ironrag_connector.pidfile import PidfileBusyError, PidfileLock
 from ironrag_connector.routing import PolicyOverrides, ResolvedLibraryTarget, RoutingError
-from ironrag_connector.server import WebhookHandler, _mount_webhook, build_app
+from ironrag_connector.server import (
+    WebhookHandler,
+    _cancel_background_tasks,
+    _mount_webhook,
+    build_app,
+)
 from ironrag_connector.source import SourceFetchDeferred, SourceFetchResult, SourceItemRef
 from ironrag_connector.sources.bookstack.config import BookStackSettings
 from ironrag_connector.sources.bookstack.webhook import make_bookstack_handler
@@ -134,6 +141,101 @@ async def test_webhook_rejects_non_object_json_before_handler(tmp_path: Path) ->
         assert response.status_code == 202
         handle.assert_awaited_once_with({})
         assert cleanup.is_set()
+
+
+@pytest.mark.asyncio
+async def test_webhook_authenticates_before_reading_body(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.admin_bearer_token = "test-admin"
+    app = FastAPI()
+    reloader = Mock()
+    reloader.reload_if_changed = AsyncMock()
+    _mount_webhook(app, settings, WebhookHandler("test", AsyncMock()), reloader)
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        raise AssertionError("unauthorized body must not be read")
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    await app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/webhook/test",
+            "raw_path": b"/webhook/test",
+            "query_string": b"",
+            "headers": [],
+            "server": ("test", 80),
+            "client": ("test", 1),
+            "root_path": "",
+        },
+        receive,
+        send,
+    )
+    assert sent[0]["status"] == 401
+    reloader.reload_if_changed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bookstack_signature_checks_raw_body_before_dispatch(tmp_path: Path) -> None:
+    base = _settings(tmp_path)
+    base.admin_bearer_token = "test-admin"
+    settings = BookStackSettings(
+        **base.model_dump(),
+        bookstack_base_url="https://bookstack.invalid",
+        bookstack_token_id="test-id",
+        bookstack_token_secret="test-secret",
+        bookstack_webhook_secret="secret",
+    )
+    handler = make_bookstack_handler(settings, Mock(), Mock())
+    handler.handler = AsyncMock(return_value={})
+    reloader = Mock()
+    reloader.reload_if_changed = AsyncMock()
+    app = FastAPI()
+    _mount_webhook(app, settings, handler, reloader)
+    body = b'{ "event": "ignored" }'
+    signature = hmac.new(b"secret", body, sha256).hexdigest()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://connector.invalid"
+    ) as client:
+        headers = {"Authorization": "Bearer test-admin", "X-BookStack-Signature": signature}
+        assert (
+            await client.post("/webhook/bookstack", content=b"{}", headers=headers)
+        ).status_code == 401
+        assert (
+            await client.post("/webhook/bookstack", content=body, headers=headers)
+        ).status_code == 202
+    handler.handler.assert_awaited_once_with({"event": "ignored"})
+    reloader.reload_if_changed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_all_tasks_before_waiting() -> None:
+    second_cancelled = asyncio.Event()
+    started = asyncio.Event()
+
+    async def first() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await second_cancelled.wait()
+
+    async def second() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            second_cancelled.set()
+
+    tasks = (asyncio.create_task(first()), asyncio.create_task(second()))
+    await started.wait()
+    await asyncio.wait_for(_cancel_background_tasks(tasks), timeout=1)
+    assert all(task.cancelled() for task in tasks)
 
 
 @pytest.mark.asyncio

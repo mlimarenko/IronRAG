@@ -329,12 +329,7 @@ function DocumentInspectorActions({
       </div>
       {(graphReady || canDelete) && (
         <details className="inspector-more">
-          <IconButton
-            asChild
-            size="icon-sm"
-            variant="outline"
-            label={t('documents.moreActions')}
-          >
+          <IconButton asChild size="icon-sm" variant="outline" label={t('documents.moreActions')}>
             <summary>
               <MoreHorizontal aria-hidden="true" />
             </summary>
@@ -347,12 +342,7 @@ function DocumentInspectorActions({
               </Button>
             )}
             {canDelete && (
-              <Button
-                size="sm"
-                variant="destructive"
-                disabled={commandPending}
-                onClick={onDelete}
-              >
+              <Button size="sm" variant="destructive" disabled={commandPending} onClick={onDelete}>
                 <Trash2 size={14} />
                 {t('documents.delete')}
               </Button>

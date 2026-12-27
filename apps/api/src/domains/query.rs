@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -301,8 +301,8 @@ pub struct QueryConversation {
     pub created_by_principal_id: Option<Uuid>,
     pub title: Option<String>,
     pub conversation_state: QueryConversationState,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -314,7 +314,7 @@ pub struct QueryTurn {
     pub author_principal_id: Option<Uuid>,
     pub content_text: String,
     pub execution_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -332,7 +332,7 @@ pub struct QueryExecution {
     pub active_stage: Option<RuntimeStageKind>,
     pub query_text: String,
     pub failure_code: Option<String>,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
 }
 
 /// How many references a caller is shown for one execution.

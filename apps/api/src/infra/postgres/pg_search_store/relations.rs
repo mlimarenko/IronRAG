@@ -10,7 +10,7 @@ use sqlx::Connection as _;
 /// embedding_model_key)`. Named once so the two `upsert_*_bulk_immediate`
 /// grouping maps cannot drift apart and neither signature carries a raw
 /// four-tuple.
-type VectorLaneKey = (u64, Uuid, String, String);
+type VectorLaneKey<'a> = (u64, Uuid, &'a str, &'a str);
 
 impl PgSearchStore {
     async fn vector_relation_objects_exist<'executor, Executor>(
@@ -459,10 +459,8 @@ impl PgSearchStore {
         let relation = quote_identifier(relation_name)?;
         let storage = PgVectorStorage::for_dim(u64::try_from(first.dimensions)?);
         let cast_type = storage.cast_type();
-        let vector_literals = rows
-            .iter()
-            .map(|row| pgvector_literal(&row.vector))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let embeddings =
+            rows.iter().map(|row| pg_embedding(&row.vector)).collect::<anyhow::Result<Vec<_>>>()?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into {relation} (
                 key, vector_id, workspace_id, library_id, chunk_id, revision_id,
@@ -471,16 +469,16 @@ impl PgSearchStore {
              )
              select input.key, input.vector_id, input.workspace_id, input.library_id,
                     input.chunk_id, input.revision_id, input.embedding_model_key,
-                    input.vector_kind, input.dimensions, input.embedding_text::{cast_type},
+                    input.vector_kind, input.dimensions, input.embedding::{cast_type},
                     input.freshness_generation, input.created_at,
                     input.occurred_at, input.occurred_until
              from unnest(
                 $1::text[], $2::uuid[], $3::uuid[], $4::uuid[], $5::uuid[], $6::uuid[],
-                $7::text[], $8::text[], $9::integer[], $10::text[], $11::bigint[],
+                $7::text[], $8::text[], $9::integer[], $10::vector[], $11::bigint[],
                 $12::timestamptz[], $13::timestamptz[], $14::timestamptz[]
              ) as input(
                 key, vector_id, workspace_id, library_id, chunk_id, revision_id,
-                embedding_model_key, vector_kind, dimensions, embedding_text,
+                embedding_model_key, vector_kind, dimensions, embedding,
                 freshness_generation, created_at, occurred_at, occurred_until
              )
              on conflict (
@@ -502,10 +500,10 @@ impl PgSearchStore {
         .bind(rows.iter().map(|row| row.library_id).collect::<Vec<_>>())
         .bind(rows.iter().map(|row| row.chunk_id).collect::<Vec<_>>())
         .bind(rows.iter().map(|row| row.revision_id).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| row.embedding_model_key.clone()).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| row.vector_kind.clone()).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.embedding_model_key.as_str()).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.vector_kind.as_str()).collect::<Vec<_>>())
         .bind(rows.iter().map(|row| row.dimensions).collect::<Vec<_>>())
-        .bind(vector_literals)
+        .bind(embeddings)
         .bind(rows.iter().map(|row| row.freshness_generation).collect::<Vec<_>>())
         .bind(rows.iter().map(|row| row.created_at).collect::<Vec<_>>())
         .bind(rows.iter().map(|row| row.occurred_at).collect::<Vec<_>>())
@@ -532,10 +530,8 @@ impl PgSearchStore {
         let relation = quote_identifier(relation_name)?;
         let storage = PgVectorStorage::for_dim(u64::try_from(first.dimensions)?);
         let cast_type = storage.cast_type();
-        let vector_literals = rows
-            .iter()
-            .map(|row| pgvector_literal(&row.vector))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let embeddings =
+            rows.iter().map(|row| pg_embedding(&row.vector)).collect::<anyhow::Result<Vec<_>>>()?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into {relation} (
                 key, vector_id, workspace_id, library_id, entity_id, embedding_model_key,
@@ -543,14 +539,14 @@ impl PgSearchStore {
              )
              select input.key, input.vector_id, input.workspace_id, input.library_id,
                     input.entity_id, input.embedding_model_key, input.vector_kind,
-                    input.dimensions, input.embedding_text::{cast_type},
+                    input.dimensions, input.embedding::{cast_type},
                     input.freshness_generation, input.created_at
              from unnest(
                 $1::text[], $2::uuid[], $3::uuid[], $4::uuid[], $5::uuid[], $6::text[],
-                $7::text[], $8::integer[], $9::text[], $10::bigint[], $11::timestamptz[]
+                $7::text[], $8::integer[], $9::vector[], $10::bigint[], $11::timestamptz[]
              ) as input(
                 key, vector_id, workspace_id, library_id, entity_id, embedding_model_key,
-                vector_kind, dimensions, embedding_text, freshness_generation, created_at
+                vector_kind, dimensions, embedding, freshness_generation, created_at
              )
              on conflict (
                 library_id, entity_id, embedding_model_key,
@@ -568,10 +564,10 @@ impl PgSearchStore {
         .bind(rows.iter().map(|row| row.workspace_id).collect::<Vec<_>>())
         .bind(rows.iter().map(|row| row.library_id).collect::<Vec<_>>())
         .bind(rows.iter().map(|row| row.entity_id).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| row.embedding_model_key.clone()).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| row.vector_kind.clone()).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.embedding_model_key.as_str()).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.vector_kind.as_str()).collect::<Vec<_>>())
         .bind(rows.iter().map(|row| row.dimensions).collect::<Vec<_>>())
-        .bind(vector_literals)
+        .bind(embeddings)
         .bind(rows.iter().map(|row| row.freshness_generation).collect::<Vec<_>>())
         .bind(rows.iter().map(|row| row.created_at).collect::<Vec<_>>())
         .execute(executor)
@@ -586,15 +582,16 @@ impl PgSearchStore {
         &self,
         rows: &[KnowledgeChunkVectorRow],
     ) -> anyhow::Result<()> {
-        let mut groups: BTreeMap<VectorLaneKey, Vec<&KnowledgeChunkVectorRow>> = BTreeMap::new();
+        let mut groups: BTreeMap<VectorLaneKey<'_>, Vec<&KnowledgeChunkVectorRow>> =
+            BTreeMap::new();
         for row in rows {
             let dim = validate_row_vector_dimensions(row.dimensions, &row.vector, "chunk")?;
             groups
                 .entry((
                     dim,
                     row.library_id,
-                    row.vector_kind.clone(),
-                    row.embedding_model_key.clone(),
+                    row.vector_kind.as_str(),
+                    row.embedding_model_key.as_str(),
                 ))
                 .or_default()
                 .push(row);
@@ -608,8 +605,8 @@ impl PgSearchStore {
                 &mut transaction,
                 library_id,
                 dim,
-                &vector_kind,
-                &embedding_model_key,
+                vector_kind,
+                embedding_model_key,
                 &relation_name,
             )
             .await?;
@@ -624,8 +621,8 @@ impl PgSearchStore {
                 &relation_name,
                 library_id,
                 checked_dim_i32(dim)?,
-                &vector_kind,
-                &embedding_model_key,
+                vector_kind,
+                embedding_model_key,
             )
             .await?;
             transaction.commit().await.context("commit immediate chunk vector write")?;
@@ -845,15 +842,16 @@ impl PgSearchStore {
         &self,
         rows: &[KnowledgeEntityVectorRow],
     ) -> anyhow::Result<()> {
-        let mut groups: BTreeMap<VectorLaneKey, Vec<&KnowledgeEntityVectorRow>> = BTreeMap::new();
+        let mut groups: BTreeMap<VectorLaneKey<'_>, Vec<&KnowledgeEntityVectorRow>> =
+            BTreeMap::new();
         for row in rows {
             let dim = validate_row_vector_dimensions(row.dimensions, &row.vector, "entity")?;
             groups
                 .entry((
                     dim,
                     row.library_id,
-                    row.vector_kind.clone(),
-                    row.embedding_model_key.clone(),
+                    row.vector_kind.as_str(),
+                    row.embedding_model_key.as_str(),
                 ))
                 .or_default()
                 .push(row);
@@ -867,8 +865,8 @@ impl PgSearchStore {
                 &mut transaction,
                 library_id,
                 dim,
-                &vector_kind,
-                &embedding_model_key,
+                vector_kind,
+                embedding_model_key,
                 &relation_name,
             )
             .await?;
@@ -883,8 +881,8 @@ impl PgSearchStore {
                 &relation_name,
                 library_id,
                 checked_dim_i32(dim)?,
-                &vector_kind,
-                &embedding_model_key,
+                vector_kind,
+                embedding_model_key,
             )
             .await?;
             transaction.commit().await.context("commit immediate entity vector write")?;

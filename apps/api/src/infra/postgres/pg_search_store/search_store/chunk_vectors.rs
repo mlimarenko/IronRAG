@@ -231,8 +231,8 @@ impl PgSearchStore {
         for relation_name in self.list_vector_relations(CHUNK_VECTOR_RELATION_PREFIX).await? {
             let relation = quote_identifier(&relation_name)?;
             let pg_rows = sqlx::query_as::<_, PgChunkVectorRow>(sqlx::AssertSqlSafe(format!(
-                "select key, vector_id, workspace_id, library_id, chunk_id, revision_id,
-                    embedding_model_key, vector_kind, dimensions, embedding::text as vector_text,
+                "select vector_id, workspace_id, library_id, chunk_id, revision_id,
+                    embedding_model_key, vector_kind, dimensions, embedding::vector as embedding,
                     freshness_generation, created_at, occurred_at, occurred_until
                  from {relation}
                  where chunk_id = $1
@@ -242,9 +242,7 @@ impl PgSearchStore {
             .fetch_all(&self.pool)
             .await
             .with_context(|| format!("failed to list chunk vectors from {relation_name}"))?;
-            for row in pg_rows {
-                rows.push(chunk_vector_from_pg(row)?);
-            }
+            rows.extend(pg_rows.into_iter().map(chunk_vector_from_pg));
         }
         rows.sort_by(|left, right| {
             right
@@ -268,8 +266,8 @@ impl PgSearchStore {
         for relation_name in self.list_vector_relations(CHUNK_VECTOR_RELATION_PREFIX).await? {
             let relation = quote_identifier(&relation_name)?;
             let pg_rows = sqlx::query_as::<_, PgChunkVectorRow>(sqlx::AssertSqlSafe(format!(
-                "select key, vector_id, workspace_id, library_id, chunk_id, revision_id,
-                    embedding_model_key, vector_kind, dimensions, embedding::text as vector_text,
+                "select vector_id, workspace_id, library_id, chunk_id, revision_id,
+                    embedding_model_key, vector_kind, dimensions, embedding::vector as embedding,
                     freshness_generation, created_at, occurred_at, occurred_until
                  from {relation}
                  where chunk_id = any($1::uuid[])
@@ -283,9 +281,7 @@ impl PgSearchStore {
             .fetch_all(&self.pool)
             .await
             .with_context(|| format!("failed to list chunk vectors from {relation_name}"))?;
-            for row in pg_rows {
-                rows.push(chunk_vector_from_pg(row)?);
-            }
+            rows.extend(pg_rows.into_iter().map(chunk_vector_from_pg));
         }
         rows.sort_by(|left, right| {
             left.chunk_id

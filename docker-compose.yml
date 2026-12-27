@@ -261,7 +261,7 @@ x-ironrag-resources-s4core: &ironrag-resources-s4core
 
 services:
   postgres:
-    image: ${IRONRAG_POSTGRES_IMAGE:-pgvector/pgvector:0.8.7-pg19-bookworm}
+    image: ${IRONRAG_POSTGRES_IMAGE:-pgvector/pgvector:1.0.0-pg19-bookworm}
     restart: unless-stopped
     # Postgres parallel-query gathers allocate dynamic-shared-memory segments
     # in /dev/shm. The stock container mounts /dev/shm as a 64 MiB tmpfs, which
@@ -276,14 +276,19 @@ services:
     # or a minimum tied to shared_buffers. Used pages count against the DB cap.
     shm_size: ${IRONRAG_POSTGRES_SHM_SIZE:-256mb}
     command:
-      - postgres
+      - sh
       - -c
-      - max_connections=${IRONRAG_POSTGRES_MAX_CONNECTIONS:-100}
-      - -c
-      - shared_buffers=${IRONRAG_POSTGRES_SHARED_BUFFERS:-128MB}
-      - -c
-      - work_mem=${IRONRAG_POSTGRES_WORK_MEM:-4MB}
+      - |
+        set -- postgres -c "max_connections=$$IRONRAG_POSTGRES_MAX_CONNECTIONS" -c "shared_buffers=$$IRONRAG_POSTGRES_SHARED_BUFFERS" -c "work_mem=$$IRONRAG_POSTGRES_WORK_MEM"
+        if [ -n "$$IRONRAG_POSTGRES_EFFECTIVE_IO_CONCURRENCY" ]; then
+          set -- "$$@" -c "effective_io_concurrency=$$IRONRAG_POSTGRES_EFFECTIVE_IO_CONCURRENCY"
+        fi
+        exec docker-entrypoint.sh "$$@"
     environment:
+      IRONRAG_POSTGRES_MAX_CONNECTIONS: ${IRONRAG_POSTGRES_MAX_CONNECTIONS:-100}
+      IRONRAG_POSTGRES_SHARED_BUFFERS: ${IRONRAG_POSTGRES_SHARED_BUFFERS:-128MB}
+      IRONRAG_POSTGRES_WORK_MEM: ${IRONRAG_POSTGRES_WORK_MEM:-4MB}
+      IRONRAG_POSTGRES_EFFECTIVE_IO_CONCURRENCY: ${IRONRAG_POSTGRES_EFFECTIVE_IO_CONCURRENCY:-}
       POSTGRES_PASSWORD: ${IRONRAG_POSTGRES_PASSWORD:-postgres}
       POSTGRES_USER: ${IRONRAG_POSTGRES_USER:-postgres}
       POSTGRES_DB: ${IRONRAG_POSTGRES_DB:-ironrag}
@@ -305,7 +310,7 @@ services:
       resources:
         <<: *ironrag-resources-db
   redis:
-    image: ${IRONRAG_REDIS_IMAGE:-redis:8.10.1}
+    image: ${IRONRAG_REDIS_IMAGE:-redis:8.12.2}
     restart: unless-stopped
     command:
       - redis-server
@@ -335,7 +340,7 @@ services:
   # the default filesystem stack never starts it (startup/backend/worker depend
   # on it with `required: false`, so its absence is not an error).
   s4core:
-    image: ${IRONRAG_S4CORE_IMAGE:-s4core/s4core:latest}
+    image: ${IRONRAG_S4CORE_IMAGE:-s4core/s4core:v1.4.1-post-auth-fix}
     restart: unless-stopped
     profiles: ["s4"]
     environment:
@@ -397,8 +402,6 @@ services:
         # an image. Interpolation stays harmless for `pull`/`up`/`ps`, which
         # never read this argument.
         APP_VERSION: ${IRONRAG_VERSION:-}
-        TORCH_VERSION: ${TORCH_VERSION:-2.12.0+cpu}
-        TORCHVISION_VERSION: ${TORCHVISION_VERSION:-0.27.0+cpu}
     restart: unless-stopped
     stop_signal: SIGTERM
     stop_grace_period: 10m

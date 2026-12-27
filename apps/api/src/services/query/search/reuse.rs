@@ -385,7 +385,7 @@ async fn persist_parent_vector_matches(
                 dimensions: parent_dimensions,
                 vector: parent_vector.vector.clone(),
                 freshness_generation,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 occurred_at: new_chunk.occurred_at,
                 occurred_until: new_chunk.occurred_until,
             });

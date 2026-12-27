@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use rust_decimal::Decimal;
 use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
@@ -93,8 +93,8 @@ pub struct BillingProviderCallRow {
     pub model_catalog_id: Uuid,
     pub call_kind: String,
     pub call_state: String,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -104,7 +104,7 @@ pub struct BillingUsageRow {
     pub usage_kind: String,
     pub billing_unit: String,
     pub quantity: Decimal,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -114,7 +114,7 @@ pub struct BillingChargeRow {
     pub currency_code: String,
     pub unit_price: Decimal,
     pub total_price: Decimal,
-    pub priced_at: DateTime<Utc>,
+    pub priced_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -129,7 +129,7 @@ pub struct BillingExecutionCostRow {
     pub currency_code: Option<String>,
     pub provider_call_count: i32,
     pub unpriced_provider_call_count: i32,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 macro_rules! billing_provider_call_projection {
@@ -257,7 +257,7 @@ struct BillingExecutionCostReadSnapshotRow {
     currency_code: Option<String>,
     provider_call_count: Option<i32>,
     unpriced_provider_call_count: Option<i32>,
-    updated_at: Option<DateTime<Utc>>,
+    updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -291,10 +291,10 @@ pub struct BillingExecutionCostRollupStateRow {
     pub library_id: Uuid,
     pub dirty_generation: i64,
     pub applied_generation: i64,
-    pub dirty_at: DateTime<Utc>,
-    pub applied_at: Option<DateTime<Utc>>,
+    pub dirty_at: Timestamp,
+    pub applied_at: Option<Timestamp>,
     pub repair_attempts: i32,
-    pub next_attempt_at: DateTime<Utc>,
+    pub next_attempt_at: Timestamp,
     pub last_error: Option<String>,
     pub terminal_error_code: Option<String>,
 }
@@ -330,7 +330,7 @@ pub struct NewBillingProviderCall<'a> {
     pub model_catalog_id: Uuid,
     pub call_kind: &'a str,
     pub call_state: &'a str,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -339,7 +339,7 @@ pub struct NewBillingUsage<'a> {
     pub usage_kind: &'a str,
     pub billing_unit: &'a str,
     pub quantity: Decimal,
-    pub observed_at: Option<DateTime<Utc>>,
+    pub observed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -348,7 +348,7 @@ pub struct NewBillingCharge {
     pub currency_code: String,
     pub unit_price: Decimal,
     pub total_price: Decimal,
-    pub priced_at: Option<DateTime<Utc>>,
+    pub priced_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]

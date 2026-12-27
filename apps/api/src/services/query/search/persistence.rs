@@ -59,7 +59,7 @@ impl SearchService {
                 })?,
                 vector,
                 freshness_generation,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 occurred_at: chunk.occurred_at,
                 occurred_until: chunk.occurred_until,
             };
@@ -135,7 +135,7 @@ impl SearchService {
                 })?,
                 vector,
                 freshness_generation: entity.freshness_generation,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
             };
             state
                 .search_store

@@ -1,7 +1,5 @@
 """Exclusive writer lock on the connector's state volume."""
 
-from __future__ import annotations
-
 import fcntl
 import os
 import stat

@@ -278,13 +278,10 @@ function getTopologyResponse(state: TopologyState): KnowledgeGraphTopologyRespon
   }
 }
 
-// Keep undecoded bytes in a contiguous Uint8Array so chunk assembly does not
-// repeatedly allocate growing UTF-8 strings for large graph payloads.
 function createTopologyFrameConsumer(state: TopologyState): (chunk: Uint8Array | null) => void {
   const decoder = new TextDecoder('utf-8', { fatal: true })
-  let buffer = new Uint8Array(256 * 1024)
+  let buffer = new Uint8Array(0)
   let bufferLength = 0
-  let scannedBytes = 0
 
   const decodeFrame = (bytes: Uint8Array): void => {
     const text = decoder.decode(bytes).trim()
@@ -292,40 +289,38 @@ function createTopologyFrameConsumer(state: TopologyState): (chunk: Uint8Array |
     applyTopologyFrame(state, JSON.parse(text) as TopologyFrame)
   }
 
-  const consumeLines = (flush: boolean): void => {
-    let start = 0
-    for (let index = scannedBytes; index < bufferLength; index += 1) {
-      if (buffer[index] !== 0x0a) continue
-      if (index === start) throw new Error('Empty graph frame')
-      decodeFrame(buffer.subarray(start, index))
-      start = index + 1
+  const append = (bytes: Uint8Array): void => {
+    const required = bufferLength + bytes.length
+    if (required > buffer.length) {
+      let next = Math.max(buffer.length, 1024)
+      while (next < required) next *= 2
+      const grown = new Uint8Array(next)
+      grown.set(buffer.subarray(0, bufferLength))
+      buffer = grown
     }
-    if (start > 0) {
-      buffer.copyWithin(0, start, bufferLength)
-      bufferLength -= start
-    }
-    scannedBytes = bufferLength
-    if (flush && bufferLength > 0) {
-      throw new Error('Truncated graph topology frame')
-    }
+    buffer.set(bytes, bufferLength)
+    bufferLength = required
   }
 
   return (chunk: Uint8Array | null): void => {
     if (chunk) {
-      const required = bufferLength + chunk.length
-      if (required > buffer.length) {
-        let next = buffer.length
-        while (next < required) next *= 2
-        const grown = new Uint8Array(next)
-        grown.set(buffer.subarray(0, bufferLength), 0)
-        buffer = grown
+      let start = 0
+      for (let index = 0; index < chunk.length; index += 1) {
+        if (chunk[index] !== 0x0a) continue
+        const part = chunk.subarray(start, index)
+        if (bufferLength > 0) {
+          append(part)
+          decodeFrame(buffer.subarray(0, bufferLength))
+          bufferLength = 0
+        } else {
+          decodeFrame(part)
+        }
+        start = index + 1
       }
-      buffer.set(chunk, bufferLength)
-      bufferLength = required
-      consumeLines(false)
+      if (start < chunk.length) append(chunk.subarray(start))
       return
     }
-    consumeLines(true)
+    if (bufferLength > 0) throw new Error('Truncated graph topology frame')
     if (!state.ended) throw new Error('Graph topology terminal frame missing')
   }
 }

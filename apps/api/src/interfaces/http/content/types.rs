@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -54,7 +53,7 @@ pub struct ListDocumentsQuery {
     pub normalized_search: Option<String>,
     /// RFC 3339 timestamp shared by the list and its facets. If supplied with a
     /// cursor, it must match the cursor's timestamp or the server returns HTTP 400.
-    pub snapshot_at: Option<DateTime<Utc>>,
+    pub snapshot_at: Option<ironrag_contracts::Timestamp>,
     /// JSON ranges for `fileSize`, `pipelineTime` or `date`, up to 8 KiB.
     /// Each `[min, max)` range is an alternative to the text and status search.
     pub search_ranges: Option<String>,
@@ -109,7 +108,7 @@ pub struct ContentDocumentListItem {
     pub file_type: Option<String>,
     #[schema(required = true)]
     pub file_size: Option<i64>,
-    pub uploaded_at: DateTime<Utc>,
+    pub uploaded_at: ironrag_contracts::Timestamp,
     pub document_state: String,
     /// Exact key for looking up this document within its library.
     pub external_key: String,
@@ -122,9 +121,9 @@ pub struct ContentDocumentListItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress_percent: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub processing_started_at: Option<DateTime<Utc>>,
+    pub processing_started_at: Option<ironrag_contracts::Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub processing_finished_at: Option<DateTime<Utc>>,
+    pub processing_finished_at: Option<ironrag_contracts::Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,7 +157,7 @@ pub struct DocumentListPageResponse {
     pub status_counts: Option<DocumentListStatusCounts>,
     /// Instant captured once for the whole cursor chain. Send it to the facets
     /// endpoint so facet counts agree with this page's pipeline durations.
-    pub snapshot_at: DateTime<Utc>,
+    pub snapshot_at: ironrag_contracts::Timestamp,
     /// `true` while costs needed for sorting, filtering or text search
     /// are being recalculated. Retry later: `items` is empty and the
     /// response omits `nextCursor` and `totalCount`.
@@ -577,7 +576,7 @@ pub(crate) fn normalize_optional_document_hint(
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DocumentListCursor {
     #[serde(rename = "t")]
-    pub created_at: DateTime<Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
     #[serde(rename = "i")]
     pub document_id: Uuid,
     #[serde(rename = "s", default, skip_serializing_if = "Option::is_none")]
@@ -585,7 +584,7 @@ pub struct DocumentListCursor {
     #[serde(rename = "n", default, skip_serializing_if = "Option::is_none")]
     pub number_value: Option<i64>,
     #[serde(rename = "f", default, skip_serializing_if = "Option::is_none")]
-    pub finished_value: Option<DateTime<Utc>>,
+    pub finished_value: Option<ironrag_contracts::Timestamp>,
     #[serde(rename = "z", default)]
     pub value_is_null: bool,
     /// Sort key this cursor was produced for. A cursor is only valid for the
@@ -598,7 +597,7 @@ pub struct DocumentListCursor {
     /// Snapshot instant the page was computed against; carried so subsequent
     /// pages (and the facets endpoint) reuse the exact same clock.
     #[serde(rename = "q")]
-    pub snapshot_at: DateTime<Utc>,
+    pub snapshot_at: ironrag_contracts::Timestamp,
 }
 
 fn cursor_mismatch() -> ApiError {
@@ -690,7 +689,7 @@ impl DocumentListCursor {
 
 pub(super) fn encode_document_list_cursor(cursor: &DocumentListCursor) -> String {
     use base64::Engine;
-    // `DocumentListCursor` is a plain struct of `DateTime<Utc>` + `Uuid`, both
+    // `DocumentListCursor` is a plain struct of `ironrag_contracts::Timestamp` + `Uuid`, both
     // of which have infallible `Serialize` impls — to_vec can only fail on
     // I/O errors which `Vec<u8>` never produces. A failure here would mean a
     // serde_json upstream regression, which is far out of scope for a cursor
@@ -750,7 +749,7 @@ fn filter_scalar_values<T>(values: Option<Vec<Option<T>>>) -> Result<FilterValue
 
 fn filter_timestamp_values(
     values: Option<Vec<Option<String>>>,
-) -> Result<FilterValues<DateTime<Utc>>, ApiError> {
+) -> Result<FilterValues<ironrag_contracts::Timestamp>, ApiError> {
     let Some(values) = values else {
         return Ok(FilterValues::default());
     };
@@ -763,11 +762,9 @@ fn filter_timestamp_values(
     let include_null = values.iter().any(Option::is_none);
     let mut parsed = Vec::new();
     for value in values.into_iter().flatten() {
-        let timestamp = DateTime::parse_from_rfc3339(&value)
-            .map_err(|_| {
-                ApiError::BadRequest(format!("invalid RFC3339 timestamp `{value}` in filters"))
-            })?
-            .with_timezone(&Utc);
+        let timestamp = value.parse::<ironrag_contracts::Timestamp>().map_err(|_| {
+            ApiError::BadRequest(format!("invalid RFC3339 timestamp `{value}` in filters"))
+        })?;
         parsed.push(timestamp);
     }
     Ok(FilterValues { present, include_null, values: parsed })
@@ -858,9 +855,9 @@ pub struct DocumentDateRange {
     pub max: String,
 }
 
-fn parse_rfc3339_bound(value: &str, field: &str) -> Result<DateTime<Utc>, ApiError> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|parsed| parsed.with_timezone(&Utc))
+fn parse_rfc3339_bound(value: &str, field: &str) -> Result<ironrag_contracts::Timestamp, ApiError> {
+    value
+        .parse::<ironrag_contracts::Timestamp>()
         .map_err(|_| ApiError::BadRequest(format!("invalid RFC3339 {field} bound `{value}`")))
 }
 
@@ -954,7 +951,7 @@ pub struct ListDocumentFacetsQuery {
     pub indexing: Option<DocumentIndexingFilter>,
     /// Reuse `snapshotAt` from the document list. If supplied with a cursor,
     /// it must match the cursor's timestamp.
-    pub snapshot_at: Option<DateTime<Utc>>,
+    pub snapshot_at: Option<ironrag_contracts::Timestamp>,
     /// Same JSON ranges as `searchRanges` on the document list.
     pub search_ranges: Option<String>,
     /// Size, duration or date ranges for this column, as alternatives to `facetSearch`.
@@ -1006,7 +1003,7 @@ pub struct DocumentFacetsResponse {
     pub values: Vec<DocumentFacetValue>,
     /// `null` when the last page has been reached.
     pub next_cursor: Option<String>,
-    pub snapshot_at: DateTime<Utc>,
+    pub snapshot_at: ironrag_contracts::Timestamp,
     /// `true` if the column, filter or search needs costs that are being
     /// recalculated. Retry later: `values` is empty and `nextCursor` is `null`.
     pub scope_pending: bool,
@@ -1017,7 +1014,7 @@ pub struct DocumentFacetsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentFacetCursor {
     #[serde(rename = "q")]
-    pub snapshot_at: DateTime<Utc>,
+    pub snapshot_at: ironrag_contracts::Timestamp,
     #[serde(rename = "c")]
     pub column: DocumentFacetColumn,
     #[serde(rename = "v", default, skip_serializing_if = "Option::is_none")]
@@ -1057,9 +1054,9 @@ impl DocumentFacetCursor {
                 .ok_or_else(facet_cursor_mismatch),
             DocumentFacetColumn::UploadedAt | DocumentFacetColumn::FinishedAt => {
                 let value = self.value.as_deref().ok_or_else(facet_cursor_mismatch)?;
-                let timestamp = DateTime::parse_from_rfc3339(value)
-                    .map_err(|_| facet_cursor_mismatch())?
-                    .with_timezone(&Utc);
+                let timestamp = value
+                    .parse::<ironrag_contracts::Timestamp>()
+                    .map_err(|_| facet_cursor_mismatch())?;
                 Ok(DocumentFacetCursorValue::Timestamp(timestamp))
             }
             DocumentFacetColumn::Cost => {

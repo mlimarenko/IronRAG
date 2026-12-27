@@ -174,3 +174,14 @@ pub(super) fn trim_literal_token(token: &str) -> &str {
             || matches!(ch, ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`')
     })
 }
+
+pub(super) fn iso_date_literal(bytes: &[u8]) -> Option<time::Date> {
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    time::Date::parse(
+        std::str::from_utf8(bytes).ok()?,
+        time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .ok()
+}

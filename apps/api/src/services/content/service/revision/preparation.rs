@@ -118,7 +118,7 @@ impl ContentService {
                     normalized_text: normalized_text.clone(),
                     structure_hints: extraction_plan.structure_hints.clone(),
                     typed_fact_count: 0,
-                    prepared_at: Utc::now(),
+                    prepared_at: Timestamp::now(),
                 },
                 cancellation_token,
             )
@@ -151,7 +151,7 @@ impl ContentService {
 
         ensure_not_cancelled(cancellation_token)?;
         let chunk_content_start = std::time::Instant::now();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let structured_revision_row = build_structured_revision_row(&revision, &prepared, now);
         let structured_block_rows = build_structured_block_rows(&revision, &prepared, now);
         // Validate every source anchor before replacing any derived artifacts.
@@ -267,7 +267,7 @@ impl ContentService {
 fn build_structured_revision_row(
     revision: &content_revision_repository::ContentRevisionRow,
     prepared: &crate::services::ingest::structured_preparation::PreparedStructuredRevision,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> KnowledgeStructuredRevisionRow {
     KnowledgeStructuredRevisionRow {
         revision_id: revision.id,
@@ -292,7 +292,7 @@ fn build_structured_revision_row(
 fn build_structured_block_rows(
     revision: &content_revision_repository::ContentRevisionRow,
     prepared: &crate::services::ingest::structured_preparation::PreparedStructuredRevision,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<KnowledgeStructuredBlockRow> {
     prepared
         .ordered_blocks
@@ -429,7 +429,7 @@ fn map_block_to_chunk_ids(
 fn build_technical_fact_rows(
     extracted_facts: &crate::services::ingest::technical_facts::ExtractTechnicalFactsResult,
     block_to_chunk_ids: &std::collections::BTreeMap<Uuid, Vec<Uuid>>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     cancellation_token: &CancellationToken,
 ) -> Result<Vec<KnowledgeTechnicalFactRow>, ContentServiceError> {
     let mut technical_fact_rows = Vec::with_capacity(extracted_facts.facts.len());

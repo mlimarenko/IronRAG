@@ -475,8 +475,8 @@ fn snapshot_row(
         provenance_coverage_percent: Some(100.0),
         last_built_at: None,
         last_error_message: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     }
 }
 
@@ -511,7 +511,7 @@ fn document_head(
         readable_revision_id,
         latest_mutation_id: None,
         latest_successful_attempt_id: None,
-        head_updated_at: Utc::now(),
+        head_updated_at: Timestamp::now(),
         document_summary: None,
     }
 }

@@ -1,7 +1,6 @@
 use crate::temp_postgres_database::TempPostgresDatabase;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -209,7 +208,7 @@ impl ExtractGraphFixture {
                     attempt_id: attempt,
                     extract_state: "ready".to_string(),
                     provider_call_id: None,
-                    finished_at: Some(Utc::now()),
+                    finished_at: Some(ironrag_contracts::Timestamp::now()),
                     failure_code: None,
                     node_candidates: vec![
                         NewNodeCandidate {

@@ -206,7 +206,10 @@ make connectors-test          # all connector tests
 make connectors-gates         # tests, Ruff, mypy and lock check
 ```
 
-All sources share one distribution (`ironrag-connectors`) and lock file.
+All sources share one distribution (`ironrag-connectors`) and lock file. Use
+Python 3.15.3 and uv 0.14.0; `uv sync --locked --all-extras` installs the
+development environment from `connectors/`, and `uv lock --check` checks the
+lock for drift. Production images install the locked runtime dependencies only.
 The receipt tests also build a Rust example from the backend.
 
 ## Adding a source

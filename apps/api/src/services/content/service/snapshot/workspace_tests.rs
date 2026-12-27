@@ -11,7 +11,7 @@ fn workspace_manifest_serde_round_trips() {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
         workspace_id,
         workspace_slug: "alpha-suite".to_string(),
-        exported_at: chrono::Utc::now(),
+        exported_at: ironrag_contracts::Timestamp::now(),
         source_version: "0.0.0-test".to_string(),
         include_kinds: vec![IncludeKind::LibraryData, IncludeKind::Blobs],
         libraries: vec![
@@ -49,7 +49,7 @@ fn workspace_inventory_requires_exact_unique_declared_library_archives() {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
         workspace_id: Uuid::now_v7(),
         workspace_slug: "alpha-suite".to_string(),
-        exported_at: chrono::Utc::now(),
+        exported_at: ironrag_contracts::Timestamp::now(),
         source_version: "0.0.0-test".to_string(),
         include_kinds: vec![IncludeKind::LibraryData],
         libraries: vec![
@@ -95,7 +95,7 @@ async fn workspace_prevalidation_rejects_corrupt_second_archive_before_provision
         schema_version: SNAPSHOT_SCHEMA_VERSION,
         workspace_id,
         workspace_slug: "alpha-suite".to_string(),
-        exported_at: chrono::Utc::now(),
+        exported_at: ironrag_contracts::Timestamp::now(),
         source_version: "0.0.0-test".to_string(),
         include_kinds: vec![IncludeKind::LibraryData],
         libraries: [first, second]
@@ -173,7 +173,7 @@ async fn workspace_prevalidation_classifies_an_embedded_blob_mismatch_as_an_inva
         schema_version: SNAPSHOT_SCHEMA_VERSION,
         workspace_id,
         workspace_slug: "alpha-suite".to_string(),
-        exported_at: chrono::Utc::now(),
+        exported_at: ironrag_contracts::Timestamp::now(),
         source_version: "0.0.0-test".to_string(),
         include_kinds: vec![IncludeKind::LibraryData, IncludeKind::Blobs],
         libraries: vec![WorkspaceManifestLibrary {

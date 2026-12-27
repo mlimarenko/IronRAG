@@ -1,6 +1,6 @@
 //! Assistant conversation, evidence, and execution contracts.
 
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -74,7 +74,7 @@ pub struct AssistantTurn {
     /// Execution that produced or consumed this turn, when present.
     pub execution_id: Option<Uuid>,
     /// Time at which the turn was recorded.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -108,7 +108,7 @@ pub struct AssistantExecution {
     /// Stable failure code for an unsuccessful execution.
     pub failure_code: Option<String>,
     /// Time at which the query record was created.
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -377,7 +377,7 @@ pub struct AssistantPolicyDecisionSummary {
     /// Identifier of the evaluated target.
     pub target_id: String,
     /// Time at which the decision was recorded.
-    pub decided_at: DateTime<Utc>,
+    pub decided_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -417,9 +417,9 @@ pub struct AssistantRuntimeSummary {
     /// Aggregate policy decisions made during execution.
     pub policy_summary: AssistantPolicySummary,
     /// Time at which the runtime accepted the execution.
-    pub accepted_at: DateTime<Utc>,
+    pub accepted_at: Timestamp,
     /// Completion time, or `null` while still active.
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -471,7 +471,7 @@ pub struct AssistantConversationMessage {
     /// Plain-text message content.
     pub content: String,
     /// Time at which the message was recorded.
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Server-observed elapsed processing time for an active execution.
     pub elapsed_ms: Option<u64>,
@@ -494,9 +494,9 @@ pub struct AssistantSessionListItem {
     /// User-facing conversation title.
     pub title: String,
     /// Time of the most recent conversation change.
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     /// Time at which the conversation was created.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Current conversation lifecycle state.
     pub conversation_state: String,
     /// Number of persisted turns in the conversation.

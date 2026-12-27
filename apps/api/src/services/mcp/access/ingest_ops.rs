@@ -218,7 +218,7 @@ fn map_stage_event(event: &IngestStageEvent) -> McpIngestStageEvent {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Utc};
+    use ironrag_contracts::Timestamp;
     use serde_json::json;
     use uuid::Uuid;
 
@@ -227,8 +227,8 @@ mod tests {
     };
     use crate::domains::ingest::{IngestAttempt, IngestJob, IngestStageEvent};
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(seconds)
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + time::SignedDuration::seconds(seconds)
     }
 
     fn job() -> IngestJob {

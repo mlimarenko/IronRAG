@@ -610,7 +610,7 @@ async fn library_delete_quiesces_content_jobs_while_webhook_work_drains() -> Res
     );
 
     let state =
-        sqlx::query_as::<_, (String, String, Option<chrono::DateTime<chrono::Utc>>, String)>(
+        sqlx::query_as::<_, (String, String, Option<ironrag_contracts::Timestamp>, String)>(
             "select
             library.lifecycle_state::text,
             graph_job.queue_state::text,
@@ -937,7 +937,7 @@ async fn lifecycle_producer_parent_lock_prevents_catalog_delete_deadlock() -> Re
     let event = WebhookEvent {
         event_type: "document.deleted".to_string(),
         event_id: format!("document.deleted:{document_id}:lock-order"),
-        occurred_at: chrono::Utc::now(),
+        occurred_at: ironrag_contracts::Timestamp::now(),
         workspace_id: fixture.workspace_id,
         library_id: fixture.library_id,
         payload_json: serde_json::json!({ "document_id": document_id }),

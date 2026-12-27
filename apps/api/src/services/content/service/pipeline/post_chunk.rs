@@ -211,7 +211,7 @@ impl ContentService {
                 mutation_id: context.mutation_id,
                 mutation_item_id: context.item_id,
                 attempt_id,
-                completed_at: Utc::now(),
+                completed_at: Timestamp::now(),
             },
         )
         .await
@@ -588,7 +588,7 @@ impl ContentService {
             false
         };
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let graph_state = if graph_degraded {
             super::GRAPH_STATE_DEGRADED
         } else {

@@ -5,7 +5,6 @@ use axum::{
     http::{Request, StatusCode, header},
     response::Response,
 };
-use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -50,7 +49,7 @@ pub(crate) async fn create_admin_session_cookie(
         &state.persistence.postgres,
         user.principal_id,
         &hash_session_secret(&secret),
-        Utc::now() + chrono::Duration::hours(1),
+        ironrag_contracts::Timestamp::now() + time::SignedDuration::hours(1),
     )
     .await
     .with_context(|| format!("failed to create admin session for {label}"))?;

@@ -33,7 +33,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) type EventWindow = (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>);
+pub(crate) type EventWindow = (ironrag_contracts::Timestamp, ironrag_contracts::Timestamp);
 
 // =============================================================================
 // Core axes — finite enums the downstream pipeline dispatches on.
@@ -642,14 +642,10 @@ impl QueryIR {
     #[must_use]
     pub fn resolved_temporal_bounds(
         &self,
-    ) -> (Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>) {
-        let parse = |value: &str| -> Option<chrono::DateTime<chrono::Utc>> {
-            chrono::DateTime::parse_from_rfc3339(value)
-                .ok()
-                .map(|parsed| parsed.with_timezone(&chrono::Utc))
-        };
-        let mut start: Option<chrono::DateTime<chrono::Utc>> = None;
-        let mut end: Option<chrono::DateTime<chrono::Utc>> = None;
+    ) -> (Option<ironrag_contracts::Timestamp>, Option<ironrag_contracts::Timestamp>) {
+        let parse = |value: &str| -> Option<ironrag_contracts::Timestamp> { value.parse().ok() };
+        let mut start: Option<ironrag_contracts::Timestamp> = None;
+        let mut end: Option<ironrag_contracts::Timestamp> = None;
         for constraint in &self.temporal_constraints {
             if let Some(parsed) = constraint.start.as_deref().and_then(parse) {
                 start = Some(start.map_or(parsed, |existing| existing.min(parsed)));

@@ -104,7 +104,7 @@ pub(crate) async fn build_mint_token_command(
     issued_by_principal_id: Uuid,
     mut workspace_id: Option<Uuid>,
     label: String,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<ironrag_contracts::Timestamp>,
     library_ids: Vec<Uuid>,
     permission_kinds: Vec<IamPermissionKind>,
 ) -> Result<crate::services::iam::service::MintApiTokenCommand, ApiError> {
@@ -588,7 +588,7 @@ pub(crate) enum MintGrantScope {
 pub(crate) fn build_mint_grants(
     scope: MintGrantScope,
     permission_kinds: &[IamPermissionKind],
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<ironrag_contracts::Timestamp>,
 ) -> Result<Vec<crate::services::iam::service::MintApiTokenGrantCommand>, ApiError> {
     match scope {
         MintGrantScope::Workspace(workspace_id) => permission_kinds

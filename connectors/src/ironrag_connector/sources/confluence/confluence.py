@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -232,13 +230,17 @@ class ConfluenceClient:
             return
         prefix = await self._search_window(cql, start=cursor, limit=poison - cursor, expand=expand)
         if prefix.status_code >= 400:
-            return
+            raise _search_failure(resource, prefix)
         prefix_page = _collection_page(
             prefix,
             resource=resource,
             start=cursor,
             seen_ids=seen_ids,
         )
+        if len(prefix_page.items) != poison - cursor:
+            raise ConfluenceError(
+                f"Confluence {resource} search returned an incomplete prefix at start {cursor}"
+            )
         items.extend(prefix_page.items)
 
     async def _search_window(

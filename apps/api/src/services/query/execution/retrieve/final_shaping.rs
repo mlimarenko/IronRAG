@@ -4,10 +4,10 @@ use super::super::chunk_support::row_matches_temporal_bounds;
 use super::super::table_retrieval::{TableSelection, load_table_chunks_for_documents};
 
 use super::{
-    AppState, DIRECT_TABLE_AGGREGATION_CHUNK_LIMIT, DIRECT_TABLE_AGGREGATION_ROW_LIMIT, DateTime,
+    AppState, DIRECT_TABLE_AGGREGATION_CHUNK_LIMIT, DIRECT_TABLE_AGGREGATION_ROW_LIMIT,
     FinalChunkShapingRequest, HashSet, MergedCompanionChunks, PostMergeCompanionRequest,
     RetrievalLane, RetrievalLaneContext, RuntimeMatchedChunk, TABLE_SECTION_SIBLING_CHUNK_LIMIT,
-    TABLE_SECTION_SIBLING_LIMIT_PER_SECTION, Utc, Uuid, load_artifact_sibling_source_chunks,
+    TABLE_SECTION_SIBLING_LIMIT_PER_SECTION, Timestamp, Uuid, load_artifact_sibling_source_chunks,
     load_linked_anchor_context_chunks, load_table_section_sibling_chunks,
     load_versioned_update_procedure_source_local_runbook_chunks, merge_chunks,
     merge_query_ir_focus_chunks_for_query, merge_table_aggregation_chunks,
@@ -105,8 +105,8 @@ pub(super) async fn load_post_merge_companion_chunks(
 pub(super) async fn apply_temporal_post_filter(
     state: &AppState,
     mut chunks: Vec<RuntimeMatchedChunk>,
-    temporal_start: Option<DateTime<Utc>>,
-    temporal_end: Option<DateTime<Utc>>,
+    temporal_start: Option<Timestamp>,
+    temporal_end: Option<Timestamp>,
 ) -> anyhow::Result<Vec<RuntimeMatchedChunk>> {
     let Some((start, end)) = temporal_start.zip(temporal_end) else {
         return Ok(chunks);

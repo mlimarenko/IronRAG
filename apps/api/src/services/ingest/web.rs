@@ -16,7 +16,6 @@ use support::{
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use tracing::error;
 use uuid::Uuid;
@@ -288,7 +287,7 @@ impl WebIngestService {
         let changed = ingest_repository::finalize_web_ingest_run(
             &state.persistence.postgres,
             &run,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
             failure,
         )
         .await

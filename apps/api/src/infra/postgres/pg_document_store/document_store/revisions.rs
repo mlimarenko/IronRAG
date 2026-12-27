@@ -377,7 +377,7 @@ impl PgDocumentStore {
         normalized_text: Option<&str>,
         text_checksum: Option<&str>,
         text_state: &str,
-        text_readable_at: Option<DateTime<Utc>>,
+        text_readable_at: Option<Timestamp>,
     ) -> anyhow::Result<Option<KnowledgeRevisionRow>> {
         let mut transaction = self.pool.begin().await?;
         let readability = lock_revision_readability(&mut transaction, revision_id).await?;

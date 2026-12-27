@@ -4,14 +4,14 @@ import { Checkbox } from './checkbox'
 import { SearchBox } from './field'
 import { Popover, PopoverContent, PopoverTrigger } from './popover'
 
-export interface TableFilterOption {
+interface TableFilterOption {
   value: string
   label: string
   count?: number
   searchText?: string
 }
 
-export type TableColumnFilterChange = { type: 'toggle'; value: string } | { type: 'clear' }
+type TableColumnFilterChange = { type: 'toggle'; value: string } | { type: 'clear' }
 
 export interface TableColumnFilter {
   selected: readonly string[]

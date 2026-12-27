@@ -102,7 +102,7 @@ impl AnswerSnapshotContext {
             iterations,
             total_iterations,
             final_answer: Some(final_answer.to_string()),
-            captured_at: chrono::Utc::now(),
+            captured_at: ironrag_contracts::Timestamp::now(),
             query_ir: Some(self.query_ir.clone()),
             agent_loop: None,
             // Read by reference: a later write of this same row repeats the

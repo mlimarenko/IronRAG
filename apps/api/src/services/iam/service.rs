@@ -126,7 +126,7 @@ impl Drop for BootstrapSetupCommand {
 pub struct MintApiTokenCommand {
     pub workspace_id: Option<Uuid>,
     pub label: String,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
     pub grants: Vec<MintApiTokenGrantCommand>,
     pub issued_by_principal_id: Option<Uuid>,
 }
@@ -212,7 +212,7 @@ pub struct AuthenticateSessionOutcome {
     pub login: String,
     pub email: String,
     pub display_name: String,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: ironrag_contracts::Timestamp,
 }
 
 /// Result of resolving a verified OIDC identity to a normal browser session.
@@ -301,7 +301,7 @@ pub struct MintApiTokenGrantCommand {
     pub resource_kind: GrantResourceKind,
     pub resource_id: Uuid,
     pub permission_kind: String,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -311,7 +311,7 @@ pub struct CreateGrantCommand {
     pub resource_id: Uuid,
     pub permission_kind: String,
     pub granted_by_principal_id: Option<Uuid>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
 }
 
 impl IamService {
@@ -649,7 +649,7 @@ impl IamService {
         state: &AppState,
         token_principal_id: Uuid,
         label: Option<&str>,
-        expires_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
+        expires_at: Option<Option<ironrag_contracts::Timestamp>>,
     ) -> Result<ApiToken, ApiError> {
         let token_row = iam_repository::update_api_token(
             &state.persistence.postgres,

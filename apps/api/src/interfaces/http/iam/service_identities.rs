@@ -7,7 +7,6 @@ use crate::services::iam::{
         ServiceIdentityOwner,
     },
 };
-use chrono::{DateTime, Utc};
 
 /// List service identities.
 ///
@@ -412,7 +411,7 @@ async fn validate_service_identity_grants(
     workspace_id: Uuid,
     library_ids: Vec<Uuid>,
     permission_kinds: Vec<IamPermissionKind>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<ironrag_contracts::Timestamp>,
 ) -> Result<Vec<MintApiTokenGrantCommand>, ApiError> {
     let library_ids = dedupe_uuids(library_ids);
     let permission_kinds = dedupe_permissions(permission_kinds);

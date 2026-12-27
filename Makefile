@@ -158,7 +158,7 @@ backend-test-lib: backend-native-test-runtime
 # Runs in the integration job, which carries the pgvector Postgres and Redis
 # services these tests need; `--test-threads=1` because Redis is shared.
 BACKEND_LIB_IGNORED_SUITES ?= \
-  infra::postgres::pg_search_store::vector_support_tests:1 \
+  infra::postgres::pg_search_store::vector_support_tests:2 \
   infra::repositories::content_document_head_repository::null_head_repair_tests:1 \
   infra::postgres::pg_search_store::vector_inventory::tests:5 \
   infra::repositories::runtime_graph_repository::coordination::tests:1 \
@@ -547,37 +547,43 @@ frontend-check: frontend-lint frontend-typecheck frontend-color-gate frontend-i1
 # same pipeline, before it can merge.
 # ---------------------------------------------------------------------------
 CONNECTORS_DIR := connectors
+UV := uvx --from uv==0.14.0 uv
+PYTHON_VERSION := $(file <$(CONNECTORS_DIR)/.python-version)
+UV_RUN := $(UV) run --locked --python $(PYTHON_VERSION)
+CONNECTORS_RUN := $(UV_RUN) --directory $(CONNECTORS_DIR) --all-extras
+CONNECTORS_COVERAGE := $(UV_RUN) --project $(CONNECTORS_DIR) --all-extras coverage
+GROUNDED_RUN := $(UV_RUN) --project apps/api/benchmarks/grounded_query
 
 connectors-sync:
-	uv sync --directory $(CONNECTORS_DIR) --all-extras
+	$(UV) sync --locked --directory $(CONNECTORS_DIR) --all-extras
 
 connectors-test:
-	uv run --directory $(CONNECTORS_DIR) --all-extras pytest -q
+	$(CONNECTORS_RUN) pytest -q
 
 python-coverage:
-	uv run --project $(CONNECTORS_DIR) --all-extras coverage erase \
+	$(CONNECTORS_COVERAGE) erase \
 		--rcfile=.gitlab/ci/python-coverage.toml
-	uv run --project $(CONNECTORS_DIR) --all-extras coverage run \
+	$(CONNECTORS_COVERAGE) run \
 		--rcfile=.gitlab/ci/python-coverage.toml -m pytest -q $(CONNECTORS_DIR)/tests
-	$(MAKE) benchmark-contract-test BENCHMARK_TEST_PYTHON='uv run --project $(CONNECTORS_DIR) --all-extras --with requests coverage run --rcfile=.gitlab/ci/python-coverage.toml --append'
-	uv run --project $(CONNECTORS_DIR) --all-extras coverage xml \
+	$(MAKE) benchmark-contract-test BENCHMARK_TEST_PYTHON='$(GROUNDED_RUN) --group coverage coverage run --rcfile=.gitlab/ci/python-coverage.toml --append'
+	$(CONNECTORS_COVERAGE) xml \
 		--rcfile=.gitlab/ci/python-coverage.toml -o coverage/python-coverage.xml
 
 connectors-lint:
 	# --no-cache: an editable sibling used to change import classification, and a
 	# stale Ruff cache hid the resulting CI error.
-	uv run --directory $(CONNECTORS_DIR) --all-extras ruff check --no-cache .
+	$(CONNECTORS_RUN) ruff check --no-cache .
 
 connectors-format-check:
-	uv run --directory $(CONNECTORS_DIR) --all-extras ruff format --no-cache --check .
+	$(CONNECTORS_RUN) ruff format --no-cache --check .
 
 connectors-typecheck:
-	uv run --directory $(CONNECTORS_DIR) --all-extras mypy src
+	$(CONNECTORS_RUN) mypy src
 
 connectors-lock-check:
 	# Proves uv.lock matches pyproject.toml: a lock that drifts silently installs
 	# something other than what the image will.
-	uv lock --directory $(CONNECTORS_DIR) --check
+	$(UV) lock --directory $(CONNECTORS_DIR) --check
 
 connectors-gates: connectors-lint connectors-format-check connectors-typecheck connectors-lock-check connectors-test
 
@@ -669,7 +675,7 @@ benchmark-grounded benchmark-grounded-seed:
 	    set -- "$$@" --skip-upload --canonicalize-reused-library; \
 	  fi; \
 	fi; \
-	python3 apps/api/benchmarks/grounded_query/run_live_benchmark.py "$$@"
+	$(GROUNDED_RUN) python apps/api/benchmarks/grounded_query/run_live_benchmark.py "$$@"
 
 benchmark-grounded-noisy-layout:
 	@$(MAKE) benchmark-grounded IRONRAG_BENCHMARK_SUITES="apps/api/benchmarks/grounded_query/golden_layout_noise_suite.json"
@@ -690,7 +696,7 @@ benchmark-golden-seed:
 	@$(MAKE) benchmark-grounded-seed IRONRAG_BENCHMARK_OUTPUT_DIR="$(IRONRAG_GOLDEN_OUTPUT_DIR)" IRONRAG_BENCHMARK_LIBRARY_NAME="Golden Benchmark Seed"
 
 BENCHMARK_CONTRACT_SUITES := grounded_query chunking semantic_rerank atomic_assertions
-BENCHMARK_TEST_PYTHON ?= python3
+BENCHMARK_TEST_PYTHON ?= $(GROUNDED_RUN) python
 
 benchmark-contract-test:
 	@set -e; for suite in $(BENCHMARK_CONTRACT_SUITES); do \
@@ -700,7 +706,7 @@ benchmark-contract-test:
 benchmark-regression:
 	@test -n "$(IRONRAG_BENCHMARK_BASELINE_DIR)" || (echo "IRONRAG_BENCHMARK_BASELINE_DIR is required" && exit 1)
 	@test -n "$(IRONRAG_BENCHMARK_CANDIDATE_DIR)" || (echo "IRONRAG_BENCHMARK_CANDIDATE_DIR is required" && exit 1)
-	python3 apps/api/benchmarks/grounded_query/compare_benchmarks.py \
+	$(GROUNDED_RUN) python apps/api/benchmarks/grounded_query/compare_benchmarks.py \
 		"$(IRONRAG_BENCHMARK_BASELINE_DIR)" \
 		"$(IRONRAG_BENCHMARK_CANDIDATE_DIR)" \
 		--max-latency-regression-percent "$(IRONRAG_BENCHMARK_MAX_LATENCY_REGRESSION_PERCENT)"
@@ -710,7 +716,7 @@ benchmark-visible-compare:
 	@test -n "$(IRONRAG_BENCHMARK_VISIBLE_MANIFEST)" || (echo "IRONRAG_BENCHMARK_VISIBLE_MANIFEST is required" && exit 1)
 	@test -n "$(IRONRAG_BENCHMARK_VISIBLE_RECEIPTS)" || (echo "IRONRAG_BENCHMARK_VISIBLE_RECEIPTS is required" && exit 1)
 	@test -n "$(IRONRAG_BENCHMARK_VISIBLE_OUTPUT)" || (echo "IRONRAG_BENCHMARK_VISIBLE_OUTPUT is required" && exit 1)
-	python3 apps/api/benchmarks/grounded_query/visible_surface_comparison.py \
+	$(GROUNDED_RUN) python apps/api/benchmarks/grounded_query/visible_surface_comparison.py \
 		--suite "$(IRONRAG_BENCHMARK_VISIBLE_SUITE)" \
 		--manifest "$(IRONRAG_BENCHMARK_VISIBLE_MANIFEST)" \
 		--receipts "$(IRONRAG_BENCHMARK_VISIBLE_RECEIPTS)" \

@@ -952,7 +952,7 @@ pub struct FinancialAdmission {
     pub provider_id: uuid::Uuid,
     pub scope_id: uuid::Uuid,
     pub policy_fingerprint: String,
-    pub cutoff: chrono::DateTime<chrono::Utc>,
+    pub cutoff: ironrag_contracts::Timestamp,
     pub state: FinancialAdmissionState,
     pub grant_microusd: u64,
     pub global_limit: u64,
@@ -974,7 +974,7 @@ pub struct FinancialAdmissionArchive {
     pub provider_id: uuid::Uuid,
     pub scope_id: uuid::Uuid,
     pub policy_fingerprint: String,
-    pub cutoff: chrono::DateTime<chrono::Utc>,
+    pub cutoff: ironrag_contracts::Timestamp,
     pub state: FinancialAdmissionState,
     pub grant_microusd: u64,
     pub global_limit: u64,
@@ -1135,7 +1135,7 @@ impl FinancialAdmission {
     pub(crate) fn transition(
         current: Option<Self>,
         mut desired: Self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: ironrag_contracts::Timestamp,
     ) -> Result<Self, &'static str> {
         desired.validate()?;
         if desired.immutable_fingerprint().ok().as_deref() != Some(&desired.policy_fingerprint) {
@@ -1428,7 +1428,7 @@ mod financial_admission_tests {
             provider_id: uuid::Uuid::new_v4(),
             scope_id: uuid::Uuid::new_v4(),
             policy_fingerprint: "fixture".to_owned(),
-            cutoff: chrono::Utc::now(),
+            cutoff: ironrag_contracts::Timestamp::now(),
             state: FinancialAdmissionState::Prepared,
             grant_microusd: 100,
             global_limit: 2,
@@ -1456,16 +1456,16 @@ mod financial_admission_tests {
 
     #[test]
     fn financial_successor_preserves_flat_history_and_fingerprint() {
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let mut old = policy();
-        old.cutoff = now + chrono::Duration::hours(1);
+        old.cutoff = now + time::SignedDuration::hours(1);
         old.state = FinancialAdmissionState::Closed;
         old.global_consumed = 1;
         old.models.get_mut("fixture-model").unwrap().consumed = 1;
         old.policy_fingerprint = old.immutable_fingerprint().unwrap();
         let mut desired = policy();
         desired.provider_id = old.provider_id;
-        desired.cutoff = now + chrono::Duration::hours(2);
+        desired.cutoff = now + time::SignedDuration::hours(2);
         desired.policy_fingerprint = desired.immutable_fingerprint().unwrap();
         let fingerprint = desired.policy_fingerprint.clone();
         let stored =
@@ -1480,7 +1480,7 @@ mod financial_admission_tests {
         second_closed.state = FinancialAdmissionState::Closed;
         let mut third = policy();
         third.provider_id = old.provider_id;
-        third.cutoff = now + chrono::Duration::hours(3);
+        third.cutoff = now + time::SignedDuration::hours(3);
         third.policy_fingerprint = third.immutable_fingerprint().unwrap();
         let second_successor =
             FinancialAdmission::transition(Some(second_closed.clone()), third, now).unwrap();
@@ -1505,16 +1505,16 @@ mod financial_admission_tests {
 
     #[test]
     fn financial_successor_rejects_invalid_candidates() {
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let mut old = policy();
-        old.cutoff = now + chrono::Duration::hours(1);
+        old.cutoff = now + time::SignedDuration::hours(1);
         old.state = FinancialAdmissionState::Closed;
         old.global_consumed = 1;
         old.models.get_mut("fixture-model").unwrap().consumed = 1;
         old.policy_fingerprint = old.immutable_fingerprint().unwrap();
         let mut desired = policy();
         desired.provider_id = old.provider_id;
-        desired.cutoff = now + chrono::Duration::hours(2);
+        desired.cutoff = now + time::SignedDuration::hours(2);
         desired.policy_fingerprint = desired.immutable_fingerprint().unwrap();
 
         let mut same = desired.clone();
@@ -1536,9 +1536,9 @@ mod financial_admission_tests {
 
     #[test]
     fn financial_existing_lifecycle_remains_strict() {
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let mut prepared = policy();
-        prepared.cutoff = now + chrono::Duration::hours(1);
+        prepared.cutoff = now + time::SignedDuration::hours(1);
         prepared.policy_fingerprint = prepared.immutable_fingerprint().unwrap();
         let mut active = prepared.clone();
         active.state = FinancialAdmissionState::Active;
@@ -1562,14 +1562,14 @@ mod financial_admission_tests {
         let now = predecessor.cutoff;
         let mut draft = fixed_policy();
         draft.scope_id = uuid::Uuid::from_u128(3);
-        draft.cutoff = now + chrono::Duration::hours(1);
+        draft.cutoff = now + time::SignedDuration::hours(1);
         draft.policy_fingerprint = draft.immutable_fingerprint().expect("fingerprint");
         let prepared = FinancialAdmission::transition(Some(predecessor), draft, now)
             .expect("prepare the successor");
         let mut closed = prepared.clone();
         closed.state = FinancialAdmissionState::Closed;
 
-        for clock in [now, prepared.cutoff, prepared.cutoff + chrono::Duration::seconds(1)] {
+        for clock in [now, prepared.cutoff, prepared.cutoff + time::SignedDuration::seconds(1)] {
             let mut close_request = closed.clone();
             close_request.history.clear();
             assert_eq!(
@@ -1605,7 +1605,7 @@ mod financial_admission_tests {
 
         let mut successor = fixed_policy();
         successor.scope_id = uuid::Uuid::from_u128(4);
-        successor.cutoff = closed.cutoff + chrono::Duration::hours(1);
+        successor.cutoff = closed.cutoff + time::SignedDuration::hours(1);
         successor.policy_fingerprint = successor.immutable_fingerprint().expect("fingerprint");
         let mut expected_history = closed.history.clone();
         expected_history.push(closed.clone().into());
@@ -1660,7 +1660,7 @@ mod financial_admission_tests {
         variants.push(value);
 
         let mut value = policy();
-        value.cutoff += chrono::Duration::seconds(1);
+        value.cutoff += time::SignedDuration::seconds(1);
         variants.push(value);
 
         let mut value = policy();
@@ -1786,7 +1786,7 @@ mod financial_admission_tests {
             provider_id: uuid::Uuid::from_u128(1),
             scope_id: uuid::Uuid::from_u128(2),
             policy_fingerprint: "fixture".to_owned(),
-            cutoff: chrono::DateTime::from_timestamp(0, 0).expect("epoch"),
+            cutoff: ironrag_contracts::Timestamp::UNIX_EPOCH,
             state: FinancialAdmissionState::Prepared,
             grant_microusd: 100,
             global_limit: 2,
@@ -1950,9 +1950,9 @@ mod financial_admission_tests {
 
     #[test]
     fn caller_binding_rotation_is_a_generation_cas() {
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let mut prepared = policy();
-        prepared.cutoff = now + chrono::Duration::hours(1);
+        prepared.cutoff = now + time::SignedDuration::hours(1);
         prepared.policy_fingerprint = prepared.immutable_fingerprint().expect("fingerprint");
 
         let mut rotated = prepared.clone();
@@ -1992,9 +1992,9 @@ mod financial_admission_tests {
 
     #[test]
     fn closed_grant_archives_the_binding_it_was_closed_under() {
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let mut prepared = policy();
-        prepared.cutoff = now + chrono::Duration::hours(1);
+        prepared.cutoff = now + time::SignedDuration::hours(1);
         prepared.policy_fingerprint = prepared.immutable_fingerprint().expect("fingerprint");
         let mut active = prepared.clone();
         active.state = FinancialAdmissionState::Active;
@@ -2010,7 +2010,7 @@ mod financial_admission_tests {
         let mut successor = fixed_policy();
         successor.provider_id = closed.provider_id;
         successor.scope_id = uuid::Uuid::from_u128(3);
-        successor.cutoff = now + chrono::Duration::hours(2);
+        successor.cutoff = now + time::SignedDuration::hours(2);
         successor.policy_fingerprint = successor.immutable_fingerprint().expect("fingerprint");
         let successor = FinancialAdmission::transition(Some(closed.clone()), successor, now)
             .expect("successor");
@@ -2086,10 +2086,10 @@ mod financial_admission_tests {
 
     #[test]
     fn closed_history_keeps_text_only_policy_bytes_without_media() {
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let mut old = fixed_policy();
         old.state = FinancialAdmissionState::Closed;
-        old.cutoff = now + chrono::Duration::hours(1);
+        old.cutoff = now + time::SignedDuration::hours(1);
         old.policy_fingerprint = old.immutable_fingerprint().expect("fingerprint");
         let old_fingerprint = old.policy_fingerprint.clone();
         let archived = FinancialAdmissionArchive::from(old.clone());
@@ -2100,7 +2100,7 @@ mod financial_admission_tests {
         );
         let mut desired = fixed_policy();
         desired.scope_id = uuid::Uuid::from_u128(3);
-        desired.cutoff = now + chrono::Duration::hours(2);
+        desired.cutoff = now + time::SignedDuration::hours(2);
         desired.policy_fingerprint = desired.immutable_fingerprint().expect("fingerprint");
         let stored = FinancialAdmission::transition(Some(old), desired, now).expect("successor");
         assert_eq!(stored.history, vec![archived]);

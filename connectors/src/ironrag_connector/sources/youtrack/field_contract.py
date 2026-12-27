@@ -1,7 +1,5 @@
 """Auditable disposition contract for every YouTrack REST field we request."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Literal
 

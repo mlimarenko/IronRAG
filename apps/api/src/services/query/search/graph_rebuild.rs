@@ -190,7 +190,7 @@ impl SearchService {
                             )?,
                             vector: embedding.clone(),
                             freshness_generation: entity.freshness_generation,
-                            created_at: Utc::now(),
+                            created_at: Timestamp::now(),
                         })
                     })
                     .collect::<AnyhowResult<Vec<_>>>()?;

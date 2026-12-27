@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, anyhow};
-use chrono::Utc;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -36,7 +35,9 @@ use ironrag_backend::{
 struct FixedEmbeddingProfileSource(String);
 
 fn scheduled_rebuild() -> RebuildPolicy {
-    RebuildPolicy::Scheduled { deadline: Utc::now() + chrono::Duration::seconds(30) }
+    RebuildPolicy::Scheduled {
+        deadline: ironrag_contracts::Timestamp::now() + time::SignedDuration::seconds(30),
+    }
 }
 
 async fn begin_rebuild(
@@ -103,7 +104,7 @@ async fn failed_ingest_cleanup_progresses_during_scheduled_rebuild() -> Result<(
             retryable: false,
             operational_defer: None,
             delete_vectors: true,
-            failed_at: Utc::now(),
+            failed_at: ironrag_contracts::Timestamp::now(),
         };
         let before = fixture.source_truth_version().await?;
         let outcome = assert_progress_during_rebuild(
@@ -133,7 +134,7 @@ async fn unguarded_enrichment_progresses_during_scheduled_rebuild() -> Result<()
             RebuildPolicy::Optimistic,
             ingest_repository::publish_content_ingest_base(
                 &fixture.pool,
-                &fixture.base_publication_command(Utc::now()),
+                &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
             ),
         )
         .await?;
@@ -144,7 +145,7 @@ async fn unguarded_enrichment_progresses_during_scheduled_rebuild() -> Result<()
             } => source_truth_version,
             other => anyhow::bail!("base publication failed: {other:?}"),
         };
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let command = fixture.enrichment_command(source, "processing", None, now);
         let effects = ingest_repository::ContentIngestPublicationEffects::default();
         let profile = FixedEmbeddingProfileSource(fixture.embedding_profile_key.clone());
@@ -176,7 +177,7 @@ async fn snapshot_write_during_scheduled_rebuild_does_not_hold_vector_plane() ->
     let fixture = PublicationFixture::create("accepted", false).await?;
     let result = async {
         let base = ingest_repository::publish_content_ingest_base(
-            &fixture.pool, &fixture.base_publication_command(Utc::now())).await?;
+            &fixture.pool, &fixture.base_publication_command(ironrag_contracts::Timestamp::now())).await?;
         let source = match base {
             ingest_repository::PublishContentIngestSuccessOutcome::Applied { source_truth_version, .. } => source_truth_version,
             other => anyhow::bail!("base publication failed: {other:?}"),
@@ -188,7 +189,7 @@ async fn snapshot_write_during_scheduled_rebuild_does_not_hold_vector_plane() ->
         // finished validating and publishing the graph.
         sqlx::query("update runtime_graph_snapshot set graph_status='building', projection_version=2 where library_id=$1")
             .bind(fixture.library_id).execute(guard.connection()).await?;
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let command = fixture.enrichment_command(source, "processing", None, now);
         let effects = ingest_repository::ContentIngestPublicationEffects::default();
         let profile = FixedEmbeddingProfileSource(fixture.embedding_profile_key.clone());
@@ -485,7 +486,7 @@ impl PublicationFixture {
             dimensions: 3,
             vector: vec![0.3, 0.2, 0.1],
             freshness_generation: 1,
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
             occurred_at: None,
             occurred_until: None,
         }
@@ -494,9 +495,9 @@ impl PublicationFixture {
     fn publication_command(
         &self,
         expected_source_truth_version: i64,
-        completed_at: chrono::DateTime<Utc>,
+        completed_at: ironrag_contracts::Timestamp,
         graph_state: &str,
-        graph_ready_at: Option<chrono::DateTime<Utc>>,
+        graph_ready_at: Option<ironrag_contracts::Timestamp>,
     ) -> ingest_repository::PublishContentIngestSuccess {
         ingest_repository::PublishContentIngestSuccess {
             workspace_id: self.workspace_id,
@@ -724,7 +725,7 @@ async fn seed_publication_embedding(
             dimensions: 3,
             vector: vec![0.1, 0.2, 0.3],
             freshness_generation: i64::from(revision_number),
-            created_at: Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
             occurred_at: None,
             occurred_until: None,
         })
@@ -801,8 +802,8 @@ async fn seed_publication_queue(
             queue_state: "leased".to_string(),
             priority: 10,
             dedupe_key: Some(format!("publication:{mutation_id}", mutation_id = seed.mutation_id)),
-            queued_at: Some(Utc::now()),
-            available_at: Some(Utc::now()),
+            queued_at: Some(ironrag_contracts::Timestamp::now()),
+            available_at: Some(ironrag_contracts::Timestamp::now()),
             completed_at: None,
         },
     )
@@ -821,8 +822,8 @@ fn publication_attempt(job_id: Uuid) -> ingest_repository::NewIngestAttempt {
         knowledge_generation_id: None,
         attempt_state: "leased".to_owned(),
         current_stage: Some("extract_content".to_owned()),
-        started_at: Some(Utc::now()),
-        heartbeat_at: Some(Utc::now()),
+        started_at: Some(ironrag_contracts::Timestamp::now()),
+        heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
         finished_at: None,
         failure_class: None,
         failure_code: None,
@@ -917,7 +918,7 @@ pub(super) async fn seed_published_embedding_revision(
             mutation_id: content.mutation_id,
             mutation_item_id: content.mutation_item_id,
             attempt_id,
-            completed_at: Utc::now(),
+            completed_at: ironrag_contracts::Timestamp::now(),
         },
     )
     .await?;
@@ -942,7 +943,8 @@ async fn expire_lease(pool: &PgPool, attempt_id: Uuid) -> Result<()> {
         .execute(pool)
         .await?;
     let recovery =
-        ingest_repository::recover_stale_ingest_leases(pool, chrono::Duration::minutes(1)).await?;
+        ingest_repository::recover_stale_ingest_leases(pool, time::SignedDuration::minutes(1))
+            .await?;
     anyhow::ensure!(recovery.requeued == 1);
     Ok(())
 }
@@ -1084,7 +1086,7 @@ async fn fail_active_attempt_with_content_unsupported(fixture: &PublicationFixtu
             retryable: false,
             operational_defer: None,
             delete_vectors: false,
-            failed_at: Utc::now(),
+            failed_at: ironrag_contracts::Timestamp::now(),
         },
     )
     .await?;
@@ -1137,7 +1139,7 @@ async fn unrelated_library_source_advance_preserves_revision_vector_write_and_pu
             .await?;
         assert_eq!(observed_source_version, unrelated_source_version);
 
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         let publication = ingest_repository::publish_content_ingest_success_revision_fenced(
             &fixture.pool,
             &fixture.publication_command(
@@ -1334,7 +1336,7 @@ async fn visibility_contract_bound_ready_retains_intent_and_superseded_ready_is_
         let mut fixture = PublicationFixture::create("text_readable", false).await?;
         let result: Result<()> = Box::pin(async {
             let intent = accept_publication_intent(&fixture, "bound-denial").await?;
-            let now = Utc::now();
+            let now = ironrag_contracts::Timestamp::now();
             ingest_repository::publish_content_ingest_success_revision_fenced(
                 &fixture.pool,
                 &fixture.publication_command(
@@ -1367,7 +1369,7 @@ async fn visibility_contract_bound_ready_retains_intent_and_superseded_ready_is_
                 .execute(&fixture.pool)
                 .await?;
             }
-            let now = Utc::now();
+            let now = ironrag_contracts::Timestamp::now();
             let outcome = ingest_repository::publish_content_ingest_success_revision_fenced(
                 &fixture.pool,
                 &fixture.publication_command(
@@ -1430,7 +1432,7 @@ async fn visibility_contract_foreign_ready_completes_without_exposure() -> Resul
             content_document_head_repository::get_document_head(&fixture.pool, fixture.document_id)
                 .await?
                 .context("denied head")?;
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let command = fixture.publication_command(expected, now, "ready", Some(now));
         let outcome =
             ingest_repository::publish_content_ingest_success_revision_fenced_with_effects(
@@ -1497,7 +1499,7 @@ async fn visibility_contract_intent_after_publication_lock_denies_published_revi
         });
         let pool = fixture.pool.clone();
         let worker_profile = profile.clone();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let command = fixture.publication_command(
             fixture.source_truth_version().await?,
             now,
@@ -1556,14 +1558,14 @@ async fn ready_publication_retains_intent_and_refuses_unowned_null_head_repair()
             .bind(fixture.document_id).execute(&fixture.pool).await?;
         let candidate = content_knowledge_projection_repository::is_null_head_candidate;
         assert!(!candidate(&fixture.pool, fixture.document_id).await?, "pending suppression must exclude the document");
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let outcome = ingest_repository::publish_content_ingest_success(
             &fixture.pool,
             &fixture.publication_command(fixture.source_truth_version().await?, now, "ready", Some(now)),
         ).await?;
         assert!(matches!(outcome, ingest_repository::PublishContentIngestSuccessOutcome::Applied { .. }));
         admit_bound_publication_successor(&mut fixture, intent, None, None).await?;
-        let now=Utc::now();
+        let now=ironrag_contracts::Timestamp::now();
         ingest_repository::publish_content_ingest_success(&fixture.pool,
             &fixture.publication_command(fixture.source_truth_version().await?,now,"ready",Some(now))).await?;
         let published_generation = fixture.source_truth_version().await?;
@@ -1600,7 +1602,7 @@ async fn assert_successful_publication(graph_state: &str) -> Result<()> {
     let fixture = PublicationFixture::create("text_readable", false).await?;
     let result = async {
         let source_before = fixture.source_truth_version().await?;
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         let graph_ready_at = (graph_state == "ready").then_some(completed_at);
         let outcome = ingest_repository::publish_content_ingest_success(
             &fixture.pool,
@@ -1707,8 +1709,12 @@ async fn content_publication_rejects_incomplete_structured_artifacts_atomically(
     let fixture = PublicationFixture::create("text_readable", false).await?;
     let result = async {
         let source_before = fixture.source_truth_version().await?;
-        let command =
-            fixture.publication_command(source_before, Utc::now(), "ready", Some(Utc::now()));
+        let command = fixture.publication_command(
+            source_before,
+            ironrag_contracts::Timestamp::now(),
+            "ready",
+            Some(ironrag_contracts::Timestamp::now()),
+        );
         sqlx::query(
             "update knowledge_structured_revision
              set preparation_state = 'preparing'
@@ -1766,7 +1772,7 @@ async fn web_owned_success_does_not_complete_shared_mutation_or_operation() -> R
     let fixture = PublicationFixture::create("text_readable", true).await?;
     let result = async {
         let source_before = fixture.source_truth_version().await?;
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         let outcome = ingest_repository::publish_content_ingest_success(
             &fixture.pool,
             &fixture.publication_command(source_before, completed_at, "ready", Some(completed_at)),
@@ -1812,7 +1818,7 @@ async fn assert_graph_refresh_publication(graph_state: &str) -> Result<()> {
     let fixture = PublicationFixture::create("text_readable", false).await?;
     let result = async {
         let content_source = fixture.source_truth_version().await?;
-        let content_completed_at = Utc::now();
+        let content_completed_at = ironrag_contracts::Timestamp::now();
         ingest_repository::publish_content_ingest_success(
             &fixture.pool,
             &fixture.publication_command(
@@ -1849,8 +1855,8 @@ async fn assert_graph_refresh_publication(graph_state: &str) -> Result<()> {
                 queue_state: "leased".to_string(),
                 priority: 20,
                 dedupe_key: Some(format!("graph-refresh:{}:1", fixture.revision_id)),
-                queued_at: Some(Utc::now()),
-                available_at: Some(Utc::now()),
+                queued_at: Some(ironrag_contracts::Timestamp::now()),
+                available_at: Some(ironrag_contracts::Timestamp::now()),
                 completed_at: None,
             },
         )
@@ -1865,8 +1871,8 @@ async fn assert_graph_refresh_publication(graph_state: &str) -> Result<()> {
                 knowledge_generation_id: None,
                 attempt_state: "leased".to_string(),
                 current_stage: Some("extract_graph".to_string()),
-                started_at: Some(Utc::now()),
-                heartbeat_at: Some(Utc::now()),
+                started_at: Some(ironrag_contracts::Timestamp::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
                 finished_at: None,
                 failure_class: None,
                 failure_code: None,
@@ -1896,7 +1902,7 @@ async fn assert_graph_refresh_publication(graph_state: &str) -> Result<()> {
             )
             .await?;
         let source_before_graph = fixture.source_truth_version().await?;
-        let graph_completed_at = Utc::now();
+        let graph_completed_at = ironrag_contracts::Timestamp::now();
         let graph_outcome = ingest_repository::publish_graph_refresh_success(
             &fixture.pool,
             &ingest_repository::PublishGraphRefreshSuccess {
@@ -1966,8 +1972,8 @@ async fn assert_graph_refresh_publication(graph_state: &str) -> Result<()> {
                 queue_state: "leased".to_string(),
                 priority: 20,
                 dedupe_key: Some(format!("graph-refresh:{}:2", fixture.revision_id)),
-                queued_at: Some(Utc::now()),
-                available_at: Some(Utc::now()),
+                queued_at: Some(ironrag_contracts::Timestamp::now()),
+                available_at: Some(ironrag_contracts::Timestamp::now()),
                 completed_at: None,
             },
         )
@@ -1982,8 +1988,8 @@ async fn assert_graph_refresh_publication(graph_state: &str) -> Result<()> {
                 knowledge_generation_id: None,
                 attempt_state: "leased".to_string(),
                 current_stage: Some("extract_graph".to_string()),
-                started_at: Some(Utc::now()),
-                heartbeat_at: Some(Utc::now()),
+                started_at: Some(ironrag_contracts::Timestamp::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
                 finished_at: None,
                 failure_class: None,
                 failure_code: None,
@@ -2020,8 +2026,8 @@ async fn assert_graph_refresh_publication(graph_state: &str) -> Result<()> {
                 revision_id: fixture.revision_id,
                 attempt_id: stale_attempt.id,
                 graph_state: "ready".to_string(),
-                graph_ready_at: Some(Utc::now()),
-                completed_at: Utc::now(),
+                graph_ready_at: Some(ironrag_contracts::Timestamp::now()),
+                completed_at: ironrag_contracts::Timestamp::now(),
             },
         )
         .await?;
@@ -2073,7 +2079,7 @@ async fn failure_publication_retries_then_terminally_fails_without_inventing_tex
                 retryable: true,
                 operational_defer: None,
                 delete_vectors: true,
-                failed_at: Utc::now(),
+                failed_at: ironrag_contracts::Timestamp::now(),
             },
         )
         .await?;
@@ -2091,7 +2097,7 @@ async fn failure_publication_retries_then_terminally_fails_without_inventing_tex
         };
         assert!(source_after_retry > source_before);
         let readiness =
-            sqlx::query_as::<_, (String, Option<chrono::DateTime<Utc>>, String, String)>(
+            sqlx::query_as::<_, (String, Option<ironrag_contracts::Timestamp>, String, String)>(
                 "select text_state, text_readable_at, vector_state, graph_state
              from knowledge_revision
              where revision_id = $1",
@@ -2158,8 +2164,8 @@ async fn failure_publication_retries_then_terminally_fails_without_inventing_tex
                 knowledge_generation_id: None,
                 attempt_state: "leased".to_string(),
                 current_stage: Some("prepare_structure".to_string()),
-                started_at: Some(Utc::now()),
-                heartbeat_at: Some(Utc::now()),
+                started_at: Some(ironrag_contracts::Timestamp::now()),
+                heartbeat_at: Some(ironrag_contracts::Timestamp::now()),
                 finished_at: None,
                 failure_class: None,
                 failure_code: None,
@@ -2187,7 +2193,7 @@ async fn failure_publication_retries_then_terminally_fails_without_inventing_tex
                 retryable: true,
                 operational_defer: None,
                 delete_vectors: false,
-                failed_at: Utc::now(),
+                failed_at: ironrag_contracts::Timestamp::now(),
             },
         )
         .await?;
@@ -2284,8 +2290,8 @@ async fn reconcile_terminal_failed_preparations_leaves_live_and_readable_revisio
                 queue_state: "queued".to_string(),
                 priority: 10,
                 dedupe_key: None,
-                queued_at: Some(Utc::now()),
-                available_at: Some(Utc::now()),
+                queued_at: Some(ironrag_contracts::Timestamp::now()),
+                available_at: Some(ironrag_contracts::Timestamp::now()),
                 completed_at: None,
             },
         ).await?;
@@ -2377,9 +2383,9 @@ async fn reconcile_terminal_failed_preparations_drains_bounded_existing_backlog(
                     queue_state: "failed".to_string(),
                     priority: 10,
                     dedupe_key: None,
-                    queued_at: Some(Utc::now()),
-                    available_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
+                    queued_at: Some(ironrag_contracts::Timestamp::now()),
+                    available_at: Some(ironrag_contracts::Timestamp::now()),
+                    completed_at: Some(ironrag_contracts::Timestamp::now()),
                 },
             )
             .await?;
@@ -2433,7 +2439,7 @@ async fn content_rejection_publishes_content_unsupported_and_out_of_scope_stays_
                 subject_kind: "library",
                 subject_id: Some(fixture.library_id),
                 parent_async_operation_id: None,
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_code: Some("library_deleting"),
             },
         )
@@ -2464,7 +2470,7 @@ async fn settling_a_failed_operation_ready_clears_its_failure_disposition() -> R
             fixture.async_operation_id,
             &ops_repository::UpdateOpsAsyncOperation {
                 status: "ready",
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_code: None,
             },
         )
@@ -2513,7 +2519,7 @@ pub(super) struct SuccessorRevisionSeed {
 impl SuccessorRevisionSeed {
     pub(super) fn base_publication_command(
         &self,
-        completed_at: chrono::DateTime<Utc>,
+        completed_at: ironrag_contracts::Timestamp,
     ) -> ingest_repository::PublishContentIngestBase {
         ingest_repository::PublishContentIngestBase {
             workspace_id: self.workspace_id,
@@ -2773,7 +2779,7 @@ impl PublicationFixture {
 
     fn base_publication_command(
         &self,
-        completed_at: chrono::DateTime<Utc>,
+        completed_at: ironrag_contracts::Timestamp,
     ) -> ingest_repository::PublishContentIngestBase {
         ingest_repository::PublishContentIngestBase {
             workspace_id: self.workspace_id,
@@ -2791,8 +2797,8 @@ impl PublicationFixture {
         &self,
         expected_source_truth_version: i64,
         graph_state: &str,
-        graph_ready_at: Option<chrono::DateTime<Utc>>,
-        completed_at: chrono::DateTime<Utc>,
+        graph_ready_at: Option<ironrag_contracts::Timestamp>,
+        completed_at: ironrag_contracts::Timestamp,
     ) -> ingest_repository::FinalizeContentIngestEnrichment {
         ingest_repository::FinalizeContentIngestEnrichment {
             workspace_id: self.workspace_id,
@@ -2818,7 +2824,7 @@ async fn publish_base_and_finalize_enrichment(
 ) -> Result<ingest_repository::PublishContentIngestSuccessOutcome> {
     let base = ingest_repository::publish_content_ingest_base(
         &fixture.pool,
-        &fixture.base_publication_command(Utc::now()),
+        &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
     )
     .await?;
     let base_source_truth_version = match base {
@@ -2828,7 +2834,7 @@ async fn publish_base_and_finalize_enrichment(
         } => source_truth_version,
         other => return Err(anyhow!("base publication was not applied: {other:?}")),
     };
-    let completed_at = Utc::now();
+    let completed_at = ironrag_contracts::Timestamp::now();
     ingest_repository::finalize_content_ingest_enrichment(
         &fixture.pool,
         &fixture.enrichment_command(
@@ -2854,7 +2860,7 @@ async fn base_publication_publishes_text_before_enrichment_on_one_head() -> Resu
             scheduled_rebuild(),
             ingest_repository::publish_content_ingest_base(
                 &fixture.pool,
-                &fixture.base_publication_command(Utc::now()),
+                &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
             ),
         )
         .await?;
@@ -2915,7 +2921,7 @@ async fn base_publication_publishes_text_before_enrichment_on_one_head() -> Resu
         assert_eq!(revision_ready_outbox_count(&fixture.pool, fixture.revision_id).await?, 1);
 
         // Enrichment lands on the same revision and the same head.
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         let enrich = ingest_repository::finalize_content_ingest_enrichment(
             &fixture.pool,
             &fixture.enrichment_command(
@@ -2979,14 +2985,14 @@ async fn restart_resume_reuses_the_published_head_and_readable_timestamp() -> Re
     let result = async {
         let first = ingest_repository::publish_content_ingest_base(
             &fixture.pool,
-            &fixture.base_publication_command(Utc::now()),
+            &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
         )
         .await?;
         assert!(matches!(
             first,
             ingest_repository::PublishContentIngestSuccessOutcome::Applied { .. }
         ));
-        let first_readable_at = sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
+        let first_readable_at = sqlx::query_scalar::<_, ironrag_contracts::Timestamp>(
             "select text_readable_at from knowledge_revision where revision_id = $1",
         )
         .bind(fixture.revision_id)
@@ -2996,14 +3002,14 @@ async fn restart_resume_reuses_the_published_head_and_readable_timestamp() -> Re
         // Repeating publication within this lease must preserve the first receipt.
         let resumed = ingest_repository::publish_content_ingest_base(
             &fixture.pool,
-            &fixture.base_publication_command(Utc::now()),
+            &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
         )
         .await?;
         assert!(matches!(
             resumed,
             ingest_repository::PublishContentIngestSuccessOutcome::Applied { .. }
         ));
-        let resumed_readable_at = sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
+        let resumed_readable_at = sqlx::query_scalar::<_, ironrag_contracts::Timestamp>(
             "select text_readable_at from knowledge_revision where revision_id = $1",
         )
         .bind(fixture.revision_id)
@@ -3022,7 +3028,7 @@ async fn restart_resume_reuses_the_published_head_and_readable_timestamp() -> Re
         // than a second publication.
         let stale = ingest_repository::publish_content_ingest_base(
             &fixture.pool,
-            &fixture.base_publication_command(Utc::now()),
+            &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
         )
         .await?;
         assert!(matches!(
@@ -3123,7 +3129,7 @@ async fn expired_enrichment_keeps_the_bound_publication_and_only_one_live_lease(
         let pool = &fixture.pool;
         ingest_repository::publish_content_ingest_base(
             pool,
-            &fixture.base_publication_command(Utc::now()),
+            &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
         )
         .await?;
         let version = fixture.source_truth_version().await?;
@@ -3149,8 +3155,12 @@ async fn expired_enrichment_keeps_the_bound_publication_and_only_one_live_lease(
             previous = attempt.id;
         }
         let finalize = async |attempt_id| {
-            let mut command =
-                fixture.enrichment_command(version, "ready", Some(Utc::now()), Utc::now());
+            let mut command = fixture.enrichment_command(
+                version,
+                "ready",
+                Some(ironrag_contracts::Timestamp::now()),
+                ironrag_contracts::Timestamp::now(),
+            );
             command.attempt_id = attempt_id;
             ingest_repository::finalize_content_ingest_enrichment(
                 pool,
@@ -3198,7 +3208,7 @@ async fn enrichment_send_rechecks_the_published_owner_after_leasing() -> Result<
             let catalog = create_synthetic_disjoint_pricing_catalog(pool).await?;
             ingest_repository::publish_content_ingest_base(
                 pool,
-                &fixture.base_publication_command(Utc::now()),
+                &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
             )
             .await?;
             let caller = DispatchCaller::Unattributed;
@@ -3234,7 +3244,7 @@ async fn enrichment_send_rechecks_the_published_owner_after_leasing() -> Result<
                     let newer = fixture.seed_successor().await?;
                     ingest_repository::publish_content_ingest_base(
                         pool,
-                        &newer.base_publication_command(Utc::now()),
+                        &newer.base_publication_command(ironrag_contracts::Timestamp::now()),
                     )
                     .await?;
                 }
@@ -3364,7 +3374,7 @@ async fn classifier_handoff(boundary: HideAt) -> Result<()> {
         let pool = &fixture.pool;
         let caller = DispatchCaller::mutation_origin(fixture.mutation_id, Some(token.principal_id));
         ingest_repository::publish_content_ingest_base(
-            pool, &fixture.base_publication_command(Utc::now()),
+            pool, &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
         ).await?;
         let lease = fixture.expire_and_claim(fixture.attempt_id).await?;
         let ingest_repository::QueueLeaseOutcome::Leased(attempt) = fixture.lease_retry(&lease).await? else {
@@ -3507,7 +3517,7 @@ async fn enrichment_retry_refuses_changed_or_terminal_work() -> Result<()> {
         let fixture = PublicationFixture::create("accepted", false).await?;
         let result = async {
             let pool = &fixture.pool;
-            ingest_repository::publish_content_ingest_base(pool, &fixture.base_publication_command(Utc::now())).await?;
+            ingest_repository::publish_content_ingest_base(pool, &fixture.base_publication_command(ironrag_contracts::Timestamp::now())).await?;
             let mut token = fixture.expire_and_claim(fixture.attempt_id).await?;
             match change {
                 Canceled => {
@@ -3536,7 +3546,7 @@ async fn enrichment_retry_refuses_changed_or_terminal_work() -> Result<()> {
                 }
                 Superseded => {
                     let newer = fixture.seed_successor().await?;
-                    ingest_repository::publish_content_ingest_base(pool, &newer.base_publication_command(Utc::now())).await?;
+                    ingest_repository::publish_content_ingest_base(pool, &newer.base_publication_command(ironrag_contracts::Timestamp::now())).await?;
                 }
                 ForeignPublisher => {
                     let other = fixture.seed_successor().await?;
@@ -3575,7 +3585,7 @@ async fn enrichment_failure_after_base_keeps_text_readable_and_records_failed_ch
         let result = async {
             ingest_repository::publish_content_ingest_base(
                 &fixture.pool,
-                &fixture.base_publication_command(Utc::now()),
+                &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
             )
             .await?;
             let outcome = ingest_repository::fail_content_ingest_attempt(
@@ -3596,7 +3606,7 @@ async fn enrichment_failure_after_base_keeps_text_readable_and_records_failed_ch
                     retryable,
                     operational_defer: None,
                     delete_vectors: false,
-                    failed_at: Utc::now(),
+                    failed_at: ironrag_contracts::Timestamp::now(),
                 },
             )
             .await?;
@@ -3657,8 +3667,8 @@ async fn enrichment_failure_after_base_keeps_text_readable_and_records_failed_ch
                 ingest_repository::retry_or_requeue_ingest_job(
                     &fixture.pool,
                     fixture.job_id,
-                    chrono::Duration::minutes(1),
-                    Utc::now(),
+                    time::SignedDuration::minutes(1),
+                    ironrag_contracts::Timestamp::now(),
                 )
                 .await?
                 .context("retry not scheduled")?;
@@ -3686,7 +3696,7 @@ async fn cancellation_after_base_leaves_published_text_and_pending_channels() ->
     let result = async {
         ingest_repository::publish_content_ingest_base(
             &fixture.pool,
-            &fixture.base_publication_command(Utc::now()),
+            &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
         )
         .await?;
         // A cancel stops enrichment without running failure reconciliation, so the
@@ -3727,7 +3737,7 @@ async fn ordinary_update_publishes_the_new_revision_as_current() -> Result<()> {
 
         let base = ingest_repository::publish_content_ingest_base(
             &fixture.pool,
-            &successor.base_publication_command(Utc::now()),
+            &successor.base_publication_command(ironrag_contracts::Timestamp::now()),
         )
         .await?;
         let base_source_truth_version = match base {
@@ -3769,7 +3779,7 @@ async fn ordinary_update_publishes_the_new_revision_as_current() -> Result<()> {
             "leased",
             "the update publishes its head before its own enrichment completes",
         );
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         ingest_repository::finalize_content_ingest_enrichment(
             &fixture.pool,
             &ingest_repository::FinalizeContentIngestEnrichment {
@@ -3824,7 +3834,7 @@ async fn enrichment_of_a_superseded_revision_never_rewrites_the_head() -> Result
         // The first revision is published but not enriched yet.
         let first_base = ingest_repository::publish_content_ingest_base(
             &fixture.pool,
-            &fixture.base_publication_command(Utc::now()),
+            &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
         )
         .await?;
         let first_source_truth_version = match first_base {
@@ -3839,10 +3849,10 @@ async fn enrichment_of_a_superseded_revision_never_rewrites_the_head() -> Result
         let successor = fixture.seed_successor().await?;
         ingest_repository::publish_content_ingest_base(
             &fixture.pool,
-            &successor.base_publication_command(Utc::now()),
+            &successor.base_publication_command(ironrag_contracts::Timestamp::now()),
         )
         .await?;
-        let completed_at = Utc::now();
+        let completed_at = ironrag_contracts::Timestamp::now();
         let superseded = ingest_repository::finalize_content_ingest_enrichment(
             &fixture.pool,
             &fixture.enrichment_command(
@@ -3903,7 +3913,7 @@ async fn withheld_base_publication_completes_without_exposing_the_revision() -> 
                 .context("pre-publication head missing")?;
         let base = ingest_repository::publish_content_ingest_base(
             &fixture.pool,
-            &fixture.base_publication_command(Utc::now()),
+            &fixture.base_publication_command(ironrag_contracts::Timestamp::now()),
         )
         .await?;
         match base {

@@ -93,7 +93,7 @@ async fn fail_mutation_item_and_aggregate(
 async fn requeue_failed_job(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     job_id: Uuid,
-    available_at: chrono::DateTime<chrono::Utc>,
+    available_at: ironrag_contracts::Timestamp,
 ) -> anyhow::Result<()> {
     let job_update = sqlx::query(
         "update ingest_job
@@ -459,8 +459,8 @@ async fn terminalize_failed_content_attempt(
     .context("close failed content-ingest runtime rows")?;
 
     if plan.retry_scheduled {
-        let available_at = input.failed_at
-            + retry_backoff_with_deferral(attempt.attempt_number, input.operational_defer);
+        let available_at =
+            retry_available_at(input.failed_at, attempt.attempt_number, input.operational_defer);
         requeue_failed_job(transaction, job.id, available_at).await?;
     } else {
         terminally_fail_job(transaction, job.id, input).await?;
@@ -560,7 +560,7 @@ mod failed_attempt_plan_tests {
     use super::*;
     use crate::domains::ingest::MAX_INGEST_ATTEMPTS;
 
-    fn input(retryable: bool, defer: Option<chrono::Duration>) -> FailContentIngestAttempt {
+    fn input(retryable: bool, defer: Option<time::SignedDuration>) -> FailContentIngestAttempt {
         FailContentIngestAttempt {
             workspace_id: Uuid::from_u128(1),
             library_id: Uuid::from_u128(2),
@@ -577,7 +577,7 @@ mod failed_attempt_plan_tests {
             retryable,
             operational_defer: defer,
             delete_vectors: false,
-            failed_at: chrono::Utc::now(),
+            failed_at: ironrag_contracts::Timestamp::now(),
         }
     }
 
@@ -614,7 +614,7 @@ mod failed_attempt_plan_tests {
     #[test]
     fn operational_defer_requeues_even_after_budget_exhaustion() {
         let plan = plan_failed_attempt(
-            &input(true, Some(chrono::Duration::seconds(30))),
+            &input(true, Some(time::SignedDuration::seconds(30))),
             &attempt(MAX_INGEST_ATTEMPTS, None),
             false,
         );

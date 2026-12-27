@@ -835,12 +835,12 @@ if ! grep -F -q "pipingspace/ironrag-frontend:${APP_IMAGE_TAG}" "${BUNDLED_RENDE
 fi
 
 for rendered in "${BUNDLED_RENDER}" "${FILESYSTEM_RENDER}"; do
-  if ! grep -F -q 'image: "pgvector/pgvector:0.8.7-pg19-bookworm"' "${rendered}"; then
-    echo "rendered Helm chart ${rendered} is missing bundled PostgreSQL 19 with pgvector 0.8.7" >&2
+  if ! grep -F -q 'image: "pgvector/pgvector:1.0.0-pg19-bookworm"' "${rendered}"; then
+    echo "rendered Helm chart ${rendered} is missing bundled PostgreSQL 19 with pgvector 1.0.0" >&2
     exit 1
   fi
-  if ! grep -F -q 'image: "redis:8.10.1"' "${rendered}"; then
-    echo "rendered Helm chart ${rendered} is missing bundled redis image redis:8.10.1" >&2
+  if ! grep -F -q 'image: "redis:8.12.2"' "${rendered}"; then
+    echo "rendered Helm chart ${rendered} is missing bundled redis image redis:8.12.2" >&2
     exit 1
   fi
 done

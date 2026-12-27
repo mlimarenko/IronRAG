@@ -493,7 +493,7 @@ pub(crate) async fn get_communities(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
     use serde_json::json;
 
     use super::*;
@@ -510,8 +510,8 @@ mod tests {
             metadata_json: json!({}),
             support_count,
             projection_version: 7,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 
@@ -533,8 +533,8 @@ mod tests {
             support_count,
             metadata_json: json!({}),
             projection_version: 7,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 
@@ -652,7 +652,7 @@ mod tests {
 
 #[cfg(test)]
 mod readable_graph_tests {
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
 
     use super::*;
 
@@ -673,8 +673,8 @@ mod readable_graph_tests {
             provenance_coverage_percent: None,
             last_built_at: None,
             last_error_message: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 

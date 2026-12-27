@@ -44,7 +44,7 @@ pub struct NewGrant<'a> {
     pub resource_id: Uuid,
     pub permission_kind: &'a str,
     pub granted_by_principal_id: Option<Uuid>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 }
 
 pub async fn create_grant<'e>(

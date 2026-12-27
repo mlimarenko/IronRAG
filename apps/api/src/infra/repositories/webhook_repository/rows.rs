@@ -35,8 +35,8 @@ pub struct WebhookSubscriptionRow {
     pub custom_headers_json: serde_json::Value,
     pub active: bool,
     pub created_by_principal_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Secret-free projection used by every subscription-management API.
@@ -53,9 +53,9 @@ pub struct WebhookSubscriptionViewRow {
     pub target_url: String,
     pub event_types: Vec<String>,
     pub active: bool,
-    pub delete_requested_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub delete_requested_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 impl std::fmt::Debug for WebhookSubscriptionViewRow {
@@ -81,7 +81,7 @@ pub struct WebhookSubscriptionViewPage {
     pub rows: Vec<WebhookSubscriptionViewRow>,
     /// `(created_at, id)` of the last returned row, present only when more
     /// rows exist beyond this page.
-    pub next_cursor: Option<(DateTime<Utc>, Uuid)>,
+    pub next_cursor: Option<(Timestamp, Uuid)>,
 }
 
 impl Drop for WebhookSubscriptionRow {
@@ -118,7 +118,7 @@ pub struct WebhookDeliveryAttemptRow {
     pub library_id: Option<Uuid>,
     pub event_type: String,
     pub event_id: String,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     pub payload_json: serde_json::Value,
     pub target_url: String,
     pub attempt_number: i32,
@@ -129,10 +129,10 @@ pub struct WebhookDeliveryAttemptRow {
     pub error_message: Option<String>,
     pub job_id: Option<Uuid>,
     pub delivery_lease_token: Option<Uuid>,
-    pub next_attempt_at: Option<DateTime<Utc>>,
-    pub delivered_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub next_attempt_at: Option<Timestamp>,
+    pub delivered_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Data-minimized delivery-attempt projection for the management API. The
@@ -149,9 +149,9 @@ pub struct WebhookDeliveryAttemptViewRow {
     pub delivery_state: String,
     pub response_status: Option<i32>,
     pub error_message: Option<String>,
-    pub delivered_at: Option<DateTime<Utc>>,
-    pub next_attempt_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    pub delivered_at: Option<Timestamp>,
+    pub next_attempt_at: Option<Timestamp>,
+    pub created_at: Timestamp,
 }
 
 impl std::fmt::Debug for WebhookDeliveryAttemptViewRow {
@@ -179,7 +179,7 @@ pub struct WebhookDeliveryAttemptViewPage {
     pub rows: Vec<WebhookDeliveryAttemptViewRow>,
     /// `(created_at, id)` of the last returned row, present only when more
     /// rows exist beyond this page.
-    pub next_cursor: Option<(DateTime<Utc>, Uuid)>,
+    pub next_cursor: Option<(Timestamp, Uuid)>,
 }
 
 impl std::fmt::Debug for WebhookDeliveryAttemptRow {
@@ -295,7 +295,7 @@ pub struct NewWebhookDeliveryAttempt {
     pub library_id: Uuid,
     pub event_type: String,
     pub event_id: String,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     pub payload_json: serde_json::Value,
     pub target_url: String,
 }
@@ -326,7 +326,7 @@ pub struct WebhookDeliveryCompletion<'a> {
     pub response_status: Option<i32>,
     pub error_code: Option<&'a str>,
     pub error_summary: Option<&'a str>,
-    pub next_attempt_at: Option<DateTime<Utc>>,
+    pub next_attempt_at: Option<Timestamp>,
 }
 
 /// Queue ownership that must be terminalized in the same transaction as a
@@ -396,7 +396,7 @@ pub enum WebhookDeliveryClaimOutcome {
     /// must be deferred until `retry_at`, never finalized as succeeded.
     InFlight {
         attempt_id: Uuid,
-        retry_at: DateTime<Utc>,
+        retry_at: Timestamp,
     },
     /// The delivery is already terminal, so replaying the queue job requires
     /// no second HTTP request.

@@ -210,12 +210,15 @@ The HTTP client uses `REQUEST_TIMEOUT_SECONDS` except for revision admission
 rate limit but gets only one attempt.
 
 Connection failures before sending (`ConnectError`, `ConnectTimeout`) and
-HTTP 429 share `IRONRAG_RETRY_MAX` retries. Backoff starts at
+HTTP 429 share `IRONRAG_RETRY_MAX` retries. Document creation, revision submission
+and visibility intents also use this budget for `503 database_contention` with
+a matching body status. They resend the same payload and keys after a randomized
+delay between half and all of the current backoff. Backoff starts at
 `IRONRAG_RETRY_BACKOFF_SECONDS` and doubles per attempt. A 429 can specify
 `Retry-After` instead. `IRONRAG_RETRY_MAX_SLEEP_SECONDS` caps either delay.
 Only 429 pauses other requests from the same client, even on the last attempt.
 
-The client rejects redirects and does not retry 5xx responses or read, write
+The client rejects redirects and does not retry other 5xx responses or read, write
 and protocol failures. An interrupted write may have reached IronRAG. The
 connector reports the error and checks the remote state on the next sweep
 before advancing the cursor.

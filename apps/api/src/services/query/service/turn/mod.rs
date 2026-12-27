@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::Context;
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use tokio::sync::mpsc::Sender;
 use tracing::warn;
 use uuid::Uuid;

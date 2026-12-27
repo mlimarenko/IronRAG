@@ -39,7 +39,9 @@ export function isTelemetryAllowed(): boolean {
   return deploymentEnabled === true
 }
 
-export function subscribeTelemetryConsent(listener: (consent: TelemetryConsent) => void): () => void {
+export function subscribeTelemetryConsent(
+  listener: (consent: TelemetryConsent) => void,
+): () => void {
   const handler = (event: Event) => {
     listener((event as CustomEvent<TelemetryConsent>).detail)
   }

@@ -119,8 +119,8 @@ pub struct AiAccountSummary {
     pub base_url: Option<String>,
     pub credential_state: String,
     pub has_api_key: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: ironrag_contracts::Timestamp,
+    pub updated_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone)]
@@ -166,7 +166,7 @@ pub struct UpdateAiAccountCommand {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub credential_state: String,
-    pub expected_updated_at: chrono::DateTime<chrono::Utc>,
+    pub expected_updated_at: ironrag_contracts::Timestamp,
 }
 
 impl Drop for UpdateAiAccountCommand {

@@ -37,7 +37,7 @@ pub(super) async fn run_grounded_retrieve_stage(
         );
         return Err(failure);
     }
-    let retrieve_started = Utc::now();
+    let retrieve_started = Timestamp::now();
     let result = Box::pin(prepare_answer_query(PrepareAnswerQueryRequest {
         state: input.state,
         library_id: input.library.id,
@@ -146,7 +146,7 @@ async fn run_grounded_assemble_stage(
         );
         return Err(failure);
     }
-    let started = Utc::now();
+    let started = Timestamp::now();
     let result = assemble_context_bundle(AssembleContextBundleRequest {
         state: input.state,
         conversation: input.conversation,
@@ -227,7 +227,7 @@ async fn run_grounded_generate_stage(
         );
         return Err(failure);
     }
-    let started = Utc::now();
+    let started = Timestamp::now();
     let (history_text, history_messages) = grounded_answer_history(input, &prepared.query_ir);
     let result = Box::pin(generate_answer_query(
         AnswerQueryRequest {
@@ -308,7 +308,7 @@ pub(super) async fn run_grounded_persist_stage(
         );
         return make_query_terminal_failure_outcome(failure);
     }
-    let started = Utc::now();
+    let started = Timestamp::now();
     let persist_result = persist_grounded_answer_rows(input, &answer).await;
     match persist_result {
         Ok(()) => {

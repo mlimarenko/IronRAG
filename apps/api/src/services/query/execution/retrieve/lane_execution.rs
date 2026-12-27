@@ -2,10 +2,10 @@ use anyhow::Context;
 use tracing::Instrument as _;
 
 use super::{
-    AppState, BTreeSet, ChunkRetrievalLaneOutcome, CompanionRetrievalPlan, DateTime,
+    AppState, BTreeSet, ChunkRetrievalLaneOutcome, CompanionRetrievalPlan,
     FOCUS_BROADEN_MIN_CHUNKS, HashMap, KnowledgeDocumentRow, LaneResolution, QueryIR, QueryScope,
-    RetrievalLane, RuntimeMatchedChunk, RuntimeQueryPlan, RuntimeVectorSearchContext, Utc, Uuid,
-    repositories, resolve_lane_result, resolve_scoped_target_document_ids,
+    RetrievalLane, RuntimeMatchedChunk, RuntimeQueryPlan, RuntimeVectorSearchContext, Timestamp,
+    Uuid, repositories, resolve_lane_result, resolve_scoped_target_document_ids,
     resolve_text_search_config, retrieve_document_chunks_with_targets,
 };
 
@@ -102,8 +102,8 @@ pub(super) struct InitialCompanionRequest<'a> {
     pub(super) document_index: &'a HashMap<Uuid, KnowledgeDocumentRow>,
     pub(super) query_ir: Option<&'a QueryIR>,
     pub(super) query_ir_focus_queries: &'a [String],
-    pub(super) temporal_start: Option<DateTime<Utc>>,
-    pub(super) temporal_end: Option<DateTime<Utc>>,
+    pub(super) temporal_start: Option<Timestamp>,
+    pub(super) temporal_end: Option<Timestamp>,
     pub(super) primary_evidence_available: bool,
 }
 
@@ -136,8 +136,8 @@ pub(super) struct PostMergeCompanionRequest<'a> {
     pub(super) document_index: &'a HashMap<Uuid, KnowledgeDocumentRow>,
     pub(super) plan_keywords: &'a [String],
     pub(super) query_ir: Option<&'a QueryIR>,
-    pub(super) temporal_start: Option<DateTime<Utc>>,
-    pub(super) temporal_end: Option<DateTime<Utc>>,
+    pub(super) temporal_start: Option<Timestamp>,
+    pub(super) temporal_end: Option<Timestamp>,
     pub(super) limit: usize,
     pub(super) primary_evidence_available: bool,
 }
@@ -148,8 +148,8 @@ pub(super) struct FinalChunkShapingRequest<'a> {
     pub(super) document_index: &'a HashMap<Uuid, KnowledgeDocumentRow>,
     pub(super) plan_keywords: &'a [String],
     pub(super) query_ir: Option<&'a QueryIR>,
-    pub(super) temporal_start: Option<DateTime<Utc>>,
-    pub(super) temporal_end: Option<DateTime<Utc>>,
+    pub(super) temporal_start: Option<Timestamp>,
+    pub(super) temporal_end: Option<Timestamp>,
     pub(super) limit: usize,
     pub(super) initial_table_row_count: Option<usize>,
     pub(super) targeted_table_aggregation: bool,
@@ -164,8 +164,8 @@ pub(super) struct RetrievalLaneContext<'a> {
     pub(super) question: &'a str,
     pub(super) document_index: &'a HashMap<Uuid, KnowledgeDocumentRow>,
     pub(super) plan_keywords: &'a [String],
-    pub(super) temporal_start: Option<DateTime<Utc>>,
-    pub(super) temporal_end: Option<DateTime<Utc>>,
+    pub(super) temporal_start: Option<Timestamp>,
+    pub(super) temporal_end: Option<Timestamp>,
 }
 
 /// Inputs of one plain document-chunk retrieval pass: the query turn, its plan

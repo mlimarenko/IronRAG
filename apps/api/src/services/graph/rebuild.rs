@@ -6,7 +6,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context;
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -149,9 +149,12 @@ async fn rebuild_library_graph_in_transaction(
     let started = std::time::Instant::now();
     tracing::info!(%library_id, phase = "planning", "runtime graph rebuild phase");
     let scheduled_source_truth = if scheduled {
-        repositories::catalog_repository::find_library_source_truth_version(&mut *connection, library_id)
-            .await
-            .context("failed to read library source_truth_version while planning rebuild")?
+        repositories::catalog_repository::find_library_source_truth_version(
+            &mut *connection,
+            library_id,
+        )
+        .await
+        .context("failed to read library source_truth_version while planning rebuild")?
     } else {
         None
     };
@@ -347,12 +350,8 @@ async fn merge_rebuild_extraction_cursor_with_connection(
     extractions: &mut repositories::RuntimeGraphRebuildExtractionCursor,
     mut batch: Vec<repositories::RuntimeGraphRebuildExtractionRow>,
 ) -> Result<(), GraphServiceError> {
-    let RebuildExtractionCursorContext {
-        scope,
-        ready_documents,
-        scheduled_source_truth,
-        started,
-    } = *context;
+    let RebuildExtractionCursorContext { scope, ready_documents, scheduled_source_truth, started } =
+        *context;
     let mut staging = RebuildGraphStaging::new(scope.library_id, scope.projection_version);
     let mut batches = 0usize;
     let mut records = 0usize;
@@ -454,12 +453,8 @@ async fn merge_rebuild_extraction_cursor_with_connection(
             .context("failed to fetch runtime graph rebuild extraction")?;
     }
     if let Some(expected) = scheduled_source_truth {
-        ensure_scheduled_source_unchanged(
-            &state.persistence.postgres,
-            scope.library_id,
-            expected,
-        )
-        .await?;
+        ensure_scheduled_source_unchanged(&state.persistence.postgres, scope.library_id, expected)
+            .await?;
     }
     staging.flush_to_connection(connection).await?;
     tracing::info!(library_id = %scope.library_id, batches, records, elapsed_seconds = started.elapsed().as_secs(), "runtime graph rebuild merge complete");
@@ -1250,7 +1245,7 @@ fn synthesize_chunk_row(
     chunk_row: &content_chunk_repository::ContentChunkRow,
     document_id: Uuid,
     library_id: Uuid,
-    created_at: chrono::DateTime<Utc>,
+    created_at: Timestamp,
 ) -> ChunkRow {
     ChunkRow {
         id: chunk_row.id,

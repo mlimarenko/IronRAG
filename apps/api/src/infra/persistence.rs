@@ -487,7 +487,44 @@ pub async fn run_postgres_migrations(postgres: &PgPool) -> anyhow::Result<()> {
     // and applies only pending migrations (including `-- no-transaction` ones).
     POSTGRES_MIGRATOR.run(postgres).await?;
     validate_postgres_migration_state(postgres).await?;
+    diagnose_vector_extension(postgres).await;
     Ok(())
+}
+
+async fn diagnose_vector_extension(postgres: &PgPool) {
+    let query = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+        "select e.extversion, a.default_version,
+                case when e.extversion <> a.default_version then
+                    (select path from pg_extension_update_paths('vector')
+                     where source = e.extversion and target = a.default_version)
+                end
+         from (select 1) as singleton
+         left join pg_extension e on e.extname = 'vector'
+         left join pg_available_extensions a on a.name = 'vector'",
+    )
+    .fetch_one(postgres);
+
+    let result = tokio::time::timeout(Duration::from_secs(5), query).await;
+    match result {
+        Ok(Ok((installed, available, path))) => {
+            log_vector_versions(installed.as_deref(), available.as_deref(), path.as_deref());
+        }
+        Ok(Err(error)) => tracing::warn!(%error, "could not inspect pgvector extension versions"),
+        Err(_) => tracing::warn!("timed out inspecting pgvector extension versions"),
+    }
+}
+
+fn log_vector_versions(installed: Option<&str>, available: Option<&str>, path: Option<&str>) {
+    if installed.is_some() && installed == available {
+        tracing::info!(version = installed, "pgvector extension is at the available default");
+    } else {
+        tracing::warn!(
+            installed_version = ?installed,
+            available_version = ?available,
+            update_path = ?path,
+            "pgvector extension version differs from the available default or is unknown"
+        );
+    }
 }
 
 async fn ensure_managed_or_empty_database(postgres: &PgPool) -> anyhow::Result<()> {

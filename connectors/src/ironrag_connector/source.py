@@ -29,8 +29,6 @@ as ``include_comments``, keeps that live table and resolves it at enumeration
 and fetch time.
 """
 
-from __future__ import annotations
-
 import hashlib
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass, field

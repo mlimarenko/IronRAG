@@ -1,7 +1,6 @@
 use crate::{iam_token_support, mcp_tool_call_support, temp_postgres_database};
 
 use axum::response::IntoResponse;
-use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
@@ -39,7 +38,7 @@ fn capability_snapshot_omits_absent_workspace_scope_and_keeps_tool_list() -> any
         tools: vec!["list_workspaces".to_string(), "search_documents".to_string()],
         tool_contract_version: 1,
         tool_contract_hash: "sha256:synthetic".to_string(),
-        generated_at: Some(Utc::now()),
+        generated_at: Some(ironrag_contracts::Timestamp::now()),
     })?;
 
     assert!(value.get("workspaceScope").is_none());
@@ -99,8 +98,8 @@ fn mutation_receipt_serializes_optional_runtime_and_failure_fields() -> anyhow::
         operation_kind: McpMutationOperationKind::Upload,
         idempotency_key: "mcp-upload-1".to_string(),
         status: McpMutationReceiptStatus::Accepted,
-        accepted_at: Utc::now(),
-        last_status_at: Utc::now(),
+        accepted_at: ironrag_contracts::Timestamp::now(),
+        last_status_at: ironrag_contracts::Timestamp::now(),
         failure_kind: None,
     })?;
 

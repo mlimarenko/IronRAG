@@ -38,7 +38,7 @@ pub(in super::super) async fn mark_recursive_page_failed(
             classification_detail: page.classification_detail.as_deref(),
             content_type: failure.content_type.as_deref().or(page.content_type.as_deref()),
             http_status: failure.http_status.or(page.http_status),
-            updated_at: Some(Utc::now()),
+            updated_at: Some(ironrag_contracts::Timestamp::now()),
         },
     )
     .await
@@ -83,7 +83,7 @@ pub(in super::super) async fn cancel_page_candidate(
             classification_detail: page.classification_detail.as_deref(),
             content_type: page.content_type.as_deref(),
             http_status: page.http_status,
-            updated_at: Some(Utc::now()),
+            updated_at: Some(ironrag_contracts::Timestamp::now()),
         },
     )
     .await

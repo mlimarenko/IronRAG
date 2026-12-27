@@ -1,6 +1,5 @@
 use std::fmt;
 
-use chrono::{DateTime, Utc};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -124,8 +123,8 @@ pub enum WebhookServiceError {
     DeliveryAttemptNotFound { job_id: Uuid },
     #[error("webhook subscription {subscription_id} not found")]
     SubscriptionNotFound { subscription_id: Uuid },
-    #[error("webhook delivery lease is still in flight until {retry_at}")]
-    DeliveryLeaseInFlight { attempt_id: Uuid, job_id: Uuid, retry_at: DateTime<Utc> },
+    #[error("webhook delivery lease is still in flight until {}", .retry_at.to_rfc3339())]
+    DeliveryLeaseInFlight { attempt_id: Uuid, job_id: Uuid, retry_at: ironrag_contracts::Timestamp },
     #[error("webhook delivery execution was canceled")]
     DeliveryCanceled { attempt_id: Uuid, job_id: Uuid },
     #[error("webhook state conflict")]

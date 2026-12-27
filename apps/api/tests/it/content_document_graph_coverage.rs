@@ -6,7 +6,6 @@
 use crate::temp_postgres_database;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use ironrag_backend::infra::repositories::{
     self, catalog_repository, content_document_list_repository, ingest_repository,
 };
@@ -224,7 +223,7 @@ impl GraphCoverageFixture {
         queue_state: &str,
         label: &str,
     ) -> Result<ingest_repository::IngestJobRow> {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         ingest_repository::create_ingest_job(
             &self.pool,
             &ingest_repository::NewIngestJob {
@@ -255,7 +254,7 @@ impl GraphCoverageFixture {
         label: &str,
         progress_percent: i32,
     ) -> Result<ingest_repository::IngestAttemptRow> {
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         ingest_repository::create_ingest_attempt(
             &self.pool,
             &ingest_repository::NewIngestAttempt {
@@ -963,7 +962,7 @@ async fn graph_publication_computes_exact_ten_percent_and_excludes_active_reproc
         let publishing_job = fixture.create_job(projected, "leased", "publisher").await?;
         let publishing_attempt =
             fixture.create_leased_attempt(publishing_job.id, "publisher", 90).await?;
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let publication = ingest_repository::publish_graph_refresh_success(
             &fixture.pool,
             &ingest_repository::PublishGraphRefreshSuccess {
@@ -1013,7 +1012,7 @@ async fn graph_publication_computes_exact_ten_percent_and_excludes_active_reproc
                 ),
                 status_filter: &[],
                 id_filter: None,
-                snapshot_at: chrono::Utc::now(),
+                snapshot_at: ironrag_contracts::Timestamp::now(),
             },
         )
         .await?;
@@ -1028,7 +1027,7 @@ async fn graph_publication_computes_exact_ten_percent_and_excludes_active_reproc
             fixture.create_job(documents[3], "leased", "second-publisher").await?;
         let second_publishing_attempt =
             fixture.create_leased_attempt(second_publishing_job.id, "second-publisher", 90).await?;
-        let second_completed_at = Utc::now();
+        let second_completed_at = ironrag_contracts::Timestamp::now();
         // A complete graph publication: `graph_degraded` here would be partial
         // coverage and must never be counted as full graph-ready.
         let second_publication = ingest_repository::publish_graph_refresh_success(

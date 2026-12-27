@@ -11,8 +11,6 @@ carries the release tag the image was actually built and published under. The
 tag is the answer to "which build is this".
 """
 
-from __future__ import annotations
-
 import os
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version

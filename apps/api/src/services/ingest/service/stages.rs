@@ -53,7 +53,7 @@ impl IngestService {
                 elapsed_ms: command.elapsed_ms,
             },
             &stage_name,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
             failure_message,
             progress,
         )

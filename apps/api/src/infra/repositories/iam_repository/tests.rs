@@ -29,7 +29,7 @@ fn user_row_fails_closed_for_unknown_stored_role() {
 
 #[test]
 fn debug_output_redacts_iam_secrets() {
-    let timestamp = DateTime::<Utc>::default();
+    let timestamp = Timestamp::UNIX_EPOCH;
     let session = IamSessionRow {
         id: Uuid::nil(),
         principal_id: Uuid::nil(),

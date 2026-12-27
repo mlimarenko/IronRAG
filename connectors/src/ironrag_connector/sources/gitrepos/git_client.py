@@ -20,8 +20,6 @@ Repository state lives in two flavors:
   ``git rev-parse``. No clone, no fetch.
 """
 
-from __future__ import annotations
-
 import asyncio
 import shlex
 from dataclasses import dataclass

@@ -175,7 +175,7 @@ fn map_runtime_policy_summary(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
     use uuid::Uuid;
 
     use super::map_mcp_runtime_execution;
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn mcp_runtime_view_ignores_legacy_persisted_graph_diagnostic() {
         let private_diagnostic = "mcp-runtime-view-sentinel-secret";
-        let now = Utc::now();
+        let now = Timestamp::now();
         let execution = RuntimeExecution {
             id: Uuid::now_v7(),
             owner_kind: RuntimeExecutionOwnerKind::GraphExtractionAttempt,

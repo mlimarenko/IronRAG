@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use crate::{
@@ -129,7 +129,7 @@ impl GraphService {
             freshness_generation,
             entity_state: "active".to_string(),
             created_at: existing.as_ref().map(|row| row.created_at),
-            updated_at: Some(Utc::now()),
+            updated_at: Some(Timestamp::now()),
         };
         let mut retry_count = 0;
         loop {
@@ -228,7 +228,7 @@ impl GraphService {
             freshness_generation,
             relation_state: "active".to_string(),
             created_at: existing.as_ref().map(|row| row.created_at),
-            updated_at: Some(Utc::now()),
+            updated_at: Some(Timestamp::now()),
         };
         let mut retry_count = 0;
         loop {

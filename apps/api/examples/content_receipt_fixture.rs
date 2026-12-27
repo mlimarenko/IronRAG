@@ -1,6 +1,5 @@
 //! Native wire fixtures for connector admission and current-head product tests.
 
-use chrono::DateTime;
 use ironrag_backend::{
     domains::content::{
         ContentDocument, ContentDocumentHead, ContentDocumentPipelineState, ContentMutation,
@@ -24,7 +23,7 @@ fn admission(bound: bool) -> ContentMutationDetailResponse {
             library_id: id(2),
             operation_kind: "replace".to_owned(),
             mutation_state: "accepted".to_owned(),
-            requested_at: DateTime::UNIX_EPOCH,
+            requested_at: ironrag_contracts::Timestamp::UNIX_EPOCH,
             completed_at: None,
             requested_by_principal_id: None,
             request_surface: "rest".to_owned(),
@@ -60,7 +59,7 @@ fn detail(bound: bool, published: bool) -> ContentDocumentDetailResponse {
             library_id: id(2),
             external_key: "native:page:1".to_owned(),
             document_state: "active".to_owned(),
-            created_at: DateTime::UNIX_EPOCH,
+            created_at: ironrag_contracts::Timestamp::UNIX_EPOCH,
         },
         file_name: Some("page.txt".to_owned()),
         source_access: None,
@@ -71,7 +70,7 @@ fn detail(bound: bool, published: bool) -> ContentDocumentDetailResponse {
             readable_revision_id: published.then(|| id(6)),
             latest_mutation_id: Some(id(4)),
             latest_successful_attempt_id: None,
-            head_updated_at: DateTime::UNIX_EPOCH,
+            head_updated_at: ironrag_contracts::Timestamp::UNIX_EPOCH,
             document_summary: None,
         }),
         active_revision: None,

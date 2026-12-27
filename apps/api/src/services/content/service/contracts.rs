@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use crate::domains::{
@@ -60,7 +60,7 @@ pub struct CreateMutationItemCommand {
 pub struct UpdateMutationCommand {
     pub mutation_id: Uuid,
     pub mutation_state: String,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
     pub failure_code: Option<String>,
     pub conflict_code: Option<String>,
 }

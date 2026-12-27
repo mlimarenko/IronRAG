@@ -70,8 +70,8 @@ fn snapshot(
         provenance_coverage_percent: None,
         last_built_at: None,
         last_error_message: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     }
 }
 
@@ -105,9 +105,7 @@ fn render_compact_topology_preserves_the_compact_ndjson_contract() {
         library_id,
         projection_version: 3,
         topology_generation: 5,
-        generated_at: DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
-            .expect("valid timestamp")
-            .with_timezone(&Utc),
+        generated_at: "2026-01-02T03:04:05Z".parse().expect("valid timestamp"),
         id_map: HashMap::from([(document_id, 1), (entity_id, 2)]),
         documents: vec![CompactDocument {
             num: 1,

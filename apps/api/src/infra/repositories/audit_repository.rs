@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::FromRow;
 use sqlx::PgPool;
 use sqlx::{Postgres, QueryBuilder};
@@ -15,7 +15,7 @@ pub struct AuditEventRow {
     pub request_id: Option<String>,
     pub trace_id: Option<String>,
     pub result_kind: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub redacted_message: Option<String>,
     pub internal_message: Option<String>,
     /// The displayed actor label; `NULL` for a system event. Only the list
@@ -202,7 +202,7 @@ impl Default for AuditSort {
 /// ordered column was SQL NULL.
 #[derive(Debug, Clone)]
 pub enum AuditCursorValue {
-    Time(DateTime<Utc>),
+    Time(Timestamp),
     Text(String),
 }
 
@@ -648,8 +648,8 @@ pub struct AuditSearchHints {
     pub result_kinds: Vec<String>,
     /// The shared null token matched the term: constrain to the no-actor rows.
     pub actor_null: bool,
-    pub created_at_from: Option<DateTime<Utc>>,
-    pub created_at_to: Option<DateTime<Utc>>,
+    pub created_at_from: Option<Timestamp>,
+    pub created_at_to: Option<Timestamp>,
 }
 
 impl AuditSearchHints {

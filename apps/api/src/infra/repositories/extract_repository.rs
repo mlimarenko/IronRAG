@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
@@ -9,8 +9,8 @@ pub struct ExtractChunkResultRow {
     pub attempt_id: Uuid,
     pub extract_state: String,
     pub provider_call_id: Option<Uuid>,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
     pub failure_code: Option<String>,
 }
 
@@ -45,7 +45,7 @@ pub struct ExtractResumeCursorRow {
     pub last_completed_chunk_index: i32,
     pub replay_count: i32,
     pub downgrade_level: i32,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -170,8 +170,8 @@ pub struct NewExtractChunkResult<'a> {
     pub attempt_id: Uuid,
     pub extract_state: &'a str,
     pub provider_call_id: Option<Uuid>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
     pub failure_code: Option<&'a str>,
 }
 
@@ -227,7 +227,7 @@ pub async fn update_extract_chunk_result(
     chunk_result_id: Uuid,
     extract_state: &str,
     provider_call_id: Option<Uuid>,
-    finished_at: Option<DateTime<Utc>>,
+    finished_at: Option<Timestamp>,
     failure_code: Option<&str>,
 ) -> Result<Option<ExtractChunkResultRow>, sqlx::Error> {
     sqlx::query_as::<_, ExtractChunkResultRow>(

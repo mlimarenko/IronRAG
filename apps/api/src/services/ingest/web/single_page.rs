@@ -1,4 +1,3 @@
-use chrono::Utc;
 use uuid::Uuid;
 
 use super::{
@@ -56,7 +55,7 @@ pub(super) async fn execute_single_page_run(
             classification_detail: None,
             content_type: None,
             http_status: None,
-            updated_at: Some(Utc::now()),
+            updated_at: Some(ironrag_contracts::Timestamp::now()),
         },
     )
     .await
@@ -168,7 +167,7 @@ async fn exclude_single_page_by_url_filter(
             classification_detail: Some(exclusion_detail),
             content_type: resource.content_type.as_deref(),
             http_status: Some(resource.http_status),
-            updated_at: Some(Utc::now()),
+            updated_at: Some(ironrag_contracts::Timestamp::now()),
         },
     )
     .await
@@ -439,7 +438,7 @@ async fn commit_page_capture(
             document_id: Some(document_id),
             result_revision_id: revision_id,
             mutation_item_id: Some(item_id),
-            updated_at: Some(Utc::now()),
+            updated_at: Some(ironrag_contracts::Timestamp::now()),
         },
     )
     .await?;
@@ -491,7 +490,7 @@ async fn fail_single_page_run(
             classification_detail: None,
             content_type: failure.content_type.as_deref(),
             http_status: failure.http_status,
-            updated_at: Some(Utc::now()),
+            updated_at: Some(ironrag_contracts::Timestamp::now()),
         },
     )
     .await

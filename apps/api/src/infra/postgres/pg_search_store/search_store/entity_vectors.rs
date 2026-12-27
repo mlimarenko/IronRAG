@@ -119,8 +119,8 @@ impl PgSearchStore {
         for relation_name in self.list_vector_relations(ENTITY_VECTOR_RELATION_PREFIX).await? {
             let relation = quote_identifier(&relation_name)?;
             let pg_rows = sqlx::query_as::<_, PgEntityVectorRow>(sqlx::AssertSqlSafe(format!(
-                "select key, vector_id, workspace_id, library_id, entity_id,
-                    embedding_model_key, vector_kind, dimensions, embedding::text as vector_text,
+                "select vector_id, workspace_id, library_id, entity_id,
+                    embedding_model_key, vector_kind, dimensions, embedding::vector as embedding,
                     freshness_generation, created_at
                  from {relation}
                  where entity_id = $1
@@ -131,9 +131,7 @@ impl PgSearchStore {
             .fetch_all(&self.pool)
             .await
             .with_context(|| format!("failed to list entity vectors from {relation_name}"))?;
-            for row in pg_rows {
-                rows.push(entity_vector_from_pg(row)?);
-            }
+            rows.extend(pg_rows.into_iter().map(entity_vector_from_pg));
         }
         rows.sort_by(|left, right| {
             right

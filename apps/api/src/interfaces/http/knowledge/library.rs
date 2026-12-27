@@ -127,7 +127,7 @@ mod public_bundle_tests {
 
     #[test]
     fn public_bundle_keeps_counters_but_not_answer_or_source_text() -> anyhow::Result<()> {
-        let at = chrono::Utc::now();
+        let at = ironrag_contracts::Timestamp::now();
         let row = KnowledgeContextBundleRow {
             bundle_id: Uuid::from_u128(1),
             workspace_id: Uuid::from_u128(2),

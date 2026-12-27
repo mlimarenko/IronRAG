@@ -5,7 +5,7 @@ pub use self::{lifecycle::*, queue::*};
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{Acquire, Executor, FromRow, PgPool, Postgres};
 use tracing::Instrument as _;
 use uuid::Uuid;
@@ -118,11 +118,11 @@ pub struct IngestJobRow {
     pub queue_state: String,
     pub priority: i32,
     pub dedupe_key: Option<String>,
-    pub queued_at: DateTime<Utc>,
-    pub available_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub queued_at: Timestamp,
+    pub available_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     #[sqlx(default)]
-    pub queue_leased_at: Option<DateTime<Utc>>,
+    pub queue_leased_at: Option<Timestamp>,
     #[sqlx(default)]
     pub queue_lease_token: Option<String>,
     #[sqlx(default)]
@@ -180,9 +180,9 @@ pub struct NewIngestJob {
     pub queue_state: String,
     pub priority: i32,
     pub dedupe_key: Option<String>,
-    pub queued_at: Option<DateTime<Utc>>,
-    pub available_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub queued_at: Option<Timestamp>,
+    pub available_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,8 +196,8 @@ pub struct UpdateIngestJob {
     pub queue_state: String,
     pub priority: i32,
     pub dedupe_key: Option<String>,
-    pub available_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub available_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -214,19 +214,19 @@ pub struct IngestQueueItemRow {
     pub priority: i32,
     pub queue_rank: i64,
     pub queue_position: Option<i64>,
-    pub queued_at: DateTime<Utc>,
-    pub available_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
-    pub queue_leased_at: Option<DateTime<Utc>>,
+    pub queued_at: Timestamp,
+    pub available_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
+    pub queue_leased_at: Option<Timestamp>,
     pub queue_lease_token: Option<String>,
     pub queue_lease_owner: Option<String>,
     pub attempt_id: Option<Uuid>,
     pub attempt_number: Option<i32>,
     pub attempt_state: Option<String>,
     pub current_stage: Option<String>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub heartbeat_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
+    pub heartbeat_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
     pub progress_percent: Option<i32>,
     pub failure_code: Option<String>,
     pub failure_message: Option<String>,
@@ -382,7 +382,7 @@ async fn retire_terminal_dedupe_collision(
     library_id: Uuid,
     dedupe_key: &str,
 ) -> Result<bool, sqlx::Error> {
-    let collision = sqlx::query_as::<_, (Uuid, Option<DateTime<Utc>>, String)>(
+    let collision = sqlx::query_as::<_, (Uuid, Option<Timestamp>, String)>(
         "select id, completed_at, job_kind::text
          from ingest_job
          where library_id = $1 and dedupe_key = $2
@@ -881,7 +881,7 @@ pub struct IngestJobPage {
 pub async fn list_ingest_jobs_page(
     postgres: &PgPool,
     library_id: Uuid,
-    cursor: Option<(DateTime<Utc>, Uuid)>,
+    cursor: Option<(Timestamp, Uuid)>,
     limit: i64,
     status_filter: &[String],
 ) -> Result<IngestJobPage, sqlx::Error> {

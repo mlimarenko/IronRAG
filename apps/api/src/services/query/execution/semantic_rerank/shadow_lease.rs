@@ -5,6 +5,7 @@ use super::{
     MAX_CONCURRENT_SHADOW_TASKS, OnceLock, Result, Uuid, anyhow,
 };
 use crate::infra::process_witness::{ProcessWitness, witnessed_multiplexed_connection};
+use crate::services::query::redis_delete_if_unchanged;
 
 pub(crate) fn try_acquire_shadow_task_permit() -> Option<tokio::sync::OwnedSemaphorePermit> {
     static SHADOW_TASK_BUDGET: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
@@ -93,17 +94,11 @@ async fn release_distributed_shadow_lease(
     )
     .await
     .map_err(|error| anyhow!("connect to redis for semantic shadow lease release: {error}"))?;
-    let released: i64 = redis::cmd("EVAL")
-        .arg(
-            "if redis.call('GET', KEYS[1]) == ARGV[1] \
-             then return redis.call('DEL', KEYS[1]) \
-             else return 0 end",
-        )
-        .arg(1)
-        .arg(DISTRIBUTED_SHADOW_LEASE_KEY)
-        .arg(owner.to_string())
-        .query_async(&mut connection)
-        .await
-        .map_err(|error| anyhow!("release semantic shadow lease: {error}"))?;
-    Ok(released > 0)
+    redis_delete_if_unchanged(
+        &mut connection,
+        DISTRIBUTED_SHADOW_LEASE_KEY,
+        owner.to_string().as_bytes(),
+    )
+    .await
+    .map_err(|error| anyhow!("release semantic shadow lease: {error}"))
 }

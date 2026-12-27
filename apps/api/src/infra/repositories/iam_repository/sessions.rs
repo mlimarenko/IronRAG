@@ -19,7 +19,7 @@ pub async fn create_session(
     postgres: &PgPool,
     principal_id: Uuid,
     session_secret_hash: &str,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 ) -> Result<IamSessionRow, sqlx::Error> {
     sqlx::query_as::<_, IamSessionRow>(
         "insert into iam_session (
@@ -74,7 +74,7 @@ pub async fn revoke_session(
 pub async fn touch_session_if_stale(
     postgres: &PgPool,
     session_id: Uuid,
-    stale_before: DateTime<Utc>,
+    stale_before: Timestamp,
 ) -> Result<Option<IamSessionRow>, sqlx::Error> {
     sqlx::query_as::<_, IamSessionRow>(
         "update iam_session

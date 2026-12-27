@@ -1,7 +1,6 @@
 use crate::temp_postgres_database;
 
 use anyhow::Context;
-use chrono::Utc;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
@@ -27,7 +26,7 @@ fn structured_revision_row(
     block_count: i32,
     preparation_state: impl Into<String>,
 ) -> KnowledgeStructuredRevisionRow {
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     KnowledgeStructuredRevisionRow {
         revision_id,
         workspace_id,
@@ -66,7 +65,7 @@ fn structured_block_row(seed: StructuredBlockRowSeed<'_>) -> KnowledgeStructured
         ordinal,
         text,
     } = seed;
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let text: String = text.into();
     KnowledgeStructuredBlockRow {
         block_id,
@@ -135,7 +134,7 @@ async fn structured_revision_artifact_replacement_is_atomic_scoped_and_batched()
         let document_id = Uuid::now_v7();
         let revision_id = Uuid::now_v7();
         let original_block_id = Uuid::now_v7();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         store
             .upsert_document(&KnowledgeDocumentRow {

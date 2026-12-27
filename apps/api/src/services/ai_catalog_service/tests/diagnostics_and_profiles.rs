@@ -23,7 +23,7 @@ fn credential_bearing_ai_catalog_commands_redact_diagnostics() {
         api_key: Some(api_key.to_string()),
         base_url: Some(base_url.to_string()),
         credential_state: "active".to_string(),
-        expected_updated_at: chrono::Utc::now(),
+        expected_updated_at: ironrag_contracts::Timestamp::now(),
     };
     let bootstrap_input = BootstrapAiCredentialInput {
         provider_kind: "provider-alpha".to_string(),

@@ -998,8 +998,8 @@ mod tests {
             provenance_coverage_percent: Some(100.0),
             last_built_at: None,
             last_error_message: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
+            updated_at: ironrag_contracts::Timestamp::now(),
         };
 
         assert_eq!(active_projection_version(Some(&snapshot)), 7);
@@ -1017,8 +1017,8 @@ mod tests {
             provenance_coverage_percent: Some(0.0),
             last_built_at: None,
             last_error_message: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
+            updated_at: ironrag_contracts::Timestamp::now(),
         };
 
         assert_eq!(active_projection_version(Some(&snapshot)), 1);
@@ -1036,8 +1036,8 @@ mod tests {
             provenance_coverage_percent: Some(100.0),
             last_built_at: None,
             last_error_message: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
+            updated_at: ironrag_contracts::Timestamp::now(),
         };
 
         assert_eq!(next_projection_version(Some(&snapshot)), 4);
@@ -1229,8 +1229,8 @@ mod tests {
             metadata_json: serde_json::json!({}),
             support_count: 1,
             projection_version: 1,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
+            updated_at: ironrag_contracts::Timestamp::now(),
         }
     }
 
@@ -1252,8 +1252,8 @@ mod tests {
             support_count: 1,
             metadata_json: serde_json::json!({}),
             projection_version: 1,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
+            updated_at: ironrag_contracts::Timestamp::now(),
         }
     }
 }

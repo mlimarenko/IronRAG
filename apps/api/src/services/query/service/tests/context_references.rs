@@ -7,7 +7,7 @@ fn technical_fact_row(
     normalized_value: &str,
     qualifiers: serde_json::Value,
 ) -> KnowledgeTechnicalFactRow {
-    let now = Utc::now();
+    let now = Timestamp::now();
     KnowledgeTechnicalFactRow {
         fact_id,
         workspace_id: Uuid::now_v7(),
@@ -181,8 +181,8 @@ fn missing_bundle_execution_id_does_not_panic_or_emit_dangling_references() {
             freshness_snapshot: json!({}),
             candidate_summary: json!({}),
             assembly_diagnostics: json!({}),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
         chunk_references: vec![KnowledgeBundleChunkReferenceRow {
             bundle_id,
@@ -190,7 +190,7 @@ fn missing_bundle_execution_id_does_not_panic_or_emit_dangling_references() {
             rank: 1,
             score: 1.0,
             inclusion_reason: Some("synthetic".to_string()),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }],
         entity_references: Vec::new(),
         relation_references: Vec::new(),
@@ -221,8 +221,8 @@ fn map_chunk_references_preserves_ranked_bundle_values() {
             freshness_snapshot: json!({}),
             candidate_summary: json!({}),
             assembly_diagnostics: json!({}),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
         chunk_references: vec![KnowledgeBundleChunkReferenceRow {
             bundle_id,
@@ -230,7 +230,7 @@ fn map_chunk_references_preserves_ranked_bundle_values() {
             rank: 3,
             score: 0.75,
             inclusion_reason: Some("synthetic".to_string()),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }],
         entity_references: Vec::new(),
         relation_references: Vec::new(),
@@ -365,8 +365,8 @@ fn derive_fact_rank_refs_merges_evidence_and_selected_fact_ids() {
             freshness_snapshot: json!({}),
             candidate_summary: json!({}),
             assembly_diagnostics: json!({}),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
         chunk_references: Vec::new(),
         entity_references: Vec::new(),
@@ -378,7 +378,7 @@ fn derive_fact_rank_refs_merges_evidence_and_selected_fact_ids() {
                 rank: 2,
                 score: 42.0,
                 inclusion_reason: Some("relation_evidence".to_string()),
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
             },
         ],
     };
@@ -400,8 +400,8 @@ fn derive_fact_rank_refs_merges_evidence_and_selected_fact_ids() {
         confidence: Some(0.9),
         evidence_state: "active".to_string(),
         freshness_generation: 1,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     }];
 
     let fact_refs = derive_fact_rank_refs(&bundle, &evidence_rows);
@@ -431,8 +431,8 @@ fn selected_fact_ids_for_detail_stays_bounded_to_configured_limit() {
             freshness_snapshot: json!({}),
             candidate_summary: json!({}),
             assembly_diagnostics: json!({}),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
         chunk_references: Vec::new(),
         entity_references: Vec::new(),
@@ -478,8 +478,8 @@ fn graph_references_for_detail_stay_bounded_and_ranked() {
             freshness_snapshot: json!({}),
             candidate_summary: json!({}),
             assembly_diagnostics: json!({}),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         },
         chunk_references: Vec::new(),
         entity_references: (0..total)
@@ -492,7 +492,7 @@ fn graph_references_for_detail_stay_bounded_and_ranked() {
                     rank,
                     score: f64::from(rank),
                     inclusion_reason: Some("synthetic".to_string()),
-                    created_at: Utc::now(),
+                    created_at: Timestamp::now(),
                 }
             })
             .collect(),
@@ -507,7 +507,7 @@ fn graph_references_for_detail_stay_bounded_and_ranked() {
                     rank,
                     score: f64::from(rank),
                     inclusion_reason: Some("synthetic".to_string()),
-                    created_at: Utc::now(),
+                    created_at: Timestamp::now(),
                 }
             })
             .collect(),

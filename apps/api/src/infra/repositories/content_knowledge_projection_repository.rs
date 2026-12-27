@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -559,7 +559,7 @@ pub async fn materialize_knowledge_document_from_current_head_with_transaction(
         parent_document_id,
     )) = sqlx::query_as::<
         _,
-        (String, Option<String>, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<Uuid>),
+        (String, Option<String>, String, Timestamp, Option<Timestamp>, Option<Uuid>),
     >(
         "select
                 external_key,

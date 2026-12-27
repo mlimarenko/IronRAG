@@ -60,7 +60,7 @@ impl Fixture {
             pool,
             user.principal_id,
             &hash_session_secret(&secret),
-            Utc::now() + chrono::Duration::hours(1),
+            Timestamp::now() + time::SignedDuration::hours(1),
         )
         .await?;
         let directory = tempfile::tempdir()?;

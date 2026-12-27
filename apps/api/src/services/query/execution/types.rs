@@ -922,7 +922,7 @@ pub(crate) fn sample_structured_block_row(
     document_id: Uuid,
     revision_id: Uuid,
 ) -> KnowledgeStructuredBlockRow {
-    let now = chrono::Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     KnowledgeStructuredBlockRow {
         block_id,
         workspace_id: Uuid::now_v7(),
@@ -952,7 +952,7 @@ pub(crate) fn sample_technical_fact_row(
     document_id: Uuid,
     revision_id: Uuid,
 ) -> KnowledgeTechnicalFactRow {
-    let now = chrono::Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     KnowledgeTechnicalFactRow {
         fact_id,
         workspace_id: Uuid::now_v7(),

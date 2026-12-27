@@ -78,7 +78,7 @@ pub(super) struct PublicationCompletionLabels {
 pub(super) struct PublicationAttemptCompletion<'a> {
     pub(super) attempt_id: Uuid,
     pub(super) job_id: Uuid,
-    pub(super) completed_at: DateTime<Utc>,
+    pub(super) completed_at: Timestamp,
     /// The one non-fatal degradation code the attempt row may retain. Any other
     /// value (including an empty one) leaves `failure_code` null.
     pub(super) attempt_degradation_code: &'a str,
@@ -269,7 +269,7 @@ pub struct PublishContentIngestBase {
     pub mutation_id: Uuid,
     pub mutation_item_id: Uuid,
     pub attempt_id: Uuid,
-    pub completed_at: DateTime<Utc>,
+    pub completed_at: Timestamp,
 }
 
 /// Optional enrichment outcome of one already-published revision.
@@ -291,8 +291,8 @@ pub struct FinalizeContentIngestEnrichment {
     pub expected_source_truth_version: i64,
     pub embedding_profile_key: Option<String>,
     pub graph_state: String,
-    pub graph_ready_at: Option<DateTime<Utc>>,
-    pub completed_at: DateTime<Utc>,
+    pub graph_ready_at: Option<Timestamp>,
+    pub completed_at: Timestamp,
 }
 
 impl FinalizeContentIngestEnrichment {
@@ -693,7 +693,7 @@ struct PublicationRequest {
     mutation_id: Uuid,
     mutation_item_id: Uuid,
     attempt_id: Uuid,
-    completed_at: DateTime<Utc>,
+    completed_at: Timestamp,
 }
 
 impl From<&PublishContentIngestSuccess> for PublicationRequest {
@@ -776,7 +776,7 @@ async fn publish_visible_base_revision(
     transaction: &mut Transaction<'_, Postgres>,
     request: &PublicationRequest,
     async_operation_id: Option<Uuid>,
-    text_readable_at: DateTime<Utc>,
+    text_readable_at: Timestamp,
     mutation_completed: bool,
     graph_membership: BaseGraphMembership,
 ) -> anyhow::Result<()> {
@@ -1013,7 +1013,7 @@ async fn prepare_content_publication_decision(
 async fn prepare_base_publication_decision(
     transaction: &mut Transaction<'_, Postgres>,
     input: &PublishContentIngestBase,
-) -> anyhow::Result<(ContentPublicationDecision, DateTime<Utc>)> {
+) -> anyhow::Result<(ContentPublicationDecision, Timestamp)> {
     let request = PublicationRequest::from(input);
     lock_publication_document_and_head(transaction, &request).await?;
     let text_readable_at =
@@ -1197,9 +1197,9 @@ async fn publish_content_revision_readiness(
 async fn publish_base_revision_readiness(
     transaction: &mut Transaction<'_, Postgres>,
     request: &PublicationRequest,
-    readable_at: DateTime<Utc>,
-) -> anyhow::Result<DateTime<Utc>> {
-    let text_readable_at = sqlx::query_scalar::<_, DateTime<Utc>>(
+    readable_at: Timestamp,
+) -> anyhow::Result<Timestamp> {
+    let text_readable_at = sqlx::query_scalar::<_, Timestamp>(
         "update knowledge_revision
          set text_state = 'text_readable',
              text_readable_at = coalesce(text_readable_at, $3)
@@ -1224,8 +1224,8 @@ async fn publish_enrichment_revision_states(
     transaction: &mut Transaction<'_, Postgres>,
     request: &PublicationRequest,
     graph_state: &str,
-    graph_ready_at: Option<DateTime<Utc>>,
-    completed_at: DateTime<Utc>,
+    graph_ready_at: Option<Timestamp>,
+    completed_at: Timestamp,
 ) -> anyhow::Result<()> {
     let readiness = sqlx::query(
         "update knowledge_revision
@@ -1463,7 +1463,7 @@ async fn publish_readable_head_projection(
 struct ContentIngestLifecycleCompletion<'a> {
     request: &'a PublicationRequest,
     job: &'a PublicationJobAuthorityRow,
-    completed_at: DateTime<Utc>,
+    completed_at: Timestamp,
     mutation_completed: bool,
     operation_status: &'a str,
     attempt_degradation_code: &'a str,
@@ -1554,7 +1554,7 @@ async fn complete_content_ingest_lifecycle(
 async fn enqueue_revision_ready_event(
     transaction: &mut Transaction<'_, Postgres>,
     request: &PublicationRequest,
-    occurred_at: DateTime<Utc>,
+    occurred_at: Timestamp,
 ) -> anyhow::Result<()> {
     let event = WebhookEvent {
         event_type: "revision.ready".to_string(),
@@ -1585,7 +1585,7 @@ async fn enqueue_revision_ready_event(
 async fn complete_content_mutation_operation(
     transaction: &mut Transaction<'_, Postgres>,
     request: &PublicationRequest,
-    completed_at: DateTime<Utc>,
+    completed_at: Timestamp,
     async_operation_id: Uuid,
     status: &str,
 ) -> anyhow::Result<()> {

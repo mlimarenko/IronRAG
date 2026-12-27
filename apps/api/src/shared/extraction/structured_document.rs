@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use thiserror::Error;
@@ -157,7 +157,7 @@ pub struct StructuredDocumentRevisionData {
     pub outline: Vec<StructuredOutlineEntry>,
     pub blocks: Vec<StructuredBlockData>,
     pub chunk_windows: Vec<StructuredChunkWindow>,
-    pub prepared_at: DateTime<Utc>,
+    pub prepared_at: Timestamp,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -326,12 +326,12 @@ fn validate_declared_count(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use uuid::Uuid;
 
     use super::{
         StructuredBlockData, StructuredBlockKind, StructuredChunkWindow,
         StructuredDocumentRevisionData, StructuredDocumentValidationError, StructuredOutlineEntry,
+        Timestamp,
     };
 
     fn build_block(ordinal: i32) -> StructuredBlockData {
@@ -395,7 +395,7 @@ mod tests {
                 window_text: None,
                 runtime_provenance: None,
             }],
-            prepared_at: Utc::now(),
+            prepared_at: Timestamp::now(),
         };
 
         assert_eq!(revision.validate(), Ok(()));
@@ -418,7 +418,7 @@ mod tests {
             outline: Vec::new(),
             blocks: vec![build_block(0), build_block(2)],
             chunk_windows: Vec::new(),
-            prepared_at: Utc::now(),
+            prepared_at: Timestamp::now(),
         };
 
         assert_eq!(
@@ -447,7 +447,7 @@ mod tests {
             outline: Vec::new(),
             blocks: Vec::new(),
             chunk_windows: Vec::new(),
-            prepared_at: Utc::now(),
+            prepared_at: Timestamp::now(),
         };
 
         assert_eq!(revision.validate(), Ok(()));

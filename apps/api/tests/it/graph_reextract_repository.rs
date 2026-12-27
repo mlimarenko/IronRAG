@@ -5,7 +5,6 @@ use crate::temp_postgres_database;
 use std::collections::HashSet;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -30,8 +29,8 @@ use temp_postgres_database::TempPostgresDatabase;
 
 const GRAPH_EXTRACTION_VERSION: &str = "graph_extract";
 
-fn fence_deadline() -> chrono::DateTime<Utc> {
-    Utc::now() + Duration::minutes(5)
+fn fence_deadline() -> ironrag_contracts::Timestamp {
+    ironrag_contracts::Timestamp::now() + time::SignedDuration::minutes(5)
 }
 
 fn fenced_rebuild() -> GraphRebuildRecovery {
@@ -649,7 +648,7 @@ async fn race_snapshot_publication(
         document,
     )
     .await?;
-    let input = successor.base_publication_command(Utc::now());
+    let input = successor.base_publication_command(ironrag_contracts::Timestamp::now());
     // Pause after the rebuild has written its snapshot, before either writer commits.
     sqlx::raw_sql(
         "create function hold_snapshot() returns trigger language plpgsql as $$
@@ -741,7 +740,7 @@ async fn base_publication_keeps_a_healthy_graph_and_retires_a_hidden_neighbour()
                 neighbour,
             )
             .await?;
-            let command = successor.base_publication_command(Utc::now());
+            let command = successor.base_publication_command(ironrag_contracts::Timestamp::now());
             assert!(graph_projection_is_current(pool, healthy.projection_identity()).await?);
             let publication = ingest_repository::publish_content_ingest_base(pool, &command);
             let outcome = if withdraw {
@@ -1048,7 +1047,7 @@ struct GraphJobPolicySeed<'a> {
     document_id: Uuid,
     revision_id: Uuid,
     queue_state: &'a str,
-    queued_at: DateTime<Utc>,
+    queued_at: ironrag_contracts::Timestamp,
     priority: i32,
     dedupe_key: String,
 }
@@ -1502,7 +1501,7 @@ impl GraphReextractFixture {
         document_id: Uuid,
         revision_id: Uuid,
         queue_state: &str,
-        queued_at: DateTime<Utc>,
+        queued_at: ironrag_contracts::Timestamp,
     ) -> Result<ingest_repository::IngestJobRow> {
         self.create_graph_job_with_policy(GraphJobPolicySeed {
             document_id,
@@ -1512,7 +1511,7 @@ impl GraphReextractFixture {
             priority: 200,
             dedupe_key: format!(
                 "graph_reextract:{revision_id}:{queue_state}:{}",
-                queued_at.timestamp_micros()
+                queued_at.unix_micros()
             ),
         })
         .await
@@ -1552,7 +1551,7 @@ impl GraphReextractFixture {
         document_id: Uuid,
         revision_id: Uuid,
         terminal_ordinal: usize,
-        completed_at: DateTime<Utc>,
+        completed_at: ironrag_contracts::Timestamp,
         queue_rank: Option<i64>,
     ) -> Result<Uuid> {
         let job = self
@@ -1610,7 +1609,7 @@ impl GraphReextractFixture {
         document_id: Uuid,
         revision_id: Uuid,
         terminal_ordinal: usize,
-        completed_at: DateTime<Utc>,
+        completed_at: ironrag_contracts::Timestamp,
     ) -> Result<Uuid> {
         let job = self
             .create_graph_job_with_policy(GraphJobPolicySeed {
@@ -1656,7 +1655,7 @@ impl GraphReextractFixture {
             revision_id,
             extraction_version,
             serde_json::json!(0),
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await
     }
@@ -1673,7 +1672,7 @@ impl GraphReextractFixture {
             revision_id,
             extraction_version,
             graph_contribution_count,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await
     }
@@ -1684,8 +1683,13 @@ impl GraphReextractFixture {
         revision_id: Uuid,
         stage_state: &str,
     ) -> Result<()> {
-        self.create_interrupted_graph_stage_at(document_id, revision_id, stage_state, Utc::now())
-            .await
+        self.create_interrupted_graph_stage_at(
+            document_id,
+            revision_id,
+            stage_state,
+            ironrag_contracts::Timestamp::now(),
+        )
+        .await
     }
 
     async fn create_interrupted_graph_stage_at(
@@ -1693,7 +1697,7 @@ impl GraphReextractFixture {
         document_id: Uuid,
         revision_id: Uuid,
         stage_state: &str,
-        recorded_at: DateTime<Utc>,
+        recorded_at: ironrag_contracts::Timestamp,
     ) -> Result<()> {
         let job = self.create_graph_job(document_id, revision_id, "failed", recorded_at).await?;
         let attempt = ingest_repository::create_ingest_attempt(
@@ -1802,7 +1806,7 @@ impl GraphReextractFixture {
         attempt_id: Uuid,
         stamp: GraphCompletionStamp<'_>,
         ordinal: i32,
-        recorded_at: DateTime<Utc>,
+        recorded_at: ironrag_contracts::Timestamp,
     ) -> Result<()> {
         let mut details_json = serde_json::json!({
             "extractionVersion": stamp.extraction_version,
@@ -1843,7 +1847,7 @@ impl GraphReextractFixture {
         job_id: Uuid,
         attempt_number: i32,
         stamp: GraphCompletionStamp<'_>,
-        completed_at: DateTime<Utc>,
+        completed_at: ironrag_contracts::Timestamp,
     ) -> Result<Uuid> {
         let attempt = ingest_repository::create_ingest_attempt(
             &self.pool,
@@ -1876,7 +1880,7 @@ impl GraphReextractFixture {
         document_id: Uuid,
         revision_id: Uuid,
         stamp: GraphCompletionStamp<'_>,
-        completed_at: DateTime<Utc>,
+        completed_at: ironrag_contracts::Timestamp,
     ) -> Result<Uuid> {
         let job =
             self.create_graph_job(document_id, revision_id, "completed", completed_at).await?;
@@ -1889,7 +1893,7 @@ impl GraphReextractFixture {
         revision_id: Uuid,
         extraction_version: &str,
         graph_contribution_count: serde_json::Value,
-        completed_at: DateTime<Utc>,
+        completed_at: ironrag_contracts::Timestamp,
     ) -> Result<Uuid> {
         self.create_completed_graph_stage_at_with_contract(
             document_id,
@@ -1921,7 +1925,7 @@ impl GraphReextractFixture {
                 extraction_contract_version: None,
                 graph_contribution_count: serde_json::json!(0),
             },
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await
     }
@@ -1994,8 +1998,8 @@ async fn graph_reextract_sweep_requires_active_library_state() -> Result<()> {
             queue_state: "queued".to_string(),
             priority: 200,
             dedupe_key: Some(format!("graph_reextract:test:{revision_id}")),
-            queued_at: Some(Utc::now()),
-            available_at: Some(Utc::now()),
+            queued_at: Some(ironrag_contracts::Timestamp::now()),
+            available_at: Some(ironrag_contracts::Timestamp::now()),
             completed_at: None,
         },
     )
@@ -2012,7 +2016,14 @@ async fn graph_reextract_candidates_require_a_current_completed_stage() -> Resul
     let (absent_document_id, absent_revision_id) =
         fixture.create_readable_revision("absent").await?;
     fixture.create_extraction(absent_document_id, Uuid::now_v7(), "ready").await?;
-    fixture.create_graph_job(absent_document_id, Uuid::now_v7(), "queued", Utc::now()).await?;
+    fixture
+        .create_graph_job(
+            absent_document_id,
+            Uuid::now_v7(),
+            "queued",
+            ironrag_contracts::Timestamp::now(),
+        )
+        .await?;
 
     let (partial_document_id, partial_revision_id) =
         fixture.create_readable_revision("partial").await?;
@@ -2041,7 +2052,14 @@ async fn graph_reextract_candidates_require_a_current_completed_stage() -> Resul
 
     let (live_document_id, live_revision_id) = fixture.create_readable_revision("live").await?;
     fixture.create_extraction(live_document_id, live_revision_id, "failed").await?;
-    fixture.create_graph_job(live_document_id, live_revision_id, "queued", Utc::now()).await?;
+    fixture
+        .create_graph_job(
+            live_document_id,
+            live_revision_id,
+            "queued",
+            ironrag_contracts::Timestamp::now(),
+        )
+        .await?;
 
     let candidates =
         runtime_graph_repository::list_library_documents_needing_graph_reextract_for_version(
@@ -2158,7 +2176,12 @@ async fn graph_reextract_selection_modes_separate_automatic_repair_from_version_
         )
         .await?;
     fixture
-        .create_graph_job(live_interruption_id, live_interruption_revision_id, "queued", Utc::now())
+        .create_graph_job(
+            live_interruption_id,
+            live_interruption_revision_id,
+            "queued",
+            ironrag_contracts::Timestamp::now(),
+        )
         .await?;
 
     let (completed_after_interruption_id, completed_after_interruption_revision_id) =
@@ -2170,7 +2193,7 @@ async fn graph_reextract_selection_modes_separate_automatic_repair_from_version_
             completed_after_interruption_id,
             completed_after_interruption_revision_id,
             "failed",
-            Utc::now() + Duration::minutes(1),
+            ironrag_contracts::Timestamp::now() + time::SignedDuration::minutes(1),
         )
         .await?;
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -2180,7 +2203,7 @@ async fn graph_reextract_selection_modes_separate_automatic_repair_from_version_
             completed_after_interruption_revision_id,
             "test",
             serde_json::json!("malformed"),
-            Utc::now() - Duration::minutes(1),
+            ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(1),
         )
         .await?;
 
@@ -2484,7 +2507,7 @@ async fn graph_reextract_candidates_prioritize_never_attempted_documents() -> Re
             retried_document_id,
             retried_revision_id,
             "failed",
-            Utc::now() - Duration::minutes(5),
+            ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(5),
         )
         .await?;
 
@@ -2518,7 +2541,12 @@ async fn automatic_graph_repair_respects_cancellation_backoff_and_terminal_job_c
         fixture.create_readable_revision("automatic-canceled").await?;
     fixture.create_extraction(canceled_document_id, canceled_revision_id, "failed").await?;
     fixture
-        .create_graph_job(canceled_document_id, canceled_revision_id, "canceled", Utc::now())
+        .create_graph_job(
+            canceled_document_id,
+            canceled_revision_id,
+            "canceled",
+            ironrag_contracts::Timestamp::now(),
+        )
         .await?;
 
     let (backoff_document_id, backoff_revision_id) =
@@ -2529,7 +2557,7 @@ async fn automatic_graph_repair_respects_cancellation_backoff_and_terminal_job_c
             backoff_document_id,
             backoff_revision_id,
             1,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
             Some(1),
         )
         .await?;
@@ -2543,9 +2571,9 @@ async fn automatic_graph_repair_respects_cancellation_backoff_and_terminal_job_c
                 bounded_document_id,
                 bounded_revision_id,
                 terminal_ordinal,
-                Utc::now() - Duration::hours(2),
+                ironrag_contracts::Timestamp::now() - time::SignedDuration::hours(2),
                 Some(
-                    Utc::now().timestamp_micros()
+                    ironrag_contracts::Timestamp::now().unix_micros()
                         + i64::try_from(terminal_ordinal).unwrap_or(i64::MAX),
                 ),
             )
@@ -2573,8 +2601,8 @@ async fn automatic_graph_repair_respects_cancellation_backoff_and_terminal_job_c
             bounded_document_id,
             bounded_revision_id,
             3,
-            Utc::now() - Duration::hours(2),
-            Some(Utc::now().timestamp_micros()),
+            ironrag_contracts::Timestamp::now() - time::SignedDuration::hours(2),
+            Some(ironrag_contracts::Timestamp::now().unix_micros()),
         )
         .await?;
     let dead_lettered =
@@ -2625,7 +2653,7 @@ async fn version_recovery_respects_canonical_terminal_ceiling_and_cooldown() -> 
                 under_ceiling_id,
                 under_ceiling_revision_id,
                 terminal_ordinal,
-                Utc::now() - Duration::hours(2),
+                ironrag_contracts::Timestamp::now() - time::SignedDuration::hours(2),
             )
             .await?;
     }
@@ -2639,7 +2667,7 @@ async fn version_recovery_respects_canonical_terminal_ceiling_and_cooldown() -> 
                 dead_lettered_id,
                 dead_lettered_revision_id,
                 terminal_ordinal,
-                Utc::now() - Duration::hours(2),
+                ironrag_contracts::Timestamp::now() - time::SignedDuration::hours(2),
             )
             .await?;
     }
@@ -2652,7 +2680,7 @@ async fn version_recovery_respects_canonical_terminal_ceiling_and_cooldown() -> 
             cooling_down_id,
             cooling_down_revision_id,
             1,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
         )
         .await?;
 
@@ -2707,7 +2735,7 @@ async fn graph_reextract_candidate_fairness_uses_database_queue_rank_before_time
             future_timestamp_document_id,
             future_timestamp_revision_id,
             "failed",
-            Utc::now() + Duration::days(30),
+            ironrag_contracts::Timestamp::now() + time::SignedDuration::days(30),
         )
         .await?;
 
@@ -2721,7 +2749,7 @@ async fn graph_reextract_candidate_fairness_uses_database_queue_rank_before_time
             past_timestamp_document_id,
             past_timestamp_revision_id,
             "failed",
-            Utc::now() - Duration::days(30),
+            ironrag_contracts::Timestamp::now() - time::SignedDuration::days(30),
         )
         .await?;
 
@@ -2788,8 +2816,8 @@ async fn graph_reextract_progress_uses_completed_current_version_stages() -> Res
 #[ignore = "requires local postgres service"]
 async fn graph_completion_consumers_use_terminal_causality_without_fallback() -> Result<()> {
     let fixture = GraphReextractFixture::create().await?;
-    let older = Utc::now() - Duration::minutes(2);
-    let newer = Utc::now() - Duration::minutes(1);
+    let older = ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(2);
+    let newer = ironrag_contracts::Timestamp::now() - time::SignedDuration::minutes(1);
 
     let (malformed_document_id, malformed_revision_id) =
         fixture.create_readable_revision("latest-malformed").await?;

@@ -9,9 +9,8 @@ Only HTTP 400 on create or revision admission with the RFC 9457 extension
 An operation can also report this disposition after admission.
 """
 
-from __future__ import annotations
-
 import asyncio
+import secrets
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -612,7 +611,7 @@ def _malformed_uuid(value: Any) -> bool:
     """Whether ``value`` cannot be read as a UUID."""
     try:
         UUID(str(value))
-    except (TypeError, ValueError, AttributeError):
+    except TypeError, ValueError, AttributeError:
         return True
     return False
 
@@ -692,13 +691,23 @@ def _parse_problem(response: httpx.Response) -> ProblemDetails:
         )
 
 
+def _database_contention(response: httpx.Response) -> bool:
+    if response.status_code != 503:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    return (
+        isinstance(body, dict)
+        and body.get("status") == 503
+        and body.get("code") == "database_contention"
+    )
+
+
 def _raise_for_problem(response: httpx.Response, *, content_admission: bool = False) -> None:
     problem = _parse_problem(response)
-    if (
-        content_admission
-        and response.status_code == problem.status == 503
-        and problem.code == "database_contention"
-    ):
+    if content_admission and _database_contention(response):
         raise IronRagAdmissionContentionError(problem)
     # The synchronous counterpart of the operation disposition. Only a caller
     # that actually submitted content for admission (create_document /
@@ -731,7 +740,7 @@ def _raise_for_problem(response: httpx.Response, *, content_admission: bool = Fa
 def _parse_document_page(response: httpx.Response) -> DocumentPage:
     """Parse a 2xx collection page without treating malformed data as empty."""
     try:
-        return DocumentPage.model_validate(response.json())
+        return DocumentPage.model_validate_json(response.content)
     except ValueError as exc:
         raise IronRagError("IronRAG returned a malformed document collection page") from exc
 
@@ -749,7 +758,7 @@ def _validated_job_id(job_id: UUID | str) -> UUID:
 def _parse_ingest_job(response: httpx.Response) -> IngestJobExecution:
     """Parse the 2xx per-job execute response without inventing a record."""
     try:
-        return IngestJobExecution.model_validate(response.json())
+        return IngestJobExecution.model_validate_json(response.content)
     except ValueError as exc:
         raise IronRagError("IronRAG returned a malformed executed ingest job") from exc
 
@@ -915,9 +924,18 @@ class IronRagClient:
         attempt: int,
         *,
         retry_max: int,
+        retry_contention: bool,
     ) -> float | None:
         if response.is_redirect:
             raise IronRagError("unexpected redirect from IronRAG")
+        if retry_contention and attempt < retry_max and _database_contention(response):
+            delay = backoff_delay(
+                attempt,
+                backoff_seconds=self._settings.ironrag_retry_backoff_seconds,
+                max_sleep_seconds=self._settings.ironrag_retry_max_sleep_seconds,
+            )
+            # Stagger writers that lost the same database lock.
+            return delay * (0.5 + secrets.randbelow(501) / 1000)
         if response.status_code != 429:
             return None
         self._rate_limited_responses += 1
@@ -935,10 +953,11 @@ class IronRagClient:
         url: str,
         *,
         retry: bool = True,
+        retry_contention: bool = False,
         poll_deadline: float | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
-        """Only retry failed connections and explicit rate limits, never a lost receipt."""
+        """Retry pre-send failures and explicit rejections, never a lost receipt."""
         settings = self._settings
         retry_max = settings.ironrag_retry_max if retry else 0
         attempt = 0
@@ -957,7 +976,9 @@ class IronRagClient:
                 )
                 reason: dict[str, int | str] = {"error_type": type(exc).__name__}
             else:
-                retry_delay = self._retry_delay_for_response(response, attempt, retry_max=retry_max)
+                retry_delay = self._retry_delay_for_response(
+                    response, attempt, retry_max=retry_max, retry_contention=retry_contention
+                )
                 if retry_delay is None:
                     return response
                 delay = retry_delay
@@ -1025,14 +1046,16 @@ class IronRagClient:
         response = await self._request(
             "POST",
             f"/v1/content/documents/{target}/visibility-intents",
-            json=request.model_dump(mode="json", by_alias=True),
+            retry_contention=True,
+            content=request.model_dump_json(by_alias=True).encode(),
+            headers={"Content-Type": "application/json"},
         )
         if response.status_code >= 400:
             _raise_for_problem(response)
         if response.status_code not in (200, 201):
             raise IronRagError("IronRAG visibility intent returned unexpected acceptance status")
         try:
-            receipt = VisibilityIntentReceipt.model_validate(response.json())
+            receipt = VisibilityIntentReceipt.model_validate_json(response.content)
         except (ValueError, ValidationError) as exc:
             raise IronRagError("IronRAG visibility intent returned an invalid receipt") from exc
         receipt.validate_binding(target, request)
@@ -1421,6 +1444,7 @@ class IronRagClient:
             response = await self._request(
                 "POST",
                 f"/v1/content/libraries/{library_id}/documents",
+                retry_contention=True,
                 data=data,
                 files=files,
             )
@@ -1437,6 +1461,7 @@ class IronRagClient:
             response = await self._request(
                 "POST",
                 f"/v1/content/libraries/{library_id}/documents",
+                retry_contention=True,
                 json=json_body,
             )
 
@@ -1530,6 +1555,7 @@ class IronRagClient:
             response = await self._request(
                 "POST",
                 f"/v1/content/documents/{document_id}/revisions",
+                retry_contention=True,
                 data=data,
                 files=files,
                 timeout=self._settings.revision_create_timeout_seconds,
@@ -1562,6 +1588,7 @@ class IronRagClient:
             response = await self._request(
                 "POST",
                 f"/v1/content/documents/{document_id}/revisions",
+                retry_contention=True,
                 json=json_body,
                 timeout=self._settings.revision_create_timeout_seconds,
             )
@@ -1636,7 +1663,7 @@ class IronRagClient:
         if response.status_code >= 400:
             _raise_for_problem(response)
         try:
-            return OperationStatus.model_validate(response.json())
+            return OperationStatus.model_validate_json(response.content)
         except ValueError as exc:
             raise IronRagError("IronRAG returned a malformed operation") from exc
 

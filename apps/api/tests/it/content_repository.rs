@@ -1,7 +1,6 @@
 use crate::temp_postgres_database;
 
 use anyhow::Context;
-use chrono::Utc;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
@@ -504,7 +503,7 @@ async fn content_repository_persists_logical_document_revision_head_and_chunks()
             &pool,
             document.id,
             "deleted",
-            Some(Utc::now()),
+            Some(ironrag_contracts::Timestamp::now()),
         )
         .await
         .context("failed to update document state")?
@@ -1719,7 +1718,7 @@ async fn content_repository_tracks_mutation_idempotency_and_items() -> anyhow::R
             &pool,
             mutation.id,
             "applied",
-            Some(Utc::now()),
+            Some(ironrag_contracts::Timestamp::now()),
             None,
             None,
         )
@@ -1839,7 +1838,7 @@ async fn document_page_searches_external_key_and_display_file_name_with_keyset()
         let page1 = grid_page(
             &pool,
             fixture.library_id,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
             GridPageArgs { limit: 1, ..Default::default() },
         )
         .await
@@ -1866,7 +1865,7 @@ async fn document_page_searches_external_key_and_display_file_name_with_keyset()
         let page2 = grid_page(
             &pool,
             fixture.library_id,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
             GridPageArgs { cursor: Some(&page1_cursor), limit: 1, ..Default::default() },
         )
         .await
@@ -1891,7 +1890,7 @@ async fn document_page_searches_external_key_and_display_file_name_with_keyset()
         let page3 = grid_page(
             &pool,
             fixture.library_id,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
             GridPageArgs { cursor: Some(&page2_cursor), limit: 1, ..Default::default() },
         )
         .await
@@ -1915,7 +1914,7 @@ async fn document_page_searches_external_key_and_display_file_name_with_keyset()
                 filters: &content_document_list_repository::DocumentListFilters::default(),
                 search_ranges: &content_document_list_repository::DocumentListSearchRanges::default(
                 ),
-                snapshot_at: chrono::Utc::now(),
+                snapshot_at: ironrag_contracts::Timestamp::now(),
                 status_filter: &[],
                 id_filter: None,
             },
@@ -1941,7 +1940,7 @@ async fn document_page_searches_external_key_and_display_file_name_with_keyset()
                 filters: &content_document_list_repository::DocumentListFilters::default(),
                 search_ranges: &content_document_list_repository::DocumentListSearchRanges::default(
                 ),
-                snapshot_at: chrono::Utc::now(),
+                snapshot_at: ironrag_contracts::Timestamp::now(),
                 status_filter: &[],
                 id_filter: None,
             },
@@ -1964,7 +1963,7 @@ async fn document_page_searches_external_key_and_display_file_name_with_keyset()
                     filters: &content_document_list_repository::DocumentListFilters::default(),
                     search_ranges:
                         &content_document_list_repository::DocumentListSearchRanges::default(),
-                    snapshot_at: chrono::Utc::now(),
+                    snapshot_at: ironrag_contracts::Timestamp::now(),
                     status_filter: &[],
                     id_filter: None,
                 },
@@ -1987,7 +1986,7 @@ async fn document_page_searches_external_key_and_display_file_name_with_keyset()
                 filters: &content_document_list_repository::DocumentListFilters::default(),
                 search_ranges: &content_document_list_repository::DocumentListSearchRanges::default(
                 ),
-                snapshot_at: chrono::Utc::now(),
+                snapshot_at: ironrag_contracts::Timestamp::now(),
                 status_filter: &[],
                 id_filter: None,
             },
@@ -2013,7 +2012,7 @@ async fn document_page_searches_external_key_and_display_file_name_with_keyset()
                     filters: &content_document_list_repository::DocumentListFilters::default(),
                     search_ranges:
                         &content_document_list_repository::DocumentListSearchRanges::default(),
-                    snapshot_at: chrono::Utc::now(),
+                    snapshot_at: ironrag_contracts::Timestamp::now(),
                     status_filter: &[],
                     id_filter: None,
                 },
@@ -2029,7 +2028,7 @@ async fn document_page_searches_external_key_and_display_file_name_with_keyset()
         let empty_id_filter = grid_page(
             &pool,
             fixture.library_id,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
             GridPageArgs { limit: 10, id_filter: Some(&[]), ..Default::default() },
         )
         .await
@@ -2042,7 +2041,7 @@ async fn document_page_searches_external_key_and_display_file_name_with_keyset()
         let single_id_filter = grid_page(
             &pool,
             fixture.library_id,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
             GridPageArgs { limit: 10, id_filter: Some(&[document_ids[2]]), ..Default::default() },
         )
         .await
@@ -2065,7 +2064,7 @@ async fn document_page_searches_external_key_and_display_file_name_with_keyset()
                     filters: &content_document_list_repository::DocumentListFilters::default(),
                     search_ranges:
                         &content_document_list_repository::DocumentListSearchRanges::default(),
-                    snapshot_at: chrono::Utc::now(),
+                    snapshot_at: ironrag_contracts::Timestamp::now(),
                     status_filter: &[],
                     id_filter: None,
                 },
@@ -2156,7 +2155,7 @@ async fn document_with_no_mutation_and_no_job_is_bucketed_as_empty() -> anyhow::
                 filters: &content_document_list_repository::DocumentListFilters::default(),
                 search_ranges: &content_document_list_repository::DocumentListSearchRanges::default(
                 ),
-                snapshot_at: chrono::Utc::now(),
+                snapshot_at: ironrag_contracts::Timestamp::now(),
                 status_filter: &[],
                 id_filter: None,
             },
@@ -2183,7 +2182,7 @@ async fn document_with_no_mutation_and_no_job_is_bucketed_as_empty() -> anyhow::
         let queued_page = grid_page(
             &pool,
             fixture.library_id,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
             GridPageArgs {
                 limit: 10,
                 sort: content_document_list_repository::DocumentListSortColumn::CreatedAt,
@@ -2201,7 +2200,7 @@ async fn document_with_no_mutation_and_no_job_is_bucketed_as_empty() -> anyhow::
         let empty_page = grid_page(
             &pool,
             fixture.library_id,
-            Utc::now(),
+            ironrag_contracts::Timestamp::now(),
             GridPageArgs {
                 limit: 10,
                 sort: content_document_list_repository::DocumentListSortColumn::CreatedAt,
@@ -2257,7 +2256,7 @@ async fn operational_list_preserves_unpublished_deleted_and_hidden_documents() -
 
         let filters = content_document_list_repository::DocumentListFilters::default();
         let ranges = content_document_list_repository::DocumentListSearchRanges::default();
-        let snapshot = Utc::now();
+        let snapshot = ironrag_contracts::Timestamp::now();
         for include_deleted in [false, true] {
             let page = grid_page(&pool, fixture.library_id, snapshot, GridPageArgs { include_deleted, ..Default::default() }).await?;
             assert_eq!(page.rows.len(), if include_deleted { 4 } else { 3 });
@@ -2887,7 +2886,7 @@ async fn exact_word_count_uses_authorized_current_text() -> anyhow::Result<()> {
             count!(None).evidence.iter().all(|row| row.revision_id != predecessor),
             "retained predecessor was counted as current"
         );
-        content_document_repository::update_document_state(&pool, b, "deleted", Some(Utc::now()))
+        content_document_repository::update_document_state(&pool, b, "deleted", Some(ironrag_contracts::Timestamp::now()))
             .await?
             .context("count fixture document was not retired")?;
         assert_eq!(count!(None).total, Some(4));
@@ -3018,7 +3017,7 @@ impl Default for GridPageArgs<'_> {
 async fn grid_page_scoped(
     pool: &PgPool,
     library_id: Uuid,
-    snapshot_at: chrono::DateTime<Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
     filters: &content_document_list_repository::DocumentListFilters,
     search_ranges: &content_document_list_repository::DocumentListSearchRanges,
     args: GridPageArgs<'_>,
@@ -3049,7 +3048,7 @@ async fn grid_page_scoped(
 async fn grid_page(
     pool: &PgPool,
     library_id: Uuid,
-    snapshot_at: chrono::DateTime<Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
     args: GridPageArgs<'_>,
 ) -> anyhow::Result<content_document_list_repository::ContentDocumentListPage> {
     let filters = content_document_list_repository::DocumentListFilters::default();
@@ -3089,7 +3088,7 @@ async fn grid_scope_read(
 async fn grid_list_ids(
     pool: &PgPool,
     fixture: &ContentRepositoryFixture,
-    snapshot_at: chrono::DateTime<chrono::Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
     search: Option<&str>,
     filters: &content_document_list_repository::DocumentListFilters,
 ) -> anyhow::Result<Vec<Uuid>> {
@@ -3118,7 +3117,7 @@ struct GridFacetQuery<'a> {
 async fn grid_facet_page(
     pool: &PgPool,
     fixture: &ContentRepositoryFixture,
-    snapshot_at: chrono::DateTime<chrono::Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
     query: GridFacetQuery<'_>,
 ) -> anyhow::Result<content_document_list_repository::DocumentFacetPage> {
     content_document_list_repository::list_document_facet_rows(
@@ -3162,8 +3161,8 @@ async fn seed_grid_attempt(
     pool: &PgPool,
     fixture: &ContentRepositoryFixture,
     document_id: Uuid,
-    started_at: chrono::DateTime<Utc>,
-    finished_at: Option<chrono::DateTime<Utc>>,
+    started_at: ironrag_contracts::Timestamp,
+    finished_at: Option<ironrag_contracts::Timestamp>,
 ) -> anyhow::Result<Uuid> {
     let job = ingest_repository::create_ingest_job(
         pool,
@@ -3206,7 +3205,7 @@ struct GridAttemptSeed<'a> {
     file_name: &'a str,
     mime_type: &'a str,
     byte_size: i64,
-    started_at: chrono::DateTime<Utc>,
+    started_at: ironrag_contracts::Timestamp,
     duration_ms: i64,
 }
 
@@ -3236,7 +3235,7 @@ async fn seed_grid_dated_attempt(
         fixture,
         id,
         seed.started_at,
-        Some(seed.started_at + chrono::Duration::milliseconds(seed.duration_ms)),
+        Some(seed.started_at + time::SignedDuration::milliseconds(seed.duration_ms)),
     )
     .await?;
     Ok(id)
@@ -3247,7 +3246,7 @@ async fn collect_grid_sort_pages(
     library_id: Uuid,
     sort: content_document_list_repository::DocumentListSortColumn,
     descending: bool,
-    snapshot_at: chrono::DateTime<Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
 ) -> anyhow::Result<Vec<Uuid>> {
     use content_document_list_repository::{
         DocumentListFilters, DocumentListPageCursor, DocumentListSearchRanges,
@@ -3311,9 +3310,9 @@ async fn collect_grid_sort_pages(
 async fn seed_accounting_sorts_fixture(
     pool: &PgPool,
     fixture: &ContentRepositoryFixture,
-    snapshot: chrono::DateTime<Utc>,
+    snapshot: ironrag_contracts::Timestamp,
 ) -> anyhow::Result<(Vec<(Uuid, i64)>, Uuid)> {
-    let finish = snapshot - chrono::Duration::minutes(1);
+    let finish = snapshot - time::SignedDuration::minutes(1);
     let mut populated = Vec::new();
     for (index, milliseconds) in [2000_i64, 1000, 2000].into_iter().enumerate() {
         let id = seed_grid_document(
@@ -3331,7 +3330,7 @@ async fn seed_accounting_sorts_fixture(
             .bind(snapshot)
             .execute(pool)
             .await?;
-        let completed_at = finish + chrono::Duration::milliseconds(milliseconds);
+        let completed_at = finish + time::SignedDuration::milliseconds(milliseconds);
         let job_id = seed_grid_attempt(pool, fixture, id, finish, Some(completed_at)).await?;
         sqlx::query(
             "insert into billing_execution_cost
@@ -3376,7 +3375,7 @@ async fn seed_accounting_sorts_fixture(
 async fn assert_accounting_sort_orders(
     pool: &PgPool,
     fixture: &ContentRepositoryFixture,
-    snapshot: chrono::DateTime<Utc>,
+    snapshot: ironrag_contracts::Timestamp,
     populated: &[(Uuid, i64)],
     missing: Uuid,
 ) -> anyhow::Result<()> {
@@ -3479,7 +3478,7 @@ async fn document_page_scans_billing_rollups_once_before_pagination() -> anyhow:
                 search_statuses: &[],
                 filters: &filters,
                 search_ranges: &ranges,
-                snapshot_at: Utc::now(),
+                snapshot_at: ironrag_contracts::Timestamp::now(),
                 sort: content_document_list_repository::DocumentListSortColumn::CreatedAt,
                 sort_desc: true,
                 status_filter: &[],
@@ -3521,8 +3520,8 @@ async fn grid_cost_withholds_a_partial_charge_and_keeps_a_priced_zero() -> anyho
     let (pool, temp_database) = connect_postgres(&settings).await?;
     let fixture = ContentRepositoryFixture::create(&pool).await?;
     let result = async {
-        let snapshot = Utc::now();
-        let finish = snapshot - chrono::Duration::minutes(1);
+        let snapshot = ironrag_contracts::Timestamp::now();
+        let finish = snapshot - time::SignedDuration::minutes(1);
 
         // One observed charge plus an unresolved/unpriced call: the stored sum is
         // a lower bound, and this DTO cannot say so.
@@ -3669,7 +3668,7 @@ async fn document_grid_accounting_sorts_keep_nulls_last_and_stable_keysets() -> 
     let (pool, temp_database) = connect_postgres(&settings).await?;
     let fixture = ContentRepositoryFixture::create(&pool).await?;
     let result = async {
-        let snapshot = Utc::now();
+        let snapshot = ironrag_contracts::Timestamp::now();
         let (populated, missing) = seed_accounting_sorts_fixture(&pool, &fixture, snapshot).await?;
         assert_accounting_sort_orders(&pool, &fixture, snapshot, &populated, missing).await?;
         for column in [
@@ -3740,7 +3739,7 @@ async fn document_grid_accounting_sorts_keep_nulls_last_and_stable_keysets() -> 
             &pool,
             &fixture,
             processing,
-            snapshot - chrono::Duration::milliseconds(45_000),
+            snapshot - time::SignedDuration::milliseconds(45_000),
             None,
         )
         .await?;
@@ -3761,7 +3760,7 @@ async fn document_grid_accounting_sorts_keep_nulls_last_and_stable_keysets() -> 
             grid_list_ids(
                 &pool,
                 &fixture,
-                snapshot + chrono::Duration::seconds(1),
+                snapshot + time::SignedDuration::seconds(1),
                 None,
                 &duration_filter,
             )
@@ -3808,7 +3807,7 @@ async fn document_page_typed_filters_search_and_facets() -> anyhow::Result<()> {
                 .await?;
         let empty =
             seed_grid_document(&pool, &fixture, "grid-empty", "orphan.bin", None, 0).await?;
-        let snapshot_at = Utc::now();
+        let snapshot_at = ironrag_contracts::Timestamp::now();
 
         // Expanded literal search reaches the canonical MIME value, not just
         // the external key / display name.
@@ -4010,7 +4009,7 @@ async fn document_page_typed_filters_search_and_facets() -> anyhow::Result<()> {
 async fn grid_list_ids_with_ranges(
     pool: &PgPool,
     fixture: &ContentRepositoryFixture,
-    snapshot_at: chrono::DateTime<Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
     search_ranges: &content_document_list_repository::DocumentListSearchRanges,
 ) -> anyhow::Result<Vec<Uuid>> {
     let filters = content_document_list_repository::DocumentListFilters::default();
@@ -4029,7 +4028,7 @@ async fn grid_list_ids_with_ranges(
 async fn grid_facet_page_with_ranges(
     pool: &PgPool,
     fixture: &ContentRepositoryFixture,
-    snapshot_at: chrono::DateTime<Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
     column: content_document_list_repository::DocumentFacetColumn,
     search_ranges: &content_document_list_repository::DocumentListSearchRanges,
     limit: u32,
@@ -4135,8 +4134,8 @@ async fn document_page_search_ranges_match_displayed_size_duration_and_dates() -
     let (pool, temp_database) = connect_postgres(&settings).await?;
     let fixture = ContentRepositoryFixture::create(&pool).await?;
     let result = async {
-        let snapshot = Utc::now();
-        let finish = snapshot - chrono::Duration::minutes(5);
+        let snapshot = ironrag_contracts::Timestamp::now();
+        let finish = snapshot - time::SignedDuration::minutes(5);
         let a = seed_grid_dated_attempt(
             &pool,
             &fixture,
@@ -4158,7 +4157,7 @@ async fn document_page_search_ranges_match_displayed_size_duration_and_dates() -
                 file_name: "range-b.txt",
                 mime_type: "text/plain",
                 byte_size: 64,
-                started_at: finish - chrono::Duration::hours(1),
+                started_at: finish - time::SignedDuration::hours(1),
                 duration_ms: 500,
             },
         )
@@ -4185,8 +4184,8 @@ async fn document_page_search_ranges_match_displayed_size_duration_and_dates() -
         // Date range matches the upload instant OR the displayed finish.
         let date_ranges = DocumentListSearchRanges {
             date: Some((
-                finish - chrono::Duration::seconds(10),
-                finish + chrono::Duration::minutes(3),
+                finish - time::SignedDuration::seconds(10),
+                finish + time::SignedDuration::minutes(3),
             )),
             ..Default::default()
         };
@@ -4271,8 +4270,8 @@ async fn cost_facet_guard_scans_full_scope_not_just_the_returned_page() -> anyho
     let (pool, temp_database) = connect_postgres(&settings).await?;
     let fixture = ContentRepositoryFixture::create(&pool).await?;
     let result = async {
-        let snapshot = Utc::now();
-        let finish = snapshot - chrono::Duration::minutes(1);
+        let snapshot = ironrag_contracts::Timestamp::now();
+        let finish = snapshot - time::SignedDuration::minutes(1);
         let mut docs = Vec::new();
         for (index, total) in [(0_i64, 1_i64), (1, 5), (2, 9)] {
             let id = seed_grid_document(
@@ -4436,7 +4435,7 @@ async fn list_scope_health_is_observable_with_zero_rows() -> anyhow::Result<()> 
     let (pool, temp_database) = connect_postgres(&settings).await?;
     let fixture = ContentRepositoryFixture::create(&pool).await?;
     let result = async {
-        let snapshot = Utc::now();
+        let snapshot = ironrag_contracts::Timestamp::now();
         let filters = DocumentListFilters::default();
         let ranges = DocumentListSearchRanges::default();
 
@@ -4503,8 +4502,8 @@ async fn list_scope_total_respects_cost_filter() -> anyhow::Result<()> {
     let (pool, temp_database) = connect_postgres(&settings).await?;
     let fixture = ContentRepositoryFixture::create(&pool).await?;
     let result = async {
-        let snapshot = Utc::now();
-        let finish = snapshot - chrono::Duration::minutes(1);
+        let snapshot = ironrag_contracts::Timestamp::now();
+        let finish = snapshot - time::SignedDuration::minutes(1);
         for (index, total) in [(0_i64, 5_i64), (1, 5), (2, 5), (3, 9)] {
             let id = seed_grid_document(
                 &pool,
@@ -4598,7 +4597,7 @@ async fn non_cost_facet_is_available_and_reconciling_when_dirty() -> anyhow::Res
     let (pool, temp_database) = connect_postgres(&settings).await?;
     let fixture = ContentRepositoryFixture::create(&pool).await?;
     let result = async {
-        let snapshot = Utc::now();
+        let snapshot = ironrag_contracts::Timestamp::now();
         for (index, name) in [(0, "facet-a.txt"), (1, "facet-b.txt")] {
             seed_grid_document(
                 &pool,
@@ -4699,8 +4698,8 @@ async fn list_page_scope_and_rows_share_one_snapshot_across_dirty_generation() -
     let (pool, temp_database) = connect_postgres(&settings).await?;
     let fixture = ContentRepositoryFixture::create(&pool).await?;
     let result = async {
-        let snapshot = Utc::now();
-        let finish = snapshot - chrono::Duration::minutes(1);
+        let snapshot = ironrag_contracts::Timestamp::now();
+        let finish = snapshot - time::SignedDuration::minutes(1);
         let id = seed_grid_document(
             &pool,
             &fixture,
@@ -4800,7 +4799,7 @@ async fn list_page_scope_and_rows_share_one_snapshot_across_dirty_generation() -
 async fn grid_facet_page_hinted(
     pool: &PgPool,
     fixture: &ContentRepositoryFixture,
-    snapshot_at: chrono::DateTime<Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
     column: content_document_list_repository::DocumentFacetColumn,
     facet_search: Option<&str>,
     facet_search_statuses: &[String],
@@ -4845,8 +4844,8 @@ async fn document_facet_typed_hints_match_own_displayed_values() -> anyhow::Resu
     let (pool, temp_database) = connect_postgres(&settings).await?;
     let fixture = ContentRepositoryFixture::create(&pool).await?;
     let result = async {
-        let snapshot = Utc::now();
-        let finish = snapshot - chrono::Duration::minutes(5);
+        let snapshot = ironrag_contracts::Timestamp::now();
+        let finish = snapshot - time::SignedDuration::minutes(5);
         let _a = seed_grid_dated_attempt(
             &pool,
             &fixture,
@@ -4868,7 +4867,7 @@ async fn document_facet_typed_hints_match_own_displayed_values() -> anyhow::Resu
                 file_name: "hint-b.txt",
                 mime_type: "text/plain",
                 byte_size: 64,
-                started_at: finish - chrono::Duration::hours(1),
+                started_at: finish - time::SignedDuration::hours(1),
                 duration_ms: 500,
             },
         )
@@ -4878,7 +4877,7 @@ async fn document_facet_typed_hints_match_own_displayed_values() -> anyhow::Resu
             seed_grid_document(&pool, &fixture, "hint-empty", "hint-empty.bin", None, 0).await?;
         sqlx::query("update content_document set created_at = $2 where id = $1")
             .bind(empty)
-            .bind(finish - chrono::Duration::hours(2))
+            .bind(finish - time::SignedDuration::hours(2))
             .execute(&pool)
             .await?;
 
@@ -4927,8 +4926,8 @@ async fn document_facet_typed_hints_match_own_displayed_values() -> anyhow::Resu
         // A range that contains A's *finish* but not its *upload* selects
         // nothing on UploadedAt (own timestamp only) and A on FinishedAt.
         let finished_only = (
-            (finish + chrono::Duration::seconds(1)).to_rfc3339(),
-            (finish + chrono::Duration::seconds(200)).to_rfc3339(),
+            (finish + time::SignedDuration::seconds(1)).to_rfc3339(),
+            (finish + time::SignedDuration::seconds(200)).to_rfc3339(),
         );
         let uploaded = grid_facet_page_hinted(
             &pool,
@@ -5074,7 +5073,7 @@ async fn collect_status_keyset_ids(
     library_id: Uuid,
     descending: bool,
     limit: u32,
-    snapshot_at: chrono::DateTime<Utc>,
+    snapshot_at: ironrag_contracts::Timestamp,
 ) -> anyhow::Result<Vec<Uuid>> {
     use content_document_list_repository::{
         DocumentListFilters, DocumentListPageCursor, DocumentListSearchRanges,
@@ -5138,7 +5137,7 @@ async fn document_status_asc_keyset_does_not_skip_or_repeat_equal_status_rows() 
     let (pool, temp_database) = connect_postgres(&settings).await?;
     let fixture = ContentRepositoryFixture::create(&pool).await?;
     let result = async {
-        let snapshot = Utc::now();
+        let snapshot = ironrag_contracts::Timestamp::now();
         let mut seeded = Vec::new();
         for index in 0..7_i64 {
             let id = seed_grid_document(
@@ -5152,7 +5151,7 @@ async fn document_status_asc_keyset_does_not_skip_or_repeat_equal_status_rows() 
             .await?;
             // Three created_at clusters, so equal-status rows tie on
             // created_at and only the id tie-break distinguishes them.
-            let created = snapshot - chrono::Duration::seconds(index % 3);
+            let created = snapshot - time::SignedDuration::seconds(index % 3);
             sqlx::query("update content_document set created_at = $2 where id = $1")
                 .bind(id)
                 .bind(created)

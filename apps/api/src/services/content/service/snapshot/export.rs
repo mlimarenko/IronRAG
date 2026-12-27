@@ -95,7 +95,7 @@ where
         schema_version: SNAPSHOT_SCHEMA_VERSION,
         library_id,
         library_slug,
-        exported_at: chrono::Utc::now(),
+        exported_at: ironrag_contracts::Timestamp::now(),
         source_version: env!("CARGO_PKG_VERSION").to_string(),
         include_kinds: include.to_vec(),
         postgres_tables: export_plan.manifest_postgres_tables.clone(),

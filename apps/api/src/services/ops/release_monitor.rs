@@ -1,9 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use time::SignedDuration;
 use tokio::sync::RwLock;
 
 const RELEASE_CHECK_TIMEOUT_SECONDS: u64 = 5;
@@ -23,7 +23,7 @@ pub struct ReleaseUpdateSnapshot {
     pub latest_version: Option<String>,
     pub release_url: Option<String>,
     pub repository_url: String,
-    pub checked_at: DateTime<Utc>,
+    pub checked_at: ironrag_contracts::Timestamp,
 }
 
 #[derive(Clone)]
@@ -65,10 +65,10 @@ impl ReleaseMonitorService {
     async fn read_fresh_snapshot(&self, current_version: &str) -> Option<ReleaseUpdateSnapshot> {
         self.read_cached_snapshot(current_version).await.filter(|snapshot| {
             snapshot.checked_at
-                + ChronoDuration::hours(
+                + SignedDuration::hours(
                     i64::try_from(self.check_interval_hours).unwrap_or(i64::MAX),
                 )
-                > Utc::now()
+                > ironrag_contracts::Timestamp::now()
         })
     }
 
@@ -107,7 +107,7 @@ async fn fetch_release_update(
     .json::<Vec<GithubTagPayload>>()
     .await?;
 
-    let checked_at = Utc::now();
+    let checked_at = ironrag_contracts::Timestamp::now();
     let latest = select_latest_release_version(tags.iter().map(|tag| tag.name.as_str()));
 
     let Some(latest) = latest else {
@@ -145,7 +145,7 @@ fn unknown_release_update(current_version: &str, repository: &str) -> ReleaseUpd
         latest_version: None,
         release_url: None,
         repository_url: release_repository_url(repository),
-        checked_at: Utc::now(),
+        checked_at: ironrag_contracts::Timestamp::now(),
     }
 }
 

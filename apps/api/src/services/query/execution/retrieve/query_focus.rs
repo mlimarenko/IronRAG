@@ -1,13 +1,10 @@
-use chrono::Datelike;
-
 use super::super::chunk_support::document_has_exact_readable_revision;
 use super::{
-    BTreeSet, DateTime, EntityRole, HashMap, KnowledgeDocumentRow,
-    LINKED_ANCHOR_CONTEXT_PREFIX_CHARS, LINKED_ANCHOR_CONTEXT_QUERY_CAP,
-    LINKED_ANCHOR_CONTEXT_QUERY_PREFIX_CHARS, LiteralKind, QueryAct, QueryIR, QueryScope,
-    RuntimeMatchedChunk, RuntimeQueryPlan, TemporalConstraint, Utc, Uuid, common_prefix_char_count,
-    normalized_alnum_token_sequence, normalized_alnum_tokens,
-    query_ir_has_focused_document_answer_intent,
+    BTreeSet, EntityRole, HashMap, KnowledgeDocumentRow, LINKED_ANCHOR_CONTEXT_PREFIX_CHARS,
+    LINKED_ANCHOR_CONTEXT_QUERY_CAP, LINKED_ANCHOR_CONTEXT_QUERY_PREFIX_CHARS, LiteralKind,
+    QueryAct, QueryIR, QueryScope, RuntimeMatchedChunk, RuntimeQueryPlan, TemporalConstraint,
+    Timestamp, Uuid, common_prefix_char_count, normalized_alnum_token_sequence,
+    normalized_alnum_tokens, query_ir_has_focused_document_answer_intent,
 };
 
 pub(crate) fn query_ir_lexical_focus_queries(query_ir: &QueryIR) -> Vec<String> {
@@ -274,14 +271,11 @@ pub(super) fn temporal_constraint_focus_values(temporal: &TemporalConstraint) ->
     values
 }
 
-pub(super) fn parse_temporal_bound(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value).ok().map(|parsed| parsed.with_timezone(&Utc))
+pub(super) fn parse_temporal_bound(value: &str) -> Option<Timestamp> {
+    value.parse().ok()
 }
 
-pub(super) fn temporal_bound_prefixes(
-    start: DateTime<Utc>,
-    end: Option<DateTime<Utc>>,
-) -> Vec<String> {
+pub(super) fn temporal_bound_prefixes(start: Timestamp, end: Option<Timestamp>) -> Vec<String> {
     const MAX_TEMPORAL_PREFIXES: usize = 8;
 
     let mut prefixes = Vec::new();
@@ -294,9 +288,10 @@ pub(super) fn temporal_bound_prefixes(
         prefixes.push(value);
     };
 
-    let day_prefix = iso_day_prefix(start);
-    let month_prefix = iso_month_prefix(start.year(), start.month());
-    let range_seconds = end.map(|end| end.signed_duration_since(start).num_seconds());
+    let date = start.as_utc().date();
+    let day_prefix = date.to_string();
+    let month_prefix = iso_month_prefix(date.year(), date.month());
+    let range_seconds = end.map(|end| (end - start).whole_seconds());
     let single_day_range = range_seconds.is_some_and(|seconds| seconds > 0 && seconds <= 86_400);
 
     if single_day_range {
@@ -304,12 +299,20 @@ pub(super) fn temporal_bound_prefixes(
         push_unique(month_prefix, &mut prefixes);
     } else {
         if let Some(end) = end {
-            let month_span = temporal_month_span(start, end);
+            let end = end.as_utc().date();
+            let month_span = (end.year() - date.year()) * 12 + i32::from(u8::from(end.month()))
+                - i32::from(u8::from(date.month()));
             if month_span > 6 {
-                push_unique(format!("{:04}", start.year()), &mut prefixes);
+                push_unique(format!("{:04}", date.year()), &mut prefixes);
             }
-            for (year, month) in temporal_month_prefix_range(start, end) {
+            let (mut year, mut month, _) = date.to_calendar_date();
+            for _ in 0..month_span {
+                if prefixes.len() == MAX_TEMPORAL_PREFIXES {
+                    break;
+                }
                 push_unique(iso_month_prefix(year, month), &mut prefixes);
+                year += i32::from(month == time::Month::December);
+                month = month.next();
             }
         }
         push_unique(month_prefix, &mut prefixes);
@@ -319,41 +322,8 @@ pub(super) fn temporal_bound_prefixes(
     prefixes
 }
 
-pub(super) fn temporal_month_prefix_range(
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-) -> impl Iterator<Item = (i32, u32)> {
-    let end_key = (end.year(), end.month());
-    let mut year = start.year();
-    let mut month = start.month();
-    std::iter::from_fn(move || {
-        if (year, month) >= end_key {
-            return None;
-        }
-        let current = (year, month);
-        (year, month) = next_month(year, month);
-        Some(current)
-    })
-    .take(12)
-}
-
-pub(super) fn temporal_month_span(start: DateTime<Utc>, end: DateTime<Utc>) -> i32 {
-    let years = end.year().saturating_sub(start.year());
-    let end_month = i32::try_from(end.month()).unwrap_or(12);
-    let start_month = i32::try_from(start.month()).unwrap_or(1);
-    years.saturating_mul(12).saturating_add(end_month.saturating_sub(start_month))
-}
-
-pub(super) const fn next_month(year: i32, month: u32) -> (i32, u32) {
-    if month >= 12 { (year + 1, 1) } else { (year, month + 1) }
-}
-
-pub(super) fn iso_day_prefix(value: DateTime<Utc>) -> String {
-    format!("{:04}-{:02}-{:02}", value.year(), value.month(), value.day())
-}
-
-pub(super) fn iso_month_prefix(year: i32, month: u32) -> String {
-    format!("{year:04}-{month:02}")
+fn iso_month_prefix(year: i32, month: time::Month) -> String {
+    format!("{year:04}-{:02}", u8::from(month))
 }
 
 pub(crate) fn query_ir_focus_search_queries(

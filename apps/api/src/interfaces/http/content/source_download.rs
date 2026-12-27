@@ -325,7 +325,7 @@ mod tests {
             document_hint: None,
             storage_key: Some("content/snapshot".to_string()),
             created_by_principal_id: None,
-            created_at: chrono::Utc::now(),
+            created_at: ironrag_contracts::Timestamp::now(),
         };
 
         assert_eq!(

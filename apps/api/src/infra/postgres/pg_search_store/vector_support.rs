@@ -309,14 +309,18 @@ pub(super) struct PgHnswSearchParams {
     pub(super) scan_mem_multiplier: u64,
 }
 
-pub(super) const HNSW_SEARCH_CONFIG_SQL: &str = "select
+#[derive(Clone, Copy)]
+pub(super) enum VectorPlan {
+    PrimaryChunk,
+    Session,
+}
+
+const HNSW_SEARCH_CONFIG_SQL: &str = "select
     set_config('hnsw.ef_search', $1, true),
     set_config('hnsw.iterative_scan', 'strict_order', true),
     set_config('hnsw.max_scan_tuples', $2, true),
-    set_config('hnsw.scan_mem_multiplier', $3, true)";
-
-const CHUNK_VECTOR_FORCE_CUSTOM_PLAN_SQL: &str =
-    "select set_config('plan_cache_mode', 'force_custom_plan', true)";
+    set_config('hnsw.scan_mem_multiplier', $3, true),
+    case when $4 then set_config('plan_cache_mode', 'force_custom_plan', true) end";
 
 pub(super) fn pg_hnsw_search_params_from_overrides(
     n_probe: Option<u64>,
@@ -396,6 +400,7 @@ pub(super) fn should_run_exact_document_rescue(
 pub(super) async fn configure_hnsw_search(
     transaction: &mut Transaction<'_, Postgres>,
     params: PgHnswSearchParams,
+    plan: VectorPlan,
 ) -> anyhow::Result<()> {
     // pgvector applies ordinary filters after an approximate HNSW scan. During
     // a rebuild, opaque staging rows share the dimension shard with active
@@ -406,23 +411,10 @@ pub(super) async fn configure_hnsw_search(
         .bind(params.ef_search.to_string())
         .bind(params.max_scan_tuples.to_string())
         .bind(params.scan_mem_multiplier.to_string())
+        .bind(matches!(plan, VectorPlan::PrimaryChunk))
         .execute(&mut **transaction)
         .await
         .context("failed to configure filtered HNSW search")?;
-    Ok(())
-}
-
-/// Keeps the parameter-sensitive primary chunk query on its measured custom
-/// plan. This is deliberately separate from [`configure_hnsw_search`]: the
-/// latter also serves document-diversity and entity ANN paths whose approximate
-/// candidate sets must not inherit a new plan policy without their own proof.
-pub(super) async fn force_custom_chunk_vector_plan(
-    transaction: &mut Transaction<'_, Postgres>,
-) -> anyhow::Result<()> {
-    sqlx::query(CHUNK_VECTOR_FORCE_CUSTOM_PLAN_SQL)
-        .execute(&mut **transaction)
-        .await
-        .context("failed to force a custom primary chunk-vector plan")?;
     Ok(())
 }
 
@@ -595,39 +587,14 @@ pub(super) fn quote_identifier(identifier: &str) -> anyhow::Result<String> {
     Ok(format!("\"{}\"", identifier.replace('"', "\"\"")))
 }
 
-pub(super) fn pgvector_literal(vector: &[f32]) -> anyhow::Result<String> {
-    anyhow::ensure!(!vector.is_empty(), "vector literal must not be empty");
-    let mut out = String::from("[");
-    for (idx, value) in vector.iter().enumerate() {
-        anyhow::ensure!(value.is_finite(), "vector literal contains non-finite value");
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str(&value.to_string());
-    }
-    out.push(']');
-    Ok(out)
+pub(super) fn pg_embedding(vector: &[f32]) -> anyhow::Result<pgvector::Vector> {
+    anyhow::ensure!(!vector.is_empty(), "vector must not be empty");
+    anyhow::ensure!(vector.iter().all(|v| v.is_finite()), "vector contains non-finite value");
+    Ok(vector.to_vec().into())
 }
 
-fn parse_pgvector_text(value: &str) -> anyhow::Result<Vec<f32>> {
-    let trimmed = value.trim().trim_start_matches('[').trim_end_matches(']');
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    trimmed
-        .split(',')
-        .map(|part| {
-            part.trim()
-                .parse::<f32>()
-                .with_context(|| format!("failed to parse pgvector component {part:?}"))
-        })
-        .collect()
-}
-
-pub(super) fn chunk_vector_from_pg(
-    row: PgChunkVectorRow,
-) -> anyhow::Result<KnowledgeChunkVectorRow> {
-    Ok(KnowledgeChunkVectorRow {
+pub(super) fn chunk_vector_from_pg(row: PgChunkVectorRow) -> KnowledgeChunkVectorRow {
+    KnowledgeChunkVectorRow {
         vector_id: row.vector_id,
         workspace_id: row.workspace_id,
         library_id: row.library_id,
@@ -636,18 +603,16 @@ pub(super) fn chunk_vector_from_pg(
         embedding_model_key: row.embedding_model_key,
         vector_kind: row.vector_kind,
         dimensions: row.dimensions,
-        vector: parse_pgvector_text(&row.vector_text)?,
+        vector: row.embedding.into(),
         freshness_generation: row.freshness_generation,
         created_at: row.created_at,
         occurred_at: row.occurred_at,
         occurred_until: row.occurred_until,
-    })
+    }
 }
 
-pub(super) fn entity_vector_from_pg(
-    row: PgEntityVectorRow,
-) -> anyhow::Result<KnowledgeEntityVectorRow> {
-    Ok(KnowledgeEntityVectorRow {
+pub(super) fn entity_vector_from_pg(row: PgEntityVectorRow) -> KnowledgeEntityVectorRow {
+    KnowledgeEntityVectorRow {
         vector_id: row.vector_id,
         workspace_id: row.workspace_id,
         library_id: row.library_id,
@@ -655,8 +620,8 @@ pub(super) fn entity_vector_from_pg(
         embedding_model_key: row.embedding_model_key,
         vector_kind: row.vector_kind,
         dimensions: row.dimensions,
-        vector: parse_pgvector_text(&row.vector_text)?,
+        vector: row.embedding.into(),
         freshness_generation: row.freshness_generation,
         created_at: row.created_at,
-    })
+    }
 }

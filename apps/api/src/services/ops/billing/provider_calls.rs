@@ -265,7 +265,7 @@ impl BillingService {
             &mut *transaction,
             provider_call_id,
             "completed",
-            Some(Utc::now()),
+            Some(ironrag_contracts::Timestamp::now()),
         )
         .await
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?
@@ -308,7 +308,7 @@ impl BillingService {
                 &mut *transaction,
                 provider_call_id,
                 call_state,
-                Some(Utc::now()),
+                Some(ironrag_contracts::Timestamp::now()),
             )
             .await
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?
@@ -455,7 +455,7 @@ impl BillingService {
                 model_catalog_id: model_catalog.id,
                 call_kind: &command.call_kind,
                 call_state: "completed",
-                completed_at: Some(Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -548,7 +548,7 @@ impl BillingService {
                     currency_code: pricing.currency_code.clone(),
                     unit_price,
                     total_price,
-                    priced_at: Some(Utc::now()),
+                    priced_at: Some(ironrag_contracts::Timestamp::now()),
                 },
             )
             .await

@@ -37,8 +37,6 @@ and this module reacts to that terminal state (ready = success,
 superseded/canceled = defer to next sweep, failed = propagate).
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 from collections.abc import Mapping

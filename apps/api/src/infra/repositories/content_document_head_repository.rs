@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{Executor, FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -189,7 +189,7 @@ pub struct ContentDocumentHeadRow {
     pub readable_revision_id: Option<Uuid>,
     pub latest_mutation_id: Option<Uuid>,
     pub latest_successful_attempt_id: Option<Uuid>,
-    pub head_updated_at: DateTime<Utc>,
+    pub head_updated_at: Timestamp,
     pub document_summary: Option<String>,
 }
 
@@ -200,7 +200,7 @@ pub(crate) struct ContentDocumentReadSnapshot {
     pub(crate) workspace_id: Uuid,
     pub(crate) library_id: Uuid,
     pub(crate) document_state: String,
-    pub(crate) deleted_at: Option<DateTime<Utc>>,
+    pub(crate) deleted_at: Option<Timestamp>,
     pub(crate) suppressed: bool,
     pub(crate) source_file_name: Option<String>,
     pub(crate) external_key: String,
@@ -849,7 +849,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{ContentDocumentHeadRow, ContentDocumentReadSnapshot};
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
     use uuid::Uuid;
 
     fn published_snapshot() -> ContentDocumentReadSnapshot {
@@ -863,7 +863,7 @@ mod tests {
                 readable_revision_id: Some(revision_id),
                 latest_mutation_id: Some(Uuid::new_v4()),
                 latest_successful_attempt_id: Some(Uuid::new_v4()),
-                head_updated_at: Utc::now(),
+                head_updated_at: Timestamp::now(),
                 document_summary: None,
             },
             workspace_id: Uuid::new_v4(),
@@ -908,7 +908,7 @@ mod tests {
         assert!(!original.has_same_publication(&current));
 
         let mut current = original.clone();
-        current.deleted_at = Some(Utc::now());
+        current.deleted_at = Some(Timestamp::now());
         current.document_state = "deleted".to_owned();
         assert!(!original.has_same_publication(&current));
     }

@@ -6,8 +6,6 @@ routing, policy, sync loop, state cursor, FastAPI server, pidfile,
 observability — is reused from ``ironrag_connector``.
 """
 
-from __future__ import annotations
-
 from ...registry import SourcePlugin
 from ...routing import PolicyOverrides
 from .adapter import BookStackAdapter
@@ -23,7 +21,7 @@ def build_bookstack_adapter(
     return BookStackAdapter(settings, policies)
 
 
-PLUGIN = SourcePlugin(
+PLUGIN: SourcePlugin = SourcePlugin(
     "bookstack",
     BookStackSettings,
     build_bookstack_adapter,

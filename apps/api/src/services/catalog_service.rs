@@ -236,7 +236,7 @@ async fn settle_catalog_delete_operation(
             UpdateAsyncOperationCommand {
                 operation_id,
                 status: status.to_string(),
-                completed_at: Some(chrono::Utc::now()),
+                completed_at: Some(ironrag_contracts::Timestamp::now()),
                 failure_code,
             },
         )

@@ -117,8 +117,8 @@ impl ContentService {
                         chunk_count: 0,
                         typed_fact_count: counts.typed_fact_count,
                         outline_json: serde_json::Value::Null,
-                        prepared_at: chrono::Utc::now(),
-                        updated_at: chrono::Utc::now(),
+                        prepared_at: ironrag_contracts::Timestamp::now(),
+                        updated_at: ironrag_contracts::Timestamp::now(),
                     }
                 })
             });

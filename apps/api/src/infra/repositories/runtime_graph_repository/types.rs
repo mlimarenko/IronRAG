@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -17,7 +17,7 @@ pub struct RuntimeGraphFilteredArtifactRow {
     pub filter_reason: String,
     pub summary: Option<String>,
     pub metadata_json: serde_json::Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, utoipa::ToSchema)]
@@ -34,8 +34,8 @@ pub struct RuntimeGraphNodeRow {
     pub metadata_json: serde_json::Value,
     pub support_count: i32,
     pub projection_version: i64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, utoipa::ToSchema)]
@@ -53,8 +53,8 @@ pub struct RuntimeGraphEdgeRow {
     pub support_count: i32,
     pub metadata_json: serde_json::Value,
     pub projection_version: i64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Lean projection of a graph node for adjacency-only consumers (community
@@ -108,8 +108,8 @@ pub struct RuntimeGraphQueryNodeRow {
     pub summary: Option<String>,
     pub support_count: i32,
     pub projection_version: i64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Slim edge row for the query-time graph index. Drops `metadata_json`
@@ -136,8 +136,8 @@ pub struct RuntimeGraphQueryEdgeRow {
     pub weight: Option<f64>,
     pub support_count: i32,
     pub projection_version: i64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, utoipa::ToSchema)]
@@ -155,7 +155,7 @@ pub struct RuntimeGraphEvidenceRow {
     pub page_ref: Option<String>,
     pub evidence_text: String,
     pub confidence_score: Option<f64>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, utoipa::ToSchema)]
@@ -178,7 +178,7 @@ pub struct RuntimeGraphEvidenceLifecycleRow {
     pub page_ref: Option<String>,
     pub evidence_text: String,
     pub confidence_score: Option<f64>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// A graph-evidence query with explicit lane provenance.

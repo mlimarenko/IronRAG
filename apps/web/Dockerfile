@@ -1,7 +1,7 @@
-FROM node:26.15.1-bookworm AS builder
+FROM node:26.15.1-trixie-slim AS builder
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm install -g "$(node -p 'require("./package.json").packageManager')" && npm ci
 
 # No default: the build identity is baked into the bundle, so an unset value
 # must stop the build rather than let vite.config.ts fall back to the

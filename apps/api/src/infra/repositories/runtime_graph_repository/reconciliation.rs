@@ -26,7 +26,7 @@
 //! attempt identity lives in the extraction JSON and the owner link, exactly as
 //! the graph-extraction pipeline writes it.
 
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -143,7 +143,7 @@ pub async fn terminalize_runtime_rows_for_attempt(
 /// Returns any `SQLx` error raised while updating the runtime rows.
 pub async fn reconcile_orphan_runtime_rows_once(
     postgres: &PgPool,
-    stale_before: DateTime<Utc>,
+    stale_before: Timestamp,
     batch_limit: u32,
 ) -> Result<OrphanRuntimeCounts, sqlx::Error> {
     let limit = i64::from(batch_limit.max(1));

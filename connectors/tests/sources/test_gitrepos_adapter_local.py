@@ -238,6 +238,7 @@ async def test_fetch_returns_blob_payload(
 ) -> None:
     repo = tmp_repo_factory("payload")
     repo.write("hello.md", "# Hi\nThe quick brown fox.")
+    repo.write("archive:report.md?draft", "draft")
     repo.commit("init")
 
     repos_yaml = write_repos_yaml(
@@ -263,6 +264,10 @@ async def test_fetch_returns_blob_payload(
     assert item.file_name == "hello.md"
     assert item.title == "payload:main — hello.md"
     assert item.document_hint == "payload:main:hello.md"
+    unusual_ref = next(r for r in refs if r.routing_facts["path"] == "archive:report.md?draft")
+    unusual = await adapter.fetch(unusual_ref)
+    assert isinstance(unusual, SourceFetchMaterialized)
+    assert unusual.item.mime_type == "text/plain"
 
 
 async def test_change_token_advances_on_content_change(

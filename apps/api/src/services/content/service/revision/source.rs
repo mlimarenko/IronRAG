@@ -480,8 +480,7 @@ mod tests {
             extract_chunk_temporal_bounds(&output.content_text)
         };
         let timed = "[unit_id=42 occurred_at=2026-03-01T01:00:00.123+01:00] fields: body=example";
-        let at =
-            DateTime::parse_from_rfc3339("2026-03-01T00:00:00.123Z").unwrap().with_timezone(&Utc);
+        let at = "2026-03-01T00:00:00.123Z".parse::<Timestamp>().unwrap();
         assert_eq!(derived_bounds(timed), Some((at, at)));
         assert_eq!(
             derived_bounds(

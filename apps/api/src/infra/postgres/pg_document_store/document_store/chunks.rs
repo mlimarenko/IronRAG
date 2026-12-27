@@ -390,8 +390,8 @@ impl PgDocumentStore {
         revision_id: Uuid,
         direction: SourceSliceDirection,
         limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
+        temporal_start: Option<Timestamp>,
+        temporal_end: Option<Timestamp>,
         release_marker_required: bool,
     ) -> anyhow::Result<Vec<KnowledgeStructuredBlockRow>> {
         if limit == 0 || temporal_start.zip(temporal_end).is_some_and(|(start, end)| start >= end) {
@@ -404,7 +404,7 @@ impl PgDocumentStore {
         // PostgreSQL would round a fractional second up to the exclusive end.
         // Compare [UTC seconds, nanoseconds] and let timestamptz handle only the offset.
         let event_key =
-            |at: DateTime<Utc>| [at.timestamp(), i64::from(at.timestamp_subsec_nanos())];
+            |at: Timestamp| [at.as_utc().unix_timestamp(), i64::from(at.as_utc().nanosecond())];
         sqlx::query_as::<_, KnowledgeStructuredBlockRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {STRUCTURED_BLOCK_COLUMNS}
              FROM (

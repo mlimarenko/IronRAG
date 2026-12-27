@@ -186,7 +186,13 @@ service health again after the upgrade.
 
 ### Upgrade bundled PostgreSQL to 19
 
-New installations use PostgreSQL 19 and pgvector 0.8.7. PostgreSQL 18 needs
+New installations use PostgreSQL 19 and pgvector 1.0.0. Replacing the image
+does not upgrade the extension in an existing database. After installing
+the new image, review the [pgvector upgrade notes](https://github.com/pgvector/pgvector#10)
+and run `ALTER EXTENSION vector UPDATE;` as the extension owner in each
+IronRAG database. Check `SELECT extversion FROM pg_extension WHERE extname = 'vector';`.
+
+PostgreSQL 18 needs
 a logical migration to a new volume. For external PostgreSQL, follow the
 provider's major upgrade procedure and check pgvector compatibility.
 

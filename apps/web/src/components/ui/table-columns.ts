@@ -1,7 +1,7 @@
 export const TABLE_COLUMN_MIN_WIDTH = 80
 export const TABLE_COLUMN_MAX_WIDTH = 600
-export const TABLE_COLUMN_DEFAULT_WIDTH = 160
-export const TABLE_COLUMN_PINNED_RESERVE = 88
+const TABLE_COLUMN_DEFAULT_WIDTH = 160
+const TABLE_COLUMN_PINNED_RESERVE = 88
 
 /**
  * The persisted, user-owned layout of a table. Arrays keep the value JSON-safe

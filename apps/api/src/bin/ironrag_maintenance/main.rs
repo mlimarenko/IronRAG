@@ -164,7 +164,7 @@ enum AuditCommand {
         /// Keyset cursor timestamp returned by the previous page. Must be
         /// supplied together with `--before-id`.
         #[arg(long)]
-        before_created_at: Option<chrono::DateTime<chrono::Utc>>,
+        before_created_at: Option<ironrag_contracts::Timestamp>,
         /// Keyset cursor UUID returned by the previous page. Must be supplied
         /// together with `--before-created-at`.
         #[arg(long)]
@@ -571,7 +571,7 @@ enum RebuildCommand {
         fence_writers: bool,
         /// Required future absolute UTC cutoff for the writer fence.
         #[arg(long, requires = "fence_writers")]
-        fence_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        fence_deadline: Option<ironrag_contracts::Timestamp>,
     },
     /// Recompute entity vectors using the active embed_chunk binding.
     /// The provider may charge again if you repeat the command.
@@ -679,9 +679,9 @@ async fn main() -> Result<()> {
             fence_deadline: Some(deadline),
             ..
         }) => {
-            let remaining = (*deadline - chrono::Utc::now())
-                .to_std()
-                .context("writer fence deadline must be in the future")?;
+            let remaining =
+                std::time::Duration::try_from(*deadline - ironrag_contracts::Timestamp::now())
+                    .context("writer fence deadline must be in the future")?;
             if remaining.is_zero() {
                 bail!("writer fence deadline must be in the future");
             }

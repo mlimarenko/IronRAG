@@ -457,7 +457,9 @@ pub(crate) async fn lock_active_financial_scope(
     if !financial_scope_matches(scope, &state) {
         return Err(FinancialAdmissionError::InvalidScope);
     }
-    if state.state != FinancialAdmissionState::Active || state.cutoff <= chrono::Utc::now() {
+    if state.state != FinancialAdmissionState::Active
+        || state.cutoff <= ironrag_contracts::Timestamp::now()
+    {
         return Err(FinancialAdmissionError::NotActive);
     }
     // Before any counter moves: this attempt is only for a caller the grant
@@ -596,7 +598,7 @@ mod financial_configuration_tests {
             provider_id: Uuid::new_v4(),
             scope_id: Uuid::new_v4(),
             policy_fingerprint: String::new(),
-            cutoff: chrono::Utc::now(),
+            cutoff: ironrag_contracts::Timestamp::now(),
             state,
             grant_microusd: 100,
             global_limit: 2,

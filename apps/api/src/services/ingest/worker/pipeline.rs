@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use anyhow::Context;
-use chrono::Utc;
+
 use tracing::{Instrument as _, info, warn};
 
 use crate::{
@@ -174,7 +174,7 @@ async fn publish_content_base(context: &IngestStageContext<'_>) -> anyhow::Resul
             mutation_id,
             mutation_item_id,
             attempt_id,
-            completed_at: Utc::now(),
+            completed_at: ironrag_contracts::Timestamp::now(),
         },
     )
     .await
@@ -226,7 +226,7 @@ async fn finalize_content_enrichment(
     let mutation_id = job.mutation_id.context("content ingest job is missing mutation_id")?;
     let mutation_item_id =
         job.mutation_item_id.context("content ingest job is missing mutation_item_id")?;
-    let now = Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     // A bounded plan says nothing about the graph: the published base value
     // stays, and no readiness or degradation vocabulary is invented for it.
     let graph_state = match enrichment_scope {

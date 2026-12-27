@@ -2,7 +2,6 @@ mod comparison;
 
 use std::collections::HashSet;
 
-use chrono::Utc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -279,7 +278,7 @@ fn prepare_page_lines(entries: &[(i32, &str)]) -> super::PreparedStructuredRevis
                 normalized_text: text,
                 structure_hints: ExtractionStructureHints { lines },
                 typed_fact_count: 0,
-                prepared_at: Utc::now(),
+                prepared_at: ironrag_contracts::Timestamp::now(),
             },
             &CancellationToken::new(),
         )
@@ -323,7 +322,7 @@ fn prepare_extracted_content(
                 normalized_text,
                 structure_hints,
                 typed_fact_count: 0,
-                prepared_at: Utc::now(),
+                prepared_at: ironrag_contracts::Timestamp::now(),
             },
             &CancellationToken::new(),
         )
@@ -475,7 +474,7 @@ fn prepare_revision_derives_outline_from_heading_blocks() {
                 normalized_text: text.to_string(),
                 structure_hints: build_text_layout_from_content(text).structure_hints,
                 typed_fact_count: 0,
-                prepared_at: Utc::now(),
+                prepared_at: ironrag_contracts::Timestamp::now(),
             },
             &CancellationToken::new(),
         )
@@ -508,7 +507,7 @@ fn prepare_revision_classifies_lists_tables_and_endpoints() {
                 normalized_text: text.to_string(),
                 structure_hints: build_text_layout_from_content(text).structure_hints,
                 typed_fact_count: 0,
-                prepared_at: Utc::now(),
+                prepared_at: ironrag_contracts::Timestamp::now(),
             },
             &CancellationToken::new(),
         )
@@ -707,7 +706,7 @@ fn prepare_revision_builds_semantic_table_row_text_and_preserves_raw_row_text() 
                 normalized_text: text.to_string(),
                 structure_hints: build_text_layout_from_content(text).structure_hints,
                 typed_fact_count: 0,
-                prepared_at: Utc::now(),
+                prepared_at: ironrag_contracts::Timestamp::now(),
             },
             &CancellationToken::new(),
         )
@@ -761,7 +760,7 @@ fn prepare_revision_keeps_single_column_markdown_tables_as_table_blocks() {
                 normalized_text: text.to_string(),
                 structure_hints: build_text_layout_from_content(text).structure_hints,
                 typed_fact_count: 0,
-                prepared_at: Utc::now(),
+                prepared_at: ironrag_contracts::Timestamp::now(),
             },
             &CancellationToken::new(),
         )
@@ -814,7 +813,7 @@ fn prepare_revision_builds_table_summary_metadata_blocks() {
                 normalized_text: text.to_string(),
                 structure_hints: build_text_layout_from_content(text).structure_hints,
                 typed_fact_count: 0,
-                prepared_at: Utc::now(),
+                prepared_at: ironrag_contracts::Timestamp::now(),
             },
             &CancellationToken::new(),
         )
@@ -867,7 +866,7 @@ fn prepare_revision_persists_split_code_blocks_before_chunking() {
                 normalized_text: text.clone(),
                 structure_hints: build_text_layout_from_content(&text).structure_hints,
                 typed_fact_count: 0,
-                prepared_at: Utc::now(),
+                prepared_at: ironrag_contracts::Timestamp::now(),
             },
             &CancellationToken::new(),
         )
@@ -921,7 +920,7 @@ fn prepare_revision_allows_empty_normalized_content() {
                 normalized_text: String::new(),
                 structure_hints: build_text_layout_from_content("").structure_hints,
                 typed_fact_count: 0,
-                prepared_at: Utc::now(),
+                prepared_at: ironrag_contracts::Timestamp::now(),
             },
             &CancellationToken::new(),
         )

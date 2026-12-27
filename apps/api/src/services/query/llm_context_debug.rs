@@ -114,7 +114,7 @@ pub struct LlmContextSnapshot {
     pub iterations: Vec<LlmIterationDebug>,
     pub total_iterations: usize,
     pub final_answer: Option<String>,
-    pub captured_at: chrono::DateTime<chrono::Utc>,
+    pub captured_at: ironrag_contracts::Timestamp,
     /// Compiled query used for routing and verification, or `null` if not recorded.
     pub query_ir: Option<serde_json::Value>,
     /// Tool loop limits and stop reason. `null` for a single-pass answer.
@@ -191,7 +191,7 @@ pub async fn load_snapshot(
 #[cfg(test)]
 mod tests {
     use super::{AgentLoopMetadata, AgentStopReason, LlmContextSnapshot, LlmIterationDebug};
-    use chrono::Utc;
+    use ironrag_contracts::Timestamp;
     use uuid::Uuid;
 
     fn fake_snapshot(execution_id: Uuid) -> LlmContextSnapshot {
@@ -202,7 +202,7 @@ mod tests {
             iterations: Vec::new(),
             total_iterations: 0,
             final_answer: None,
-            captured_at: Utc::now(),
+            captured_at: Timestamp::now(),
             query_ir: None,
             agent_loop: None,
             spans: Vec::new(),

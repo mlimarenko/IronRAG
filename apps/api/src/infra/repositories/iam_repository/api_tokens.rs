@@ -34,7 +34,7 @@ pub struct NewCredentialPrincipal<'a> {
     pub token_prefix: &'a str,
     pub parent_principal_id: Option<Uuid>,
     pub issued_by_principal_id: Option<Uuid>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 }
 
 /// Partially updates an API token's mutable fields. `label` is left
@@ -47,7 +47,7 @@ pub async fn update_api_token(
     postgres: &PgPool,
     principal_id: Uuid,
     label: Option<&str>,
-    expires_at: Option<Option<DateTime<Utc>>>,
+    expires_at: Option<Option<Timestamp>>,
 ) -> Result<Option<IamApiTokenRow>, sqlx::Error> {
     let has_expires_at = expires_at.is_some();
     let expires_at_value = expires_at.flatten();
@@ -81,7 +81,7 @@ pub async fn create_api_token(
     label: &str,
     token_prefix: &str,
     issued_by_principal_id: Option<Uuid>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
 ) -> Result<IamApiTokenRow, sqlx::Error> {
     let principal = create_principal(postgres, "api_token", label, issued_by_principal_id).await?;
     insert_api_token(
@@ -106,7 +106,7 @@ pub async fn create_api_token_with_transaction(
     label: &str,
     token_prefix: &str,
     issued_by_principal_id: Option<Uuid>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
 ) -> Result<IamApiTokenRow, sqlx::Error> {
     create_credential_principal_with_transaction(
         transaction,
@@ -484,7 +484,7 @@ pub async fn delete_revoked_api_token(
 pub async fn touch_api_token_if_stale(
     postgres: &PgPool,
     principal_id: Uuid,
-    stale_before: DateTime<Utc>,
+    stale_before: Timestamp,
 ) -> Result<Option<IamApiTokenRow>, sqlx::Error> {
     sqlx::query_as::<_, IamApiTokenRow>(
         "with candidate as (

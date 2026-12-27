@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use crate::infra::knowledge_rows::{
@@ -27,8 +27,8 @@ pub struct ChunkLexicalQuery<'a> {
     pub query: &'a str,
     pub query_origin: LexicalQueryOrigin,
     pub limit: usize,
-    pub temporal_start: Option<DateTime<Utc>>,
-    pub temporal_end: Option<DateTime<Utc>>,
+    pub temporal_start: Option<Timestamp>,
+    pub temporal_end: Option<Timestamp>,
     pub text_search_config: Option<&'a str>,
 }
 
@@ -305,8 +305,8 @@ pub trait SearchStore: Send + Sync {
         &self,
         input: VectorSimilaritySearchInput<'_>,
         limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
+        temporal_start: Option<Timestamp>,
+        temporal_end: Option<Timestamp>,
     ) -> anyhow::Result<Vec<KnowledgeChunkVectorSearchRow>>;
     /// Returns at most one best vector candidate per document.
     ///
@@ -317,8 +317,8 @@ pub trait SearchStore: Send + Sync {
         &self,
         input: VectorSimilaritySearchInput<'_>,
         document_limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
+        temporal_start: Option<Timestamp>,
+        temporal_end: Option<Timestamp>,
     ) -> anyhow::Result<Vec<KnowledgeChunkVectorSearchRow>>;
     async fn search_entity_vectors_by_similarity(
         &self,

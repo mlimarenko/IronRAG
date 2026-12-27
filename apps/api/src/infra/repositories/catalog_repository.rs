@@ -8,7 +8,7 @@ pub use self::{deletion::*, libraries::*, library_queries::*, workspaces::*};
 #[cfg(test)]
 mod tests;
 
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 pub use ironrag_contracts::admin::AdminLibraryFacetColumn;
 use ironrag_contracts::admin::{AdminLibraryCostSearch, AdminLibraryCostValue};
 use rust_decimal::Decimal;
@@ -24,8 +24,8 @@ pub struct CatalogWorkspaceRow {
     pub slug: String,
     pub display_name: String,
     pub lifecycle_state: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -42,8 +42,8 @@ pub struct CatalogLibraryRow {
     pub lifecycle_state: String,
     pub include_document_hint_in_mcp_answers: bool,
     pub chunking_template: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug)]

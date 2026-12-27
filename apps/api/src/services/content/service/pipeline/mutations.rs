@@ -18,7 +18,7 @@ struct InlineAttemptAbortGuard {
     state: AppState,
     context: InlineMutationContext,
     attempt_id: Uuid,
-    attempt_started_at: chrono::DateTime<Utc>,
+    attempt_started_at: ironrag_contracts::Timestamp,
     armed: bool,
 }
 
@@ -68,7 +68,7 @@ impl Drop for InlineAttemptAbortGuard {
 struct InlineFailureFinalization<'a> {
     context: &'a InlineMutationContext,
     attempt_id: Uuid,
-    attempt_started_at: chrono::DateTime<Utc>,
+    attempt_started_at: ironrag_contracts::Timestamp,
     failure: &'a InlinePipelineFailure,
     failure_code: &'a str,
 }
@@ -83,7 +83,7 @@ struct InlineTextSource<'a> {
 /// recorded as failed after its base mutation was applied.
 struct InlineEnrichmentFailure<'a> {
     attempt_id: Uuid,
-    attempt_started_at: chrono::DateTime<Utc>,
+    attempt_started_at: ironrag_contracts::Timestamp,
     failure_code: &'static str,
     failure_message: &'a str,
 }
@@ -93,7 +93,7 @@ struct InlineEnrichmentFailure<'a> {
 #[derive(Clone, Copy)]
 struct InlineAttemptIdentity {
     id: Uuid,
-    started_at: chrono::DateTime<Utc>,
+    started_at: ironrag_contracts::Timestamp,
 }
 
 /// Outcome of the post-lease lifecycle boundary: the pipeline result, or the
@@ -348,7 +348,7 @@ impl ContentService {
         &self,
         state: &AppState,
         context: &InlineMutationContext,
-        attempt_started_at: chrono::DateTime<Utc>,
+        attempt_started_at: ironrag_contracts::Timestamp,
         record_success_metric: bool,
     ) -> Result<ContentMutationAdmission, ApiError> {
         if record_success_metric {
@@ -356,7 +356,10 @@ impl ContentService {
                 "content_mutation",
                 crate::observability::metrics::IngestOutcome::Succeeded,
                 None,
-                crate::observability::metrics::elapsed_seconds(attempt_started_at, Utc::now()),
+                crate::observability::metrics::elapsed_seconds(
+                    attempt_started_at,
+                    Timestamp::now(),
+                ),
             );
         }
         invalidate_library_embedding_profile_inventory(context.library_id);
@@ -609,7 +612,7 @@ impl ContentService {
                 retryable: false,
                 operational_defer: None,
                 delete_vectors: false,
-                failed_at: Utc::now(),
+                failed_at: Timestamp::now(),
             },
         )
         .await;
@@ -657,7 +660,7 @@ impl ContentService {
                 retryable: false,
                 operational_defer: None,
                 delete_vectors: failure.delete_vectors,
-                failed_at: Utc::now(),
+                failed_at: Timestamp::now(),
             },
         )
         .await
@@ -671,7 +674,10 @@ impl ContentService {
                     "content_mutation",
                     crate::observability::metrics::IngestOutcome::Failed,
                     Some(failure_code),
-                    crate::observability::metrics::elapsed_seconds(attempt_started_at, Utc::now()),
+                    crate::observability::metrics::elapsed_seconds(
+                        attempt_started_at,
+                        Timestamp::now(),
+                    ),
                 );
             }
             Ok(ingest_repository::FailContentIngestAttemptOutcome::AuthorityLost { .. }) => {
@@ -702,14 +708,14 @@ fn warn_inline_failure_finalization(
 }
 
 fn record_inline_enrichment_failure_metric(
-    attempt_started_at: chrono::DateTime<Utc>,
+    attempt_started_at: ironrag_contracts::Timestamp,
     failure_code: &'static str,
 ) {
     crate::observability::metrics::record_ingest_attempt(
         "content_mutation",
         crate::observability::metrics::IngestOutcome::Failed,
         Some(failure_code),
-        crate::observability::metrics::elapsed_seconds(attempt_started_at, Utc::now()),
+        crate::observability::metrics::elapsed_seconds(attempt_started_at, Timestamp::now()),
     );
 }
 

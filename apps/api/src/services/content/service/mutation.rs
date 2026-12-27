@@ -1,4 +1,4 @@
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use crate::{
@@ -236,7 +236,7 @@ impl ContentService {
                     UpdateAsyncOperationCommand {
                         operation_id,
                         status: "failed".to_string(),
-                        completed_at: Some(Utc::now()),
+                        completed_at: Some(Timestamp::now()),
                         failure_code: Some("document_deleted".to_string()),
                     },
                 )
@@ -266,7 +266,7 @@ impl ContentService {
                 UpdateMutationCommand {
                     mutation_id,
                     mutation_state: "canceled".to_string(),
-                    completed_at: Some(Utc::now()),
+                    completed_at: Some(Timestamp::now()),
                     failure_code: Some("document_deleted".to_string()),
                     conflict_code: None,
                 },
@@ -385,7 +385,7 @@ impl ContentService {
         let async_operation =
             self.ensure_delete_async_operation(state, command, mutation.id).await?;
         let mutation_id = mutation.id;
-        let completed_at = mutation.completed_at.unwrap_or_else(Utc::now);
+        let completed_at = mutation.completed_at.unwrap_or_else(Timestamp::now);
         let refresh_graph_projection = command.parent_async_operation_id.is_none();
 
         let _ = self

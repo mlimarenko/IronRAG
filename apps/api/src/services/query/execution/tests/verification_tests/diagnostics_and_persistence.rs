@@ -259,8 +259,8 @@ fn selected_fact_ids_for_authoritative_evidence_stays_bounded() {
         confidence: Some(0.9),
         evidence_state: "active".to_string(),
         freshness_generation: 1,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: ironrag_contracts::Timestamp::now(),
+        updated_at: ironrag_contracts::Timestamp::now(),
     }];
     let chunk_supported_facts = (0..40)
         .map(|_| sample_technical_fact_row(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()))

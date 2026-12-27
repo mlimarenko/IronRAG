@@ -623,6 +623,48 @@ async def test_item_timeout_is_counted_separately_from_errors(tmp_path: Path) ->
     assert second.errors == 0
 
 
+@pytest.mark.asyncio
+async def test_item_timeout_starts_after_semaphore_acquisition(tmp_path: Path) -> None:
+    class TwoRefs(OneRefAdapter):
+        async def iter_items(self) -> Any:
+            for item_id in ("1", "2"):
+                yield SourceItemRef(
+                    item_id=item_id, kind="page", external_key=f"blocking:page:{item_id}"
+                )
+
+    class SequentialPushes(NoopOrchestrator):
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.calls: list[str] = []
+
+        async def push_ref(self, ref: SourceItemRef) -> OrchestrationOutcome:
+            self.calls.append(ref.item_id)
+            if ref.item_id == "1":
+                self.started.set()
+                await self.release.wait()
+            else:
+                await asyncio.sleep(0.06)
+            return await super().push_ref(ref)
+
+    orchestrator = SequentialPushes()
+    manager = _manager(
+        tmp_path,
+        adapter=TwoRefs(asyncio.Event(), asyncio.Event()),
+        orchestrator=orchestrator,
+        item_timeout_seconds=0.1,
+    )
+    task = asyncio.create_task(manager.run_once(reason="queued-timeout"))
+    await asyncio.wait_for(orchestrator.started.wait(), timeout=1)
+    await asyncio.sleep(0.06)
+    orchestrator.release.set()
+    report = await asyncio.wait_for(task, timeout=1)
+    assert orchestrator.calls == ["1", "2"]
+    assert report.item_timeouts == 0
+    assert report.items_completed == 2
+    assert report.census_complete
+
+
 def test_effective_item_timeout_escalates_to_full_every_fifth_attempt() -> None:
     from ironrag_connector.sync import (
         FULL_BUDGET_ESCALATION_ATTEMPTS,

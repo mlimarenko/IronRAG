@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -30,7 +29,7 @@ pub struct CreateServiceIdentityCommand {
     pub owner: ServiceIdentityOwner,
     pub workspace_id: Option<Uuid>,
     pub label: String,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<ironrag_contracts::Timestamp>,
     pub grants: Vec<MintApiTokenGrantCommand>,
     pub idempotency_key: String,
     pub actor_principal_id: Uuid,
@@ -43,7 +42,7 @@ pub struct PatchServiceIdentityCommand {
     pub owner: ServiceIdentityOwner,
     pub principal_id: Uuid,
     pub label: Option<String>,
-    pub expires_at: Option<Option<DateTime<Utc>>>,
+    pub expires_at: Option<Option<ironrag_contracts::Timestamp>>,
     pub grants: Vec<MintApiTokenGrantCommand>,
 }
 
@@ -100,7 +99,7 @@ fn normalize_idempotency_key(value: &str) -> Result<String, ApiError> {
 
 fn canonicalize_library_grants(
     grants: Vec<MintApiTokenGrantCommand>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<ironrag_contracts::Timestamp>,
 ) -> Result<Vec<MintApiTokenGrantCommand>, ApiError> {
     let mut seen = BTreeSet::new();
     let mut canonical = Vec::with_capacity(grants.len());
@@ -404,7 +403,10 @@ impl IamService {
         if command.label.is_empty() {
             return Err(ApiError::BadRequest("label must not be empty".to_string()));
         }
-        if command.expires_at.is_some_and(|expires_at| expires_at <= Utc::now()) {
+        if command
+            .expires_at
+            .is_some_and(|expires_at| expires_at <= ironrag_contracts::Timestamp::now())
+        {
             return Err(ApiError::BadRequest("expiresAt must be in the future".to_string()));
         }
         command.idempotency_key = normalize_idempotency_key(&command.idempotency_key)?;
@@ -680,7 +682,9 @@ impl IamService {
         .map_err(|error| ApiError::internal_with_log(error, "internal"))?
         .ok_or_else(|| ApiError::resource_not_found("service_identity", command.principal_id))?;
         if existing.status != "active"
-            || existing.expires_at.is_some_and(|expires_at| expires_at <= Utc::now())
+            || existing
+                .expires_at
+                .is_some_and(|expires_at| expires_at <= ironrag_contracts::Timestamp::now())
         {
             return Err(ApiError::Conflict(
                 "only an active, unexpired service identity can rotate credentials".to_string(),

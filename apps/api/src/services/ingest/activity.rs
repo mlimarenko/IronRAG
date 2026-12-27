@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use time::SignedDuration;
 
 use crate::domains::{
     content::{ContentDocumentPipelineJob, ContentMutation},
@@ -7,8 +7,8 @@ use crate::domains::{
 
 #[derive(Debug, Clone)]
 pub struct IngestActivityService {
-    freshness_window: Duration,
-    stalled_after: Duration,
+    freshness_window: SignedDuration,
+    stalled_after: SignedDuration,
 }
 
 impl Default for IngestActivityService {
@@ -21,16 +21,20 @@ impl IngestActivityService {
     #[must_use]
     pub fn new(freshness_seconds: u64, stalled_after_seconds: u64) -> Self {
         Self {
-            freshness_window: Duration::seconds(i64::try_from(freshness_seconds).unwrap_or(45)),
-            stalled_after: Duration::seconds(i64::try_from(stalled_after_seconds).unwrap_or(180)),
+            freshness_window: SignedDuration::seconds(
+                i64::try_from(freshness_seconds).unwrap_or(45),
+            ),
+            stalled_after: SignedDuration::seconds(
+                i64::try_from(stalled_after_seconds).unwrap_or(180),
+            ),
         }
     }
 
     #[must_use]
     pub fn is_activity_fresh(
         &self,
-        last_activity_at: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
+        last_activity_at: Option<ironrag_contracts::Timestamp>,
+        now: ironrag_contracts::Timestamp,
     ) -> bool {
         last_activity_at.is_some_and(|value| now - value <= self.freshness_window)
     }
@@ -39,10 +43,10 @@ impl IngestActivityService {
     pub fn derive_status(
         &self,
         run_status: RuntimeIngestionStatus,
-        claimed_at: Option<DateTime<Utc>>,
-        last_activity_at: Option<DateTime<Utc>>,
+        claimed_at: Option<ironrag_contracts::Timestamp>,
+        last_activity_at: Option<ironrag_contracts::Timestamp>,
         _latest_error: Option<&str>,
-        now: DateTime<Utc>,
+        now: ironrag_contracts::Timestamp,
     ) -> RuntimeDocumentActivityStatus {
         match run_status {
             RuntimeIngestionStatus::Ready => RuntimeDocumentActivityStatus::Ready,
@@ -64,10 +68,10 @@ impl IngestActivityService {
     pub fn stalled_reason(
         &self,
         run_status: RuntimeIngestionStatus,
-        claimed_at: Option<DateTime<Utc>>,
-        last_activity_at: Option<DateTime<Utc>>,
+        claimed_at: Option<ironrag_contracts::Timestamp>,
+        last_activity_at: Option<ironrag_contracts::Timestamp>,
         latest_error: Option<&str>,
-        now: DateTime<Utc>,
+        now: ironrag_contracts::Timestamp,
     ) -> Option<String> {
         match run_status {
             RuntimeIngestionStatus::Queued => {
@@ -98,11 +102,11 @@ impl IngestActivityService {
                     RuntimeIngestionStatus::Queued => {
                         format!(
                             "claimed but no visible activity followed for {}s",
-                            idle.num_seconds()
+                            idle.whole_seconds()
                         )
                     }
                     RuntimeIngestionStatus::Processing => {
-                        format!("no visible activity for {}s", idle.num_seconds())
+                        format!("no visible activity for {}s", idle.whole_seconds())
                     }
                     RuntimeIngestionStatus::Ready | RuntimeIngestionStatus::Failed => {
                         "activity freshness window elapsed".to_string()
@@ -121,7 +125,7 @@ impl IngestActivityService {
         latest_job: Option<&ContentDocumentPipelineJob>,
         text_ready: bool,
         graph_ready: bool,
-        now: DateTime<Utc>,
+        now: ironrag_contracts::Timestamp,
     ) -> RuntimeDocumentActivityStatus {
         if document_head_has_no_recorded_work(latest_mutation, latest_job, text_ready, graph_ready)
         {
@@ -144,7 +148,7 @@ impl IngestActivityService {
         latest_job: Option<&ContentDocumentPipelineJob>,
         text_ready: bool,
         graph_ready: bool,
-        now: DateTime<Utc>,
+        now: ironrag_contracts::Timestamp,
     ) -> Option<String> {
         if document_head_has_no_recorded_work(latest_mutation, latest_job, text_ready, graph_ready)
         {
@@ -184,8 +188,8 @@ fn document_head_has_no_recorded_work(
 
 struct DocumentActivitySignal<'a> {
     run_status: RuntimeIngestionStatus,
-    claimed_at: Option<DateTime<Utc>>,
-    last_activity_at: Option<DateTime<Utc>>,
+    claimed_at: Option<ironrag_contracts::Timestamp>,
+    last_activity_at: Option<ironrag_contracts::Timestamp>,
     latest_error: Option<&'a str>,
 }
 
@@ -261,9 +265,9 @@ const fn ready_ingestion_status(
 }
 
 fn derive_queued_status(
-    claimed_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-    stalled_after: Duration,
+    claimed_at: Option<ironrag_contracts::Timestamp>,
+    now: ironrag_contracts::Timestamp,
+    stalled_after: SignedDuration,
 ) -> RuntimeDocumentActivityStatus {
     if claimed_at.is_some_and(|value| now - value >= stalled_after) {
         RuntimeDocumentActivityStatus::Stalled
@@ -281,13 +285,13 @@ mod tests {
     #[test]
     fn processing_with_fresh_activity_is_active() {
         let service = IngestActivityService::new(45, 180);
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         assert_eq!(
             service.derive_status(
                 RuntimeIngestionStatus::Processing,
                 None,
-                Some(now - Duration::seconds(10)),
+                Some(now - SignedDuration::seconds(10)),
                 None,
                 now,
             ),
@@ -298,12 +302,12 @@ mod tests {
     #[test]
     fn queued_status_is_not_inferred_from_untyped_error_text() {
         let service = IngestActivityService::default();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         assert_eq!(
             service.derive_status(
                 RuntimeIngestionStatus::Queued,
-                Some(now - Duration::seconds(15)),
+                Some(now - SignedDuration::seconds(15)),
                 None,
                 Some("worker heartbeat stalled before completion; requeued for retry"),
                 now,
@@ -315,13 +319,13 @@ mod tests {
     #[test]
     fn stale_processing_status_is_not_inferred_from_untyped_error_text() {
         let service = IngestActivityService::default();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         assert_eq!(
             service.derive_status(
                 RuntimeIngestionStatus::Processing,
                 None,
-                Some(now - Duration::seconds(300)),
+                Some(now - SignedDuration::seconds(300)),
                 Some("blocked while waiting; requeue for retry"),
                 now,
             ),
@@ -332,13 +336,13 @@ mod tests {
     #[test]
     fn queued_without_claim_stays_queued_even_when_old() {
         let service = IngestActivityService::new(45, 180);
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         assert_eq!(
             service.derive_status(
                 RuntimeIngestionStatus::Queued,
                 None,
-                Some(now - Duration::seconds(300)),
+                Some(now - SignedDuration::seconds(300)),
                 None,
                 now,
             ),
@@ -348,7 +352,7 @@ mod tests {
             service.stalled_reason(
                 RuntimeIngestionStatus::Queued,
                 None,
-                Some(now - Duration::seconds(300)),
+                Some(now - SignedDuration::seconds(300)),
                 None,
                 now,
             ),
@@ -359,12 +363,12 @@ mod tests {
     #[test]
     fn queued_with_stale_claim_becomes_stalled() {
         let service = IngestActivityService::new(45, 180);
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         assert_eq!(
             service.derive_status(
                 RuntimeIngestionStatus::Queued,
-                Some(now - Duration::seconds(300)),
+                Some(now - SignedDuration::seconds(300)),
                 None,
                 None,
                 now,
@@ -374,7 +378,7 @@ mod tests {
         assert_eq!(
             service.stalled_reason(
                 RuntimeIngestionStatus::Queued,
-                Some(now - Duration::seconds(300)),
+                Some(now - SignedDuration::seconds(300)),
                 None,
                 None,
                 now,
@@ -386,7 +390,7 @@ mod tests {
     #[test]
     fn leased_document_job_with_stale_heartbeat_becomes_stalled() {
         let service = IngestActivityService::new(45, 180);
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let job = ContentDocumentPipelineJob {
             id: Uuid::now_v7(),
             workspace_id: Uuid::now_v7(),
@@ -395,11 +399,11 @@ mod tests {
             async_operation_id: None,
             job_kind: "content_mutation".to_string(),
             queue_state: "leased".to_string(),
-            queued_at: now - Duration::seconds(600),
-            available_at: now - Duration::seconds(600),
+            queued_at: now - SignedDuration::seconds(600),
+            available_at: now - SignedDuration::seconds(600),
             completed_at: None,
-            claimed_at: Some(now - Duration::seconds(300)),
-            last_activity_at: Some(now - Duration::seconds(300)),
+            claimed_at: Some(now - SignedDuration::seconds(300)),
+            last_activity_at: Some(now - SignedDuration::seconds(300)),
             current_stage: Some("extract_content".to_string()),
             failure_code: None,
             retryable: false,
@@ -420,7 +424,7 @@ mod tests {
         mutation_state: &str,
         requested_secs_ago: i64,
         completed_secs_ago: i64,
-        now: chrono::DateTime<Utc>,
+        now: ironrag_contracts::Timestamp,
     ) -> ContentMutation {
         ContentMutation {
             id: Uuid::now_v7(),
@@ -428,8 +432,8 @@ mod tests {
             library_id: Uuid::now_v7(),
             operation_kind: operation_kind.to_string(),
             mutation_state: mutation_state.to_string(),
-            requested_at: now - Duration::seconds(requested_secs_ago),
-            completed_at: Some(now - Duration::seconds(completed_secs_ago)),
+            requested_at: now - SignedDuration::seconds(requested_secs_ago),
+            completed_at: Some(now - SignedDuration::seconds(completed_secs_ago)),
             requested_by_principal_id: None,
             request_surface: "test".to_string(),
             idempotency_key: None,
@@ -442,7 +446,7 @@ mod tests {
     #[test]
     fn applied_document_mutation_without_job_is_ready_when_text_is_readable() {
         let service = IngestActivityService::default();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let mutation = mutation_fixture("web_capture", "applied", 10, 5, now);
 
         assert_eq!(
@@ -455,7 +459,7 @@ mod tests {
     #[test]
     fn canceled_job_is_ready_when_text_is_already_readable() {
         let service = IngestActivityService::default();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let job = ContentDocumentPipelineJob {
             id: Uuid::now_v7(),
             workspace_id: Uuid::now_v7(),
@@ -464,11 +468,11 @@ mod tests {
             async_operation_id: None,
             job_kind: "content_mutation".to_string(),
             queue_state: "canceled".to_string(),
-            queued_at: now - Duration::seconds(600),
-            available_at: now - Duration::seconds(600),
-            completed_at: Some(now - Duration::seconds(300)),
-            claimed_at: Some(now - Duration::seconds(500)),
-            last_activity_at: Some(now - Duration::seconds(400)),
+            queued_at: now - SignedDuration::seconds(600),
+            available_at: now - SignedDuration::seconds(600),
+            completed_at: Some(now - SignedDuration::seconds(300)),
+            claimed_at: Some(now - SignedDuration::seconds(500)),
+            last_activity_at: Some(now - SignedDuration::seconds(400)),
             current_stage: Some("extract_content".to_string()),
             failure_code: None,
             retryable: false,
@@ -484,7 +488,7 @@ mod tests {
     #[test]
     fn canceled_mutation_is_ready_when_text_is_already_readable() {
         let service = IngestActivityService::default();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let mutation = mutation_fixture("upload", "canceled", 600, 300, now);
 
         assert_eq!(
@@ -497,7 +501,7 @@ mod tests {
     #[test]
     fn canceled_job_without_readable_artifact_is_failed() {
         let service = IngestActivityService::default();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let job = ContentDocumentPipelineJob {
             id: Uuid::now_v7(),
             workspace_id: Uuid::now_v7(),
@@ -506,11 +510,11 @@ mod tests {
             async_operation_id: None,
             job_kind: "content_mutation".to_string(),
             queue_state: "canceled".to_string(),
-            queued_at: now - Duration::seconds(600),
-            available_at: now - Duration::seconds(600),
-            completed_at: Some(now - Duration::seconds(300)),
-            claimed_at: Some(now - Duration::seconds(500)),
-            last_activity_at: Some(now - Duration::seconds(400)),
+            queued_at: now - SignedDuration::seconds(600),
+            available_at: now - SignedDuration::seconds(600),
+            completed_at: Some(now - SignedDuration::seconds(300)),
+            claimed_at: Some(now - SignedDuration::seconds(500)),
+            last_activity_at: Some(now - SignedDuration::seconds(400)),
             current_stage: Some("extract_content".to_string()),
             failure_code: None,
             retryable: false,
@@ -525,7 +529,7 @@ mod tests {
     #[test]
     fn document_with_no_mutation_no_job_and_no_readable_content_is_stalled() {
         let service = IngestActivityService::default();
-        let now = Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
 
         assert_eq!(
             service.derive_document_activity(None, None, false, false, now),

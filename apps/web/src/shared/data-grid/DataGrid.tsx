@@ -358,9 +358,7 @@ function buildDataGridTableState(
   if (phase === 'error') {
     return {
       kind: 'error' as const,
-      content: (
-        <GridErrorNotice description={errorText ?? ''} retrying={pending} retry={onRetry} />
-      ),
+      content: <GridErrorNotice description={errorText ?? ''} retrying={pending} retry={onRetry} />,
     }
   }
   if (phase === 'pending') {
@@ -399,7 +397,8 @@ function buildSelectionProp<Row>(
   return {
     selection: {
       selected: multiple.selectedIds,
-      onChange: (next: ReadonlySet<string>) => applySelectionChange(next, multiple, tableRows, rowId),
+      onChange: (next: ReadonlySet<string>) =>
+        applySelectionChange(next, multiple, tableRows, rowId),
       ...(multiple.isSelectable === undefined
         ? {}
         : { canSelect: (row: Row) => multiple.isSelectable?.(row) ?? true }),
@@ -633,7 +632,13 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
     )
   }
 
-  const tableState = buildDataGridTableState(phase, errorText, pending, onRetry, t('common.loading'))
+  const tableState = buildDataGridTableState(
+    phase,
+    errorText,
+    pending,
+    onRetry,
+    t('common.loading'),
+  )
 
   return (
     <div className={`data-grid ${className ?? ''}`} aria-busy={pending || undefined}>

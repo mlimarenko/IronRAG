@@ -1,7 +1,5 @@
 """Git-repository connector for IronRAG."""
 
-from __future__ import annotations
-
 from ...registry import SourcePlugin
 from ...routing import PolicyOverrides
 from .adapter import GitReposAdapter
@@ -16,6 +14,6 @@ def build_gitrepos_adapter(
     return GitReposAdapter(settings)
 
 
-PLUGIN = SourcePlugin("gitrepos", GitReposSettings, build_gitrepos_adapter)
+PLUGIN: SourcePlugin = SourcePlugin("gitrepos", GitReposSettings, build_gitrepos_adapter)
 
 __all__ = ["PLUGIN", "GitReposAdapter", "GitReposSettings"]

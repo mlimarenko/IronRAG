@@ -15,7 +15,7 @@ import { classes } from './classes'
 import { Checkbox } from './checkbox'
 import { Input } from './input'
 
-export type InputProps = ComponentPropsWithoutRef<'input'>
+type InputProps = ComponentPropsWithoutRef<'input'>
 
 export function SearchBox({
   value,
@@ -99,10 +99,7 @@ const NumberInput = forwardRef<HTMLInputElement, InputProps & { label: string }>
   },
 )
 
-export interface FieldControlProps extends Pick<
-  AriaAttributes,
-  'aria-describedby' | 'aria-invalid'
-> {
+interface FieldControlProps extends Pick<AriaAttributes, 'aria-describedby' | 'aria-invalid'> {
   id: string
   required?: boolean | undefined
 }

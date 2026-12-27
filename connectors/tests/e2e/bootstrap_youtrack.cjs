@@ -14,17 +14,11 @@ const {
   unlinkSync,
   writeFileSync,
 } = require('node:fs');
-const Module = require('node:module');
+const { createRequire } = require('node:module');
 const path = require('node:path');
 
-try {
-  require.resolve('playwright');
-} catch {
-  process.env.NODE_PATH = execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim();
-  Module.Module._initPaths();
-}
-
-const { chromium } = require('playwright');
+const webRequire = createRequire(path.resolve(__dirname, '../../../apps/web/package.json'));
+const { chromium } = webRequire('@playwright/test');
 
 const container = process.env.YOUTRACK_E2E_CONTAINER || 'ironrag-youtrack-e2e-youtrack-1';
 const baseUrl = new URL(process.env.YOUTRACK_E2E_URL || 'http://127.0.0.1:18080');
@@ -140,9 +134,7 @@ async function openWizardSetup(page, timeout = 300_000) {
   const target = getWizardUrl();
   while (Date.now() < deadline) {
     await page.goto(target.toString(), { waitUntil: 'domcontentloaded', timeout: 120_000 });
-    const setup = page.locator('[anchor-id="setupLink"]');
-    const baseUrlInput = page.locator('[anchor-id="baseUrl"]');
-    if (await setup.isVisible()) return true;
+    const baseUrlInput = page.getByLabel('Base URL');
     if (await baseUrlInput.isVisible()) return true;
 
     const tokenInput = page.locator('input[name="token"]');
@@ -163,93 +155,13 @@ async function openWizardSetup(page, timeout = 300_000) {
 async function configureWizard(page, password) {
   if (!(await openWizardSetup(page))) return;
 
-  const setup = page.locator('[anchor-id="setupLink"]');
-  if (await setup.isVisible()) await setup.click();
-
-  await page.locator('[anchor-id="baseUrl"]').fill(baseUrl.origin);
-  await page.locator('[anchor-id="applicationListenPort"]').fill('8080');
-  let next = page.locator('[anchor-id="nextButton"]');
-  if (await next.isDisabled()) {
-    const checkbox = page.locator('input[type="checkbox"]');
-    if (await checkbox.count()) await checkbox.first().check();
-  }
-  await clickWhenEnabled(next, 30_000, 'settings Next');
-
-  const builtInHub = page.locator('[anchor-id="useBuiltInHubTab"]');
-  if (await builtInHub.isVisible()) await builtInHub.click();
-  await page.waitForFunction(
-    () => {
-      const element = document.querySelector('[anchor-id="rootUserName"]');
-      const controller = element && window.angular?.element(element).scope()?.ctrl;
-      return Boolean(
-        controller?.hubSettings?.$resolved &&
-          controller?.defaultSettingsResource?.$resolved &&
-          controller?.revertDefault?.model,
-      );
-    },
-    undefined,
-    { timeout: 60_000 },
-  );
-  await page.locator('[anchor-id="rootUserName"]').fill('admin');
-  const passwordInput = page.locator('[anchor-id="rootUserPassword"]');
-  const repeatInput = page.locator('[anchor-id="rootUserPasswordRepeat"]');
-  await passwordInput.fill('');
-  await repeatInput.fill('');
-  await passwordInput.pressSequentially(password, { delay: 10 });
-  await passwordInput.press('Tab');
-  await page.waitForTimeout(300);
-  await repeatInput.pressSequentially(password, { delay: 10 });
-  await repeatInput.press('Tab');
-  next = page.locator('[anchor-id="nextButton"]');
-  await page.waitForTimeout(1_000);
-  if (await next.isDisabled()) {
-    const shape = await page
-      .locator('[anchor-id="rootUserPassword"], [anchor-id="rootUserPasswordRepeat"]')
-      .evaluateAll((nodes) => ({
-        lengths: nodes.map((node) => node.value.length),
-        equal: nodes.length === 2 && nodes[0].value === nodes[1].value,
-      }));
-    const messages = await page
-      .locator('[role="alert"], [class*="error"], [class*="warning"]')
-      .allTextContents();
-    throw new Error(
-      `Access validation failed (equal=${shape.equal}, lengths=${shape.lengths.join('/')}, messages=${messages
-        .map((message) => message.trim())
-        .filter(Boolean)
-        .join('; ')})`,
-    );
-  }
-  await clickWhenEnabled(next, 30_000, 'access Next');
-
-  await page.waitForFunction(
-    () => {
-      const element = document.querySelector('[anchor-id="finishButton"]');
-      const controller = element && window.angular?.element(element).scope()?.ctrl;
-      return Boolean(
-        controller?.license?.$resolved &&
-          controller?.licenseDefault?.$resolved &&
-          controller?.licenseDefaultForUpgrade?.$resolved &&
-          controller?.revertDefault?.model &&
-          controller.license.status === 'OK' &&
-          controller.dataShouldChecked === false &&
-          !controller.isSaving,
-      );
-    },
-    undefined,
-    { timeout: 60_000 },
-  );
-  const finish = page.locator('[anchor-id="finishButton"]');
-  const dumpRequest = page.waitForRequest(
-    (request) =>
-      request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/wizard/wait/dump'),
-    { timeout: 60_000 },
-  );
-  const waitPage = page.waitForURL((url) => url.pathname.endsWith('/wait'), {
-    timeout: 120_000,
-  });
-  await clickWhenEnabled(finish, 60_000, 'license Finish');
-  await dumpRequest;
-  await waitPage;
+  await page.getByLabel('Base URL').fill(baseUrl.origin);
+  await clickWhenEnabled(page.getByRole('button', { name: 'Next' }), 30_000, 'settings Next');
+  await page.getByLabel('Admin username').fill('admin');
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByLabel('Confirm password').fill(password);
+  await clickWhenEnabled(page.getByRole('button', { name: 'Next' }), 30_000, 'access Next');
+  await clickWhenEnabled(page.getByRole('button', { name: 'Finish' }), 60_000, 'license Finish');
   console.log('YouTrack configuration wizard submitted.');
 }
 

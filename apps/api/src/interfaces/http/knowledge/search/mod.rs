@@ -121,7 +121,7 @@ pub struct KnowledgeSearchRevisionSummary {
     text_state: String,
     vector_state: String,
     graph_state: String,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
 }
 
 /// Source and revision IDs for a matching document. The active revision
@@ -145,9 +145,9 @@ pub struct KnowledgeSearchDocumentSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_document_id: Option<Uuid>,
     document_role: String,
-    created_at: chrono::DateTime<chrono::Utc>,
-    updated_at: chrono::DateTime<chrono::Utc>,
-    deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+    created_at: ironrag_contracts::Timestamp,
+    updated_at: ironrag_contracts::Timestamp,
+    deleted_at: Option<ironrag_contracts::Timestamp>,
 }
 
 impl From<KnowledgeDocumentRow> for KnowledgeSearchDocumentSummary {
@@ -253,8 +253,8 @@ pub struct KnowledgeSearchEvidenceSample {
     confidence: Option<f64>,
     evidence_state: String,
     freshness_generation: i64,
-    created_at: chrono::DateTime<chrono::Utc>,
-    updated_at: chrono::DateTime<chrono::Utc>,
+    created_at: ironrag_contracts::Timestamp,
+    updated_at: ironrag_contracts::Timestamp,
 }
 
 impl From<KnowledgeEvidenceRow> for KnowledgeSearchEvidenceSample {

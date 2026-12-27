@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{Executor, FromRow, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
 
@@ -18,8 +18,8 @@ pub struct OpsAsyncOperationRow {
     pub subject_kind: String,
     pub subject_id: Option<Uuid>,
     pub parent_async_operation_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     pub failure_code: Option<String>,
     /// Server-authoritative terminal disposition, written only by the ingest
     /// failure finalisation. `None` for older rows, unsettled rows, and every
@@ -53,14 +53,14 @@ pub struct NewOpsAsyncOperation<'a> {
     pub subject_kind: &'a str,
     pub subject_id: Option<Uuid>,
     pub parent_async_operation_id: Option<Uuid>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
     pub failure_code: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
 pub struct UpdateOpsAsyncOperation<'a> {
     pub status: &'a str,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
     pub failure_code: Option<&'a str>,
 }
 
@@ -70,7 +70,7 @@ pub struct OpsLibraryFactsRow {
     pub queue_depth: i64,
     pub running_attempts: i64,
     pub degraded_state: String,
-    pub last_recomputed_at: DateTime<Utc>,
+    pub last_recomputed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -79,13 +79,13 @@ pub struct OpsLibraryWarningRow {
     pub library_id: Uuid,
     pub warning_kind: String,
     pub severity: String,
-    pub created_at: DateTime<Utc>,
-    pub resolved_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub resolved_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, FromRow)]
 pub struct OpsLibraryFailureRow {
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub failure_code: Option<String>,
 }
 
@@ -594,7 +594,7 @@ pub async fn settle_async_operation_with_result(
     postgres: &PgPool,
     operation_id: Uuid,
     status: &str,
-    completed_at: Option<DateTime<Utc>>,
+    completed_at: Option<Timestamp>,
     failure_code: Option<&str>,
     result_json: Option<&serde_json::Value>,
 ) -> Result<Option<OpsAsyncOperationRow>, sqlx::Error> {
@@ -739,11 +739,11 @@ pub async fn list_library_warnings(
 pub async fn oldest_available_queued_job_at_with_executor<'e, E>(
     executor: E,
     library_id: Uuid,
-) -> Result<Option<DateTime<Utc>>, sqlx::Error>
+) -> Result<Option<Timestamp>, sqlx::Error>
 where
     E: Executor<'e, Database = Postgres>,
 {
-    sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+    sqlx::query_scalar::<_, Option<Timestamp>>(
         "select min(queued_at)
          from ingest_job
          where library_id = $1

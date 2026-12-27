@@ -59,7 +59,7 @@ impl NormalizedTokenUsage {
         provider_call_id: Uuid,
     ) -> Vec<billing_repository::NewBillingUsage<'static>> {
         use PricingBillingUnit::*;
-        let observed_at = Utc::now();
+        let observed_at = ironrag_contracts::Timestamp::now();
         [
             ("prompt_tokens", Per1MInputTokens, self.ordinary_input_tokens),
             ("cache_creation_input_tokens", Per1MCacheWriteInputTokens, self.writes.standard),

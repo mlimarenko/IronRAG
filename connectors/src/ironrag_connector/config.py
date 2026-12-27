@@ -13,8 +13,6 @@ process environment when desired. ``extra="ignore"`` lets the same
 ``.env`` file power several connectors at once during dev.
 """
 
-from __future__ import annotations
-
 from enum import StrEnum
 from pathlib import Path
 

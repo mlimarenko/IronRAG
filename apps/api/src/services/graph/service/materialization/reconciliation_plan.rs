@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use crate::{
@@ -127,7 +127,7 @@ impl GraphService {
                 freshness_generation: revision_context.revision_number,
                 entity_state: "active".to_string(),
                 created_at: None,
-                updated_at: Some(Utc::now()),
+                updated_at: Some(Timestamp::now()),
             });
             groups.push(EntityReconcileGroup {
                 normalization_key,
@@ -191,7 +191,7 @@ impl GraphService {
                 freshness_generation: revision_context.revision_number,
                 relation_state: "active".to_string(),
                 created_at: None,
-                updated_at: Some(Utc::now()),
+                updated_at: Some(Timestamp::now()),
             });
             self.collect_placeholder_entity_requests(
                 library_id,
@@ -244,12 +244,12 @@ impl GraphService {
                 freshness_generation: revision_context.revision_number,
                 entity_state: "active".to_string(),
                 created_at: None,
-                updated_at: Some(Utc::now()),
+                updated_at: Some(Timestamp::now()),
             });
             entry.support_count += 1;
             entry.freshness_generation =
                 entry.freshness_generation.max(revision_context.revision_number);
-            entry.updated_at = Some(Utc::now());
+            entry.updated_at = Some(Timestamp::now());
         }
     }
 

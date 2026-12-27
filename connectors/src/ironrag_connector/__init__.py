@@ -11,8 +11,6 @@ sync loop, the orphan reaper, the manual-trigger and webhook FastAPI
 endpoints, the single-instance pidfile lock, and structured logging.
 """
 
-from __future__ import annotations
-
 from .config import BaseConnectorSettings, PolicyDefaults, RunMode
 from .ironrag import (
     DocumentPage,

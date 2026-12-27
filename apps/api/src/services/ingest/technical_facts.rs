@@ -5,7 +5,6 @@ pub(crate) use identifiers::environment_binding;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -437,7 +436,7 @@ fn finalize_candidates(
                     confidence: Some(aggregate.confidence),
                     extraction_kind: aggregate.extraction_kind,
                     conflict_group_id: None,
-                    created_at: Utc::now(),
+                    created_at: ironrag_contracts::Timestamp::now(),
                 },
                 aggregate.scope_signature,
             )

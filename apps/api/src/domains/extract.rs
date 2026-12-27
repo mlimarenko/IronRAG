@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -8,7 +8,7 @@ pub struct ExtractContent {
     pub extract_state: String,
     pub normalized_text: Option<String>,
     pub text_checksum: Option<String>,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -18,8 +18,8 @@ pub struct ExtractChunkResult {
     pub attempt_id: Uuid,
     pub extract_state: String,
     pub provider_call_id: Option<Uuid>,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
     pub failure_code: Option<String>,
 }
 
@@ -50,5 +50,5 @@ pub struct ExtractResumeCursor {
     pub last_completed_chunk_index: i32,
     pub replay_count: i32,
     pub downgrade_level: i32,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }

@@ -9,11 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use opentelemetry::{
     KeyValue, global,
     metrics::{Counter, Histogram},
 };
+use time::SignedDuration;
 use tokio::{
     sync::broadcast,
     task::JoinHandle,
@@ -160,7 +160,8 @@ pub fn spawn_webhook_lifecycle_outbox_relay(
 }
 
 async fn prune_and_log(state: &AppState) {
-    let cutoff = Utc::now() - ChronoDuration::days(WEBHOOK_LIFECYCLE_OUTBOX_RETENTION_DAYS);
+    let cutoff = ironrag_contracts::Timestamp::now()
+        - SignedDuration::days(WEBHOOK_LIFECYCLE_OUTBOX_RETENTION_DAYS);
     match webhook_outbox_repository::prune_dispatched_webhook_lifecycle_outbox(
         &state.persistence.postgres,
         cutoff,
@@ -255,8 +256,8 @@ async fn drain_webhook_lifecycle_outbox_impl(
     batch_limit: i64,
     cancellation_token: &CancellationToken,
 ) -> anyhow::Result<WebhookLifecycleOutboxDrainReport> {
-    let lease_duration = ChronoDuration::from_std(WEBHOOK_LIFECYCLE_OUTBOX_LEASE_DURATION)
-        .unwrap_or_else(|_| ChronoDuration::minutes(5));
+    let lease_duration = SignedDuration::try_from(WEBHOOK_LIFECYCLE_OUTBOX_LEASE_DURATION)
+        .unwrap_or_else(|_| SignedDuration::minutes(5));
     let limit =
         batch_limit.clamp(1, webhook_outbox_repository::MAX_WEBHOOK_LIFECYCLE_OUTBOX_BATCH_LIMIT);
     let mut report = WebhookLifecycleOutboxDrainReport::default();
@@ -302,7 +303,7 @@ enum LifecycleStep {
 async fn lease_next_lifecycle_event(
     state: &AppState,
     lease_owner: &str,
-    lease_duration: ChronoDuration,
+    lease_duration: SignedDuration,
     cancellation_token: &CancellationToken,
 ) -> anyhow::Result<Option<(webhook_outbox_repository::WebhookLifecycleOutboxRow, Uuid)>> {
     let lease = tokio::select! {
@@ -327,7 +328,7 @@ async fn relay_one_leased_event(
     report: &mut WebhookLifecycleOutboxDrainReport,
     row: &webhook_outbox_repository::WebhookLifecycleOutboxRow,
     lease_token: Uuid,
-    lease_duration: ChronoDuration,
+    lease_duration: SignedDuration,
     cancellation_token: &CancellationToken,
 ) -> anyhow::Result<LifecycleStep> {
     match fanout_leased_webhook_lifecycle_event(
@@ -521,7 +522,7 @@ async fn fanout_leased_webhook_lifecycle_event(
     state: &AppState,
     row: &webhook_outbox_repository::WebhookLifecycleOutboxRow,
     lease_token: Uuid,
-    lease_duration: ChronoDuration,
+    lease_duration: SignedDuration,
     cancellation_token: &CancellationToken,
 ) -> LeasedWebhookFanoutOutcome {
     let fanout_cancellation = cancellation_token.child_token();
@@ -642,7 +643,7 @@ async fn renew_lease_or_cancel(
     state: &AppState,
     row: &webhook_outbox_repository::WebhookLifecycleOutboxRow,
     lease_token: Uuid,
-    lease_duration: ChronoDuration,
+    lease_duration: SignedDuration,
     cancellation_token: &CancellationToken,
     fanout_cancellation: &CancellationToken,
 ) -> HeartbeatOutcome {
@@ -697,7 +698,7 @@ fn log_heartbeat_failed(
 
 fn record_outbox_event_age(row: &webhook_outbox_repository::WebhookLifecycleOutboxRow) {
     let observed_at = row.leased_at.unwrap_or(row.updated_at);
-    let age_milliseconds = (observed_at - row.created_at).num_milliseconds().max(0);
+    let age_milliseconds = observed_at.millis_since(row.created_at).max(0);
     webhook_lifecycle_outbox_metrics()
         .event_age_seconds
         .record(age_milliseconds as f64 / 1_000.0, &[]);
@@ -711,11 +712,11 @@ fn record_outbox_outcome(outcome: &'static str) {
     webhook_lifecycle_outbox_metrics().outcomes.add(1, &[KeyValue::new("outcome", outcome)]);
 }
 
-fn next_dispatch_retry_at(dispatch_attempts: i32) -> DateTime<Utc> {
+fn next_dispatch_retry_at(dispatch_attempts: i32) -> ironrag_contracts::Timestamp {
     let exponent = u32::try_from(dispatch_attempts.saturating_sub(1).clamp(0, 8)).unwrap_or(0);
     let delay_seconds = (5_i64.saturating_mul(2_i64.saturating_pow(exponent)))
         .min(WEBHOOK_LIFECYCLE_OUTBOX_MAX_BACKOFF_SECONDS);
-    Utc::now() + ChronoDuration::seconds(delay_seconds)
+    ironrag_contracts::Timestamp::now() + SignedDuration::seconds(delay_seconds)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -878,13 +879,13 @@ mod tests {
 
     #[test]
     fn retry_backoff_increases_and_remains_bounded() {
-        let now = chrono::Utc::now();
+        let now = ironrag_contracts::Timestamp::now();
         let first = next_dispatch_retry_at(1) - now;
         let later = next_dispatch_retry_at(8) - now;
         let capped = next_dispatch_retry_at(i32::MAX) - now;
 
         assert!(first < later);
         assert!(later <= capped);
-        assert!(capped <= chrono::Duration::minutes(31));
+        assert!(capped <= time::SignedDuration::minutes(31));
     }
 }

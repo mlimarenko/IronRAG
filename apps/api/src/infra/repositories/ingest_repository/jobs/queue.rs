@@ -257,7 +257,7 @@ pub struct IngestTerminalWindowRow {
 
 pub async fn summarize_ingest_terminal_window(
     postgres: &PgPool,
-    since: chrono::DateTime<chrono::Utc>,
+    since: ironrag_contracts::Timestamp,
 ) -> Result<Vec<IngestTerminalWindowRow>, sqlx::Error> {
     sqlx::query_as::<_, IngestTerminalWindowRow>(
         "select

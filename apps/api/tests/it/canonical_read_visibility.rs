@@ -324,7 +324,7 @@ async fn cached_execution(
         },
     )
     .await?;
-    let now = chrono::Utc::now();
+    let now = ironrag_contracts::Timestamp::now();
     let mut candidate_summary = serde_json::json!({"answerDisposition":"factual_ready"});
     if let Some(report) = report {
         candidate_summary["semanticVerification"] = serde_json::to_value(report)?;

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -129,8 +129,8 @@ pub struct BillingProviderCall {
     pub model_catalog_id: Uuid,
     pub call_kind: String,
     pub call_state: String,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -141,7 +141,7 @@ pub struct BillingCharge {
     pub currency_code: String,
     pub unit_price: Decimal,
     pub total_price: Decimal,
-    pub priced_at: DateTime<Utc>,
+    pub priced_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -165,7 +165,7 @@ pub struct BillingExecutionCost {
     pub provider_call_count: i32,
     pub unpriced_provider_call_count: i32,
     pub cost_coverage: CostCoverageStatus,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 #[cfg(test)]

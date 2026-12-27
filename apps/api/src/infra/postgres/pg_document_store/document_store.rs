@@ -329,7 +329,7 @@ impl DocumentStore for PgDocumentStore {
         normalized_text: Option<&str>,
         text_checksum: Option<&str>,
         text_state: &str,
-        text_readable_at: Option<DateTime<Utc>>,
+        text_readable_at: Option<Timestamp>,
     ) -> anyhow::Result<Option<KnowledgeRevisionRow>> {
         self.update_revision_text_content_impl(
             revision_id,
@@ -524,8 +524,8 @@ impl DocumentStore for PgDocumentStore {
         revision_id: Uuid,
         direction: SourceSliceDirection,
         limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
+        temporal_start: Option<Timestamp>,
+        temporal_end: Option<Timestamp>,
         release_marker_required: bool,
     ) -> anyhow::Result<Vec<KnowledgeStructuredBlockRow>> {
         self.list_source_unit_blocks_by_revision_impl(

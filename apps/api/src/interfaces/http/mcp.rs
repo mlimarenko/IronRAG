@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::{NaiveDate, Utc};
+
 use http_body_util::LengthLimitError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -238,7 +238,11 @@ fn valid_initialize_params(params: Option<&Value>) -> bool {
     };
     serde_json::from_value::<McpInitializeParams>(params.clone()).is_ok_and(|params| {
         params.protocol_version.len() == 10
-            && NaiveDate::parse_from_str(&params.protocol_version, "%Y-%m-%d").is_ok()
+            && time::Date::parse(
+                &params.protocol_version,
+                time::macros::format_description!("[year]-[month]-[day]"),
+            )
+            .is_ok()
             && params.capabilities.is_object()
             && !params.client_info.name.trim().is_empty()
             && !params.client_info.version.trim().is_empty()
@@ -364,7 +368,7 @@ async fn capability_snapshot(
         tools: visible_tools,
         tool_contract_version: tools::MCP_TOOL_CONTRACT_VERSION,
         tool_contract_hash: tool_contract.hash,
-        generated_at: Some(Utc::now()),
+        generated_at: Some(ironrag_contracts::Timestamp::now()),
     })
 }
 

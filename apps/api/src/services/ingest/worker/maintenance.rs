@@ -1,5 +1,6 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
+use ::time::SignedDuration;
 use tokio::{sync::broadcast, time};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -32,7 +33,7 @@ const INGEST_STARTUP_LEASE_RECOVERY_SECONDS: i64 = 30;
 /// process holds zero active leases — two missed heartbeats is already enough
 /// evidence that the old owner is gone.
 pub(super) async fn reclaim_orphaned_leases_on_startup(state: &Arc<AppState>) {
-    let threshold = chrono::Duration::seconds(INGEST_STARTUP_LEASE_RECOVERY_SECONDS);
+    let threshold = SignedDuration::seconds(INGEST_STARTUP_LEASE_RECOVERY_SECONDS);
     match ingest_repository::recover_stale_ingest_leases(&state.persistence.postgres, threshold)
         .await
     {
@@ -540,7 +541,7 @@ async fn wait_for_ingest_lease_recovery_tick(shutdown: &mut broadcast::Receiver<
 }
 
 async fn recover_ingest_leases(state: &AppState) {
-    let threshold = chrono::Duration::seconds(INGEST_STALE_LEASE_SECONDS);
+    let threshold = SignedDuration::seconds(INGEST_STALE_LEASE_SECONDS);
     match ingest_repository::recover_stale_ingest_leases(&state.persistence.postgres, threshold)
         .await
     {
@@ -607,7 +608,7 @@ pub(super) fn spawn_external_stale_lease_reaper(heartbeat_pool: sqlx::PgPool) {
                 );
                 loop {
                     tokio::time::sleep(REAP_TICK).await;
-                    let threshold = chrono::Duration::seconds(REAP_THRESHOLD_SECS);
+                    let threshold = SignedDuration::seconds(REAP_THRESHOLD_SECS);
                     match ingest_repository::recover_stale_ingest_leases(
                         &heartbeat_pool,
                         threshold,

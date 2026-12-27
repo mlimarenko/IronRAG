@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -16,7 +16,7 @@ pub async fn defer_webhook_delivery_in_flight(
     attempt_id: Uuid,
     job_id: Uuid,
     expected_queue_lease_token: &str,
-    retry_at: DateTime<Utc>,
+    retry_at: Timestamp,
 ) -> Result<bool, sqlx::Error> {
     let mut transaction = postgres.begin().await?;
     let Some(library_id) = lock_job_parent_library(&mut transaction, job_id).await? else {

@@ -1,6 +1,6 @@
 use anyhow::Context;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use ironrag_contracts::Timestamp;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -34,8 +34,8 @@ struct PgBundleRow {
     freshness_snapshot: serde_json::Value,
     candidate_summary: serde_json::Value,
     assembly_diagnostics: serde_json::Value,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
 }
 
 impl From<PgBundleRow> for KnowledgeContextBundleRow {
@@ -74,8 +74,8 @@ struct PgTraceRow {
     dropped_reasons: serde_json::Value,
     timing_breakdown: serde_json::Value,
     diagnostics_json: serde_json::Value,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
 }
 
 impl From<PgTraceRow> for KnowledgeRetrievalTraceRow {
@@ -105,7 +105,7 @@ struct PgChunkEdgeRow {
     rank: i32,
     score: f64,
     inclusion_reason: Option<String>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl From<PgChunkEdgeRow> for KnowledgeBundleChunkEdgeRow {
@@ -128,7 +128,7 @@ struct PgEntityEdgeRow {
     rank: i32,
     score: f64,
     inclusion_reason: Option<String>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl From<PgEntityEdgeRow> for KnowledgeBundleEntityEdgeRow {
@@ -151,7 +151,7 @@ struct PgRelationEdgeRow {
     rank: i32,
     score: f64,
     inclusion_reason: Option<String>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl From<PgRelationEdgeRow> for KnowledgeBundleRelationEdgeRow {
@@ -174,7 +174,7 @@ struct PgEvidenceEdgeRow {
     rank: i32,
     score: f64,
     inclusion_reason: Option<String>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl From<PgEvidenceEdgeRow> for KnowledgeBundleEvidenceEdgeRow {
@@ -206,8 +206,8 @@ struct PgReferenceSetRow {
     freshness_snapshot: serde_json::Value,
     candidate_summary: serde_json::Value,
     assembly_diagnostics: serde_json::Value,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
     chunk_references: serde_json::Value,
     entity_references: serde_json::Value,
     relation_references: serde_json::Value,

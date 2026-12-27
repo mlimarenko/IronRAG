@@ -40,7 +40,7 @@ pub(in super::super) async fn discover_recursive_scope(
                 classification_detail: Some(filter_exclusion.detail.as_str()),
                 content_type: None,
                 http_status: None,
-                updated_at: Some(Utc::now()),
+                updated_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -212,7 +212,7 @@ async fn process_fetched_candidate(
                     classification_detail: candidate.classification_detail.as_deref(),
                     content_type: failure.content_type.as_deref(),
                     http_status: failure.http_status,
-                    updated_at: Some(Utc::now()),
+                    updated_at: Some(ironrag_contracts::Timestamp::now()),
                 },
             )
             .await
@@ -270,7 +270,7 @@ async fn process_fetched_candidate(
                 classification_detail: None,
                 content_type: resource.content_type.as_deref(),
                 http_status: Some(resource.http_status),
-                updated_at: Some(Utc::now()),
+                updated_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -314,7 +314,7 @@ async fn process_fetched_candidate(
                 classification_detail: Some(filter_exclusion.detail.as_str()),
                 content_type: resource.content_type.as_deref(),
                 http_status: Some(resource.http_status),
-                updated_at: Some(Utc::now()),
+                updated_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -359,7 +359,7 @@ async fn process_fetched_candidate(
                 classification_detail: None,
                 content_type: resource.content_type.as_deref(),
                 http_status: Some(resource.http_status),
-                updated_at: Some(Utc::now()),
+                updated_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -405,7 +405,7 @@ async fn process_fetched_candidate(
                 classification_detail: Some(filter_exclusion.detail.as_str()),
                 content_type: resource.content_type.as_deref(),
                 http_status: Some(resource.http_status),
-                updated_at: Some(Utc::now()),
+                updated_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -466,7 +466,7 @@ async fn process_fetched_candidate(
                 classification_detail: Some("embedded_web_resource:image"),
                 content_type: resource.content_type.as_deref(),
                 http_status: Some(resource.http_status),
-                updated_at: Some(Utc::now()),
+                updated_at: Some(ironrag_contracts::Timestamp::now()),
             },
         )
         .await
@@ -526,7 +526,7 @@ async fn process_fetched_candidate(
             document_id: None,
             result_revision_id: None,
             mutation_item_id: None,
-            updated_at: Some(Utc::now()),
+            updated_at: Some(ironrag_contracts::Timestamp::now()),
         },
     )
     .await

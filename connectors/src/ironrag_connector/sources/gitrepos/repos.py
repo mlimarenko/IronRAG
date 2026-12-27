@@ -29,8 +29,6 @@ path depth. The defaults are sane: include everything, exclude
 ``.git/**``, lock files, and common binary build outputs.
 """
 
-from __future__ import annotations
-
 import fnmatch
 from collections.abc import Iterable
 from pathlib import Path

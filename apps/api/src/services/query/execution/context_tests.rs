@@ -1,4 +1,4 @@
-use chrono::Utc;
+use ironrag_contracts::Timestamp;
 use uuid::Uuid;
 
 use crate::domains::query_ir::{
@@ -219,8 +219,8 @@ fn runtime_graph_node(
         summary: summary.map(str::to_string),
         support_count: 1,
         projection_version: 1,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     }
 }
 
