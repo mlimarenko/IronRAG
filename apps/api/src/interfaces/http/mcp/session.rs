@@ -24,8 +24,8 @@ pub(super) const MCP_GET_STREAM_MAX_LIFETIME: Duration = Duration::from_mins(10)
 // remains TTL-bounded rather than using cross-slot global counters.
 pub(super) const MCP_SESSION_PROCESS_LIMIT: usize = 1_024;
 pub(super) const MCP_SESSION_PER_PRINCIPAL_PROCESS_LIMIT: usize = 32;
-pub(super) const MCP_GET_STREAM_PROCESS_LIMIT: usize = 64;
-pub(super) const MCP_GET_STREAM_PER_PRINCIPAL_PROCESS_LIMIT: usize = 4;
+pub(super) const MCP_GET_STREAM_PROCESS_LIMIT: usize = 256;
+pub(super) const MCP_GET_STREAM_PER_PRINCIPAL_PROCESS_LIMIT: usize = 32;
 
 const MCP_SESSION_WIRE_MAX_BYTES: usize = 64;
 const MCP_SESSION_COORDINATION_KEY_PREFIX: &str = "ironrag:mcp:session:v1";
@@ -636,8 +636,8 @@ mod tests {
     }
 
     fn assert_session_process_and_ttl_bounds() {
-        assert_eq!(MCP_GET_STREAM_PROCESS_LIMIT, 64);
-        assert_eq!(MCP_GET_STREAM_PER_PRINCIPAL_PROCESS_LIMIT, 4);
+        assert_eq!(MCP_GET_STREAM_PROCESS_LIMIT, 256);
+        assert_eq!(MCP_GET_STREAM_PER_PRINCIPAL_PROCESS_LIMIT, 32);
         assert_eq!(MCP_SESSION_PROCESS_LIMIT, 1_024);
         assert_eq!(MCP_SESSION_PER_PRINCIPAL_PROCESS_LIMIT, 32);
         assert!(MCP_GET_STREAM_MAX_LIFETIME <= MCP_SESSION_TTL);

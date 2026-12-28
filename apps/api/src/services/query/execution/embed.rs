@@ -308,6 +308,7 @@ mod tests {
             binding_purpose: AiBindingPurpose::EmbedChunk,
             provider_catalog_id: Uuid::from_u128(4),
             provider_kind: "provider-alpha".to_string(),
+            embedding_origin: None,
             provider_base_url: Some("https://alpha.example/v1".to_string()),
             provider_api_style: "openai_compatible".to_string(),
             account_id: Uuid::from_u128(5),

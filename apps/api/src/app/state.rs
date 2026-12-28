@@ -257,6 +257,7 @@ pub struct AppState {
     /// bindings carry a clone of it, so no send site can hold a missing one.
     pub dispatch_admission: Arc<dyn crate::shared::provider_http::ProviderDispatchAdmission>,
     pub credential_cipher: CredentialCipher,
+    pub(crate) inference_gateway: Option<Arc<crate::app::config::InferenceGateway>>,
     pub persistence: Persistence,
     pub agent_runtime: AgentRuntime,
     pub llm_gateway: Arc<dyn LlmGateway>,
@@ -582,6 +583,7 @@ impl AppState {
         )
         .map_err(anyhow::Error::msg)?;
         Ok(Self {
+            inference_gateway: crate::app::config::InferenceGateway::from_env()?.map(Arc::new),
             agent_runtime,
             llm_gateway,
             provider_budget,

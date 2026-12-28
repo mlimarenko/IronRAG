@@ -9,11 +9,27 @@
 //!
 //! `APP_VERSION` is an opaque build label. It may be a release tag, a commit or
 //! a CI-supplied identifier; nothing in this module derives a commit SHA or a
-//! pipeline from it. Identity is resolved through [`ReleaseIdentity::current`],
-//! which reads only `option_env!("APP_VERSION")`: there is no runtime
-//! environment override in that path. When the build carries no identity at
+//! pipeline from it. Each executable binds its compile-time label before it
+//! calls library code. When the build carries no identity at
 //! all, consumers report [`UNIDENTIFIED_LOCAL_BUILD`] or the bounded
 //! [`BUILD_IDENTITY_UNIDENTIFIED`] state instead of inventing one.
+
+use std::sync::OnceLock;
+
+static BUILD: OnceLock<ReleaseIdentity> = OnceLock::new();
+
+/// Expand in the binary crate so a new release label does not recompile the library.
+#[macro_export]
+macro_rules! bind_release_identity {
+    () => {
+        $crate::shared::release_identity::bind(option_env!("APP_VERSION"))
+    };
+}
+
+#[doc(hidden)]
+pub fn bind(baked: Option<&'static str>) {
+    assert!(BUILD.set(ReleaseIdentity::resolve(baked)).is_ok(), "release identity already bound");
+}
 
 /// Reported when the binary carries no build identity, which is the case for
 /// every plain `cargo build`. It is deliberately unparseable as a release so a
@@ -43,11 +59,7 @@ pub enum ReleaseIdentity {
 impl ReleaseIdentity {
     /// Resolves a compile-time build argument into its identity.
     ///
-    /// `'static` removes only a borrow; it does not prove a compile-time
-    /// origin, because `Box::leak` can make a runtime string static. The
-    /// compile-time guarantee lives in [`Self::current`], which reads only
-    /// `option_env!("APP_VERSION")`; consumers must call that instead of
-    /// passing a runtime environment value.
+    /// Consumers use [`Self::current`]; only the binary entry point binds a label.
     #[must_use]
     pub fn resolve(baked: Option<&'static str>) -> Self {
         let Some(version) = baked.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -63,7 +75,7 @@ impl ReleaseIdentity {
     /// Identity baked into the running binary.
     #[must_use]
     pub fn current() -> Self {
-        Self::resolve(option_env!("APP_VERSION"))
+        BUILD.get().copied().unwrap_or(Self::Unidentified)
     }
 
     /// The identified release, or `None` when the build carries no identity.

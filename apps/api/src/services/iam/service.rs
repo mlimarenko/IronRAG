@@ -406,7 +406,7 @@ impl IamService {
             .await
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         let setup_required = active_admins == 0 && !state.bootstrap_admin_configured;
-        let ai_setup = if setup_required {
+        let ai_setup = if setup_required && state.inference_gateway.is_none() {
             Some(state.application_services.ai_catalog.describe_bootstrap_ai_setup(state).await?)
         } else {
             None
@@ -435,6 +435,9 @@ impl IamService {
             return Err(ApiError::bootstrap_already_claimed(
                 "bootstrap setup has already been completed",
             ));
+        }
+        if state.inference_gateway.is_some() {
+            command.ai_setup = None;
         }
         if let Some(ai_setup) = command.ai_setup.as_ref() {
             state
@@ -492,7 +495,7 @@ impl IamService {
                         },
                     )
                     .await?;
-            } else if !bootstrap::apply_configured_default_catalog_ai_setup(
+            } else if state.inference_gateway.is_none() && !bootstrap::apply_configured_default_catalog_ai_setup(
                 state,
                 &catalog_bootstrap,
             )

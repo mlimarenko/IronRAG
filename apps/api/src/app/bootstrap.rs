@@ -89,6 +89,9 @@ pub(crate) async fn apply_configured_default_catalog_ai_setup(
     state: &AppState,
     catalog: &DefaultCatalogBootstrapOutcome,
 ) -> Result<bool, ApiError> {
+    if state.inference_gateway.is_some() {
+        return Ok(false);
+    }
     // Ensure every credential in IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64 has a matching
     // instance-scope account. Independent of binding selection so newly
     // added provider keys appear in the admin UI on the next restart even

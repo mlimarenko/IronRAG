@@ -74,6 +74,7 @@ pub(crate) fn seeded_binding(
         binding_purpose: purpose,
         provider_catalog_id: Uuid::now_v7(),
         provider_kind: provider_kind.to_string(),
+        embedding_origin: None,
         provider_base_url: Some(base_url.to_string()),
         provider_api_style: seed.api_style.to_string(),
         account_id: Uuid::now_v7(),

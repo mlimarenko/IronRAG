@@ -180,13 +180,14 @@ fn map_effective_runtime_binding_row(
         &model,
         &provider.profile,
     );
-    Ok(ResolvedRuntimeBinding {
+    let binding = ResolvedRuntimeBinding {
         binding_id: row.binding_id,
         workspace_id: row.resolved_workspace_id,
         library_id: row.resolved_library_id,
         binding_purpose: requested_purpose,
         provider_catalog_id: provider.id,
         provider_kind: provider.provider_kind.clone(),
+        embedding_origin: None,
         provider_base_url,
         provider_api_style: provider.api_style.clone(),
         account_id: row.account_id,
@@ -204,7 +205,8 @@ fn map_effective_runtime_binding_row(
         ),
         extra_parameters_json,
         admission: state.dispatch_admission.clone(),
-    })
+    };
+    route_inference(binding, state.inference_gateway.as_deref())
 }
 impl AiCatalogService {
     pub async fn resolve_active_runtime_binding(
@@ -335,7 +337,7 @@ impl AiCatalogService {
 
         let extra_parameters_json =
             merge_binding_request_context(binding.extra_parameters_json, &model, &provider.profile);
-        Ok(ResolvedRuntimeBinding {
+        let binding = ResolvedRuntimeBinding {
             admission: std::sync::Arc::clone(&state.dispatch_admission),
             binding_id: binding.id,
             workspace_id,
@@ -343,6 +345,7 @@ impl AiCatalogService {
             binding_purpose,
             provider_catalog_id: provider.id,
             provider_kind: provider.provider_kind.clone(),
+            embedding_origin: None,
             provider_base_url: runtime_provider_base_url(&provider, account.base_url.as_deref())?,
             provider_api_style: provider.api_style.clone(),
             account_id: account.id,
@@ -359,6 +362,74 @@ impl AiCatalogService {
                 model.max_output_tokens,
             ),
             extra_parameters_json,
-        })
+        };
+        route_inference(binding, state.inference_gateway.as_deref())
+    }
+}
+
+fn route_inference(
+    mut binding: ResolvedRuntimeBinding,
+    gateway: Option<&crate::app::config::InferenceGateway>,
+) -> Result<ResolvedRuntimeBinding, ApiError> {
+    let Some(gateway) = gateway else { return Ok(binding) };
+    let models = gateway.accounts.get(&binding.account_id).ok_or_else(|| {
+        ApiError::Forbidden("account not authorized for inference gateway".into())
+    })?;
+    if !models.contains(&binding.model_name) {
+        return Err(ApiError::BadRequest("model not authorized for inference gateway".into()));
+    }
+    binding.embedding_origin = Some(
+        binding
+            .provider_base_url
+            .replace(gateway.base_url.as_str().trim_end_matches('/').to_owned()),
+    );
+    let key = binding.api_key.get_or_insert_with(String::new);
+    key.zeroize();
+    key.push_str(&gateway.token);
+    Ok(binding)
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+    use crate::app::config::InferenceGateway;
+
+    #[test]
+    fn gateway_rejects_whitespace_in_credentials() {
+        let input = json!({"base_url":"https://gateway.example/v1", "token":"synthetic\n", "accounts":{(Uuid::now_v7().to_string()):["embed"]}});
+        assert!(InferenceGateway::parse(&input.to_string()).is_err());
+    }
+
+    #[test]
+    fn gateway_preserves_model_and_vector_identity_but_seals_the_proxy_route() {
+        let mut binding = systemone_decision_binding_base("https://provider.example/v1");
+        binding.binding_purpose = AiBindingPurpose::EmbedChunk;
+        binding.model_name = "embed".into();
+        binding.provider_kind = "example".into();
+        binding.provider_api_style = "openai_compatible".into();
+        binding.extra_parameters_json =
+            json!({"_providerProfile":{"runtime":{"kind":"openai_compatible"}}});
+        let original = binding.embedding_execution_profile_key();
+        let gateway = InferenceGateway::parse(&json!({"base_url":"https://gateway.example/v1", "token":"synthetic", "accounts":{(binding.account_id.to_string()):["embed"]}}).to_string()).expect("valid gateway");
+        let routed = route_inference(binding.clone(), Some(&gateway)).expect("allowed");
+        assert_eq!(routed.embedding_execution_profile_key(), original);
+        assert_eq!(routed.dispatch_authority().base_url(), "https://gateway.example/v1");
+        assert_eq!(routed.model_name, "embed");
+        assert_ne!(
+            routed.dispatch_authority().credential_digest(),
+            binding.dispatch_authority().credential_digest()
+        );
+        assert!(!format!("{routed:?}").contains("synthetic"));
+        binding.provider_base_url = None;
+        binding.api_key = None;
+        let without_endpoint = binding.embedding_execution_profile_key();
+        let routed = route_inference(binding.clone(), Some(&gateway)).expect("keyless account");
+        assert_eq!(routed.embedding_execution_profile_key(), without_endpoint);
+        assert!(routed.api_key.as_deref() == Some(gateway.token.as_str()));
+        binding.model_name = "other".into();
+        assert!(route_inference(binding.clone(), Some(&gateway)).is_err());
+        binding.model_name = "embed".into();
+        binding.account_id = Uuid::now_v7();
+        assert!(route_inference(binding, Some(&gateway)).is_err());
     }
 }

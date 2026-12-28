@@ -11,6 +11,15 @@ COPY --chmod=0644 Cargo.toml Cargo.lock rust-toolchain.toml /workspace/
 COPY --chmod=0644 apps/api/Cargo.toml /workspace/apps/api/Cargo.toml
 COPY --chmod=0644 crates/contracts/Cargo.toml /workspace/crates/contracts/Cargo.toml
 
+FROM scratch AS backend-sources
+# Explicit destinations avoid inheriting parent directory modes from the checkout.
+COPY --chmod=u=rwX,go=rX apps/api/build.rs /workspace/apps/api/
+COPY --chmod=u=rwX,go=rX apps/api/src/ /workspace/apps/api/src/
+COPY --chmod=u=rwX,go=rX apps/api/migrations/ /workspace/apps/api/migrations/
+COPY --chmod=u=rwX,go=rX apps/api/ops/ /workspace/apps/api/ops/
+COPY --chmod=u=rwX,go=rX crates/contracts/build.rs /workspace/crates/contracts/
+COPY --chmod=u=rwX,go=rX crates/contracts/src/ /workspace/crates/contracts/src/
+
 # ── Stage 1: Rust builder ──────────────────────────────────────────────
 FROM docker.io/library/buildpack-deps:trixie AS builder
 
@@ -92,25 +101,20 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sha
       --bin ironrag-maintenance \
       --bin ironrag-extract
 
-# Keep web assets, Python environments and unrelated files out of the Rust build.
-COPY apps/api/src/ apps/api/src/
-COPY apps/api/build.rs apps/api/
-COPY apps/api/migrations/ apps/api/migrations/
-COPY apps/api/ops/ apps/api/ops/
-COPY crates/contracts/build.rs crates/contracts/
-COPY crates/contracts/src/ crates/contracts/src/
+# Normalize source modes too: runner umask must not invalidate the library.
+COPY --from=backend-sources /workspace/ ./
 
-# The build identity is baked into the binaries by option_env!("APP_VERSION") at
-# compile time and served at /v1/version. No default: an unset value must stop
-# the build rather than ship a placeholder that reads like a real release, and
-# the gate below enforces that before the real compile. Declared here, after the
-# dependency layer, because every later RUN is keyed on it while the external
-# crates are not an input to it.
+# Clean the stubs before compiling the real library. Keep its artifacts in
+# the exported layer; a fresh BuildKit worker has empty cache mounts.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=ironrag-cargo-git,sharing=locked \
+    cargo clean --release -p ironrag-backend -p ironrag-contracts \
+ && cargo build --locked --release --jobs 2 -p ironrag-backend --lib \
+      $(if [ -n "${CARGO_FEATURES}" ]; then echo "--features ${CARGO_FEATURES}"; fi)
+
+# Only the executable crates expand option_env!("APP_VERSION").
 ARG APP_VERSION
-ENV APP_VERSION=${APP_VERSION}
 
-# No `target/` cache mount: the compiled dependencies must reach the image
-# layer, not the job container. Both release builds explicitly allow two jobs.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,id=ironrag-cargo-git,sharing=locked \
     if [ -z "$(printf '%s' "${APP_VERSION}" | tr -d '[:space:]')" ]; then \
@@ -121,7 +125,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sha
       echo "or docker build --build-arg APP_VERSION=<tag-or-commit>." >&2; \
       exit 1; \
     fi \
- && cargo clean --release -p ironrag-backend -p ironrag-contracts \
  && cargo build --locked --release --jobs 2 -p ironrag-backend \
       $(if [ -n "${CARGO_FEATURES}" ]; then echo "--features ${CARGO_FEATURES}"; fi) \
       --bin ironrag-backend \
@@ -130,11 +133,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sha
       --bin ironrag-maintenance \
       --bin ironrag-extract \
  && mkdir -p /out \
- && cp target/release/ironrag-backend /out/ \
- && cp target/release/ironrag-cli /out/ \
- && cp target/release/ironrag-emit-openapi /out/ \
- && cp target/release/ironrag-maintenance /out/ \
- && cp target/release/ironrag-extract /out/
+ && for bin in ironrag-backend ironrag-cli ironrag-emit-openapi ironrag-maintenance ironrag-extract; do \
+      LC_ALL=C grep -aFq -- "$APP_VERSION" "target/release/$bin" || exit 1; \
+      cp "target/release/$bin" /out/ || exit 1; \
+    done
 
 # ── Stage 2: pinned Debian SQLite package acquisition ──────────────────
 # Until trixie fixes Debian #1152790, use the verified sid package from

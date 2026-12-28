@@ -16,6 +16,7 @@ fn binding() -> ResolvedRuntimeBinding {
         binding_purpose: AiBindingPurpose::QueryAnswer,
         provider_catalog_id: Uuid::from_u128(4),
         provider_kind: "neutral-provider".into(),
+        embedding_origin: None,
         provider_base_url: None,
         provider_api_style: "openai_compatible".into(),
         account_id: Uuid::from_u128(5),

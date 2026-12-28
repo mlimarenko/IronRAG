@@ -55,7 +55,8 @@ def test_state_transaction_rolls_back_consumer_transition(tmp_path: Path) -> Non
     )
     cursor = store.get("page", "1")
     location = store.get_location("page", "1", library_id)
-    assert cursor is not None and location is not None
+    assert cursor is not None
+    assert location is not None
     with closing(sqlite3.connect(path, autocommit=True)) as db:
         db.execute(
             "CREATE TRIGGER reject_cursor_delete BEFORE DELETE ON cursor "

@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -10,6 +10,7 @@ import type { DocumentItem } from '@/shared/types'
 import { DocumentInspector } from './DocumentInspector'
 import { editableSource } from './components/editor/editorSurfaceMode'
 import type { InspectedDocument } from './components/editor/useDocumentEditor'
+import type { DocumentNavigation } from './components/documents-page/useDocumentsQueries'
 
 const hooks = vi.hoisted(() => ({
   useDocumentInspectorController: vi.fn(),
@@ -37,12 +38,22 @@ function buildDocument(overrides: DocumentOverrides = {}): DocumentItem {
   } as DocumentItem
 }
 
-function inspectorElement(document: InspectedDocument, canEdit = false, onClose = vi.fn()) {
+function inspectorElement(
+  document: InspectedDocument,
+  canEdit = false,
+  onClose = vi.fn(),
+  extras: {
+    canDelete?: boolean
+    focusDocumentRow?: (documentId: string) => boolean
+    navigation?: DocumentNavigation
+  } = {},
+) {
+  const { canDelete = false, focusDocumentRow, navigation = buildNavigation() } = extras
   return (
     <MemoryRouter>
       <DocumentInspector
         activateListPollGrace={vi.fn()}
-        canDelete={false}
+        canDelete={canDelete}
         canEdit={canEdit}
         document={document}
         errorMessage={(_error, fallback) => fallback}
@@ -51,14 +62,34 @@ function inspectorElement(document: InspectedDocument, canEdit = false, onClose 
         lifecycle={null}
         loadFirstPage={vi.fn().mockResolvedValue(undefined)}
         locale="en"
+        navigation={navigation}
         onClose={onClose}
+        {...(focusDocumentRow ? { focusDocumentRow } : {})}
       />
     </MemoryRouter>
   )
 }
 
-function renderInspector(document: InspectedDocument, canEdit = false, onClose = vi.fn()) {
-  return render(inspectorElement(document, canEdit, onClose))
+function renderInspector(
+  document: InspectedDocument,
+  canEdit = false,
+  onClose = vi.fn(),
+  extras: Parameters<typeof inspectorElement>[3] = {},
+) {
+  return render(inspectorElement(document, canEdit, onClose, extras))
+}
+
+function buildNavigation(overrides: Partial<DocumentNavigation> = {}): DocumentNavigation {
+  return {
+    previous: { status: 'unavailable' },
+    next: { status: 'unavailable' },
+    pending: null,
+    error: null,
+    goToPrevious: vi.fn(),
+    goToNext: vi.fn(),
+    cancelPending: vi.fn(),
+    ...overrides,
+  }
 }
 
 function textDocument() {
@@ -152,33 +183,40 @@ describe('DocumentInspector', () => {
     secondOpener.remove()
   })
 
-  it('isolates a late hint refusal from the draft and focus of the next document', async () => {
-    const user = userEvent.setup()
-    let finish!: (error: string) => void
-    const pending = new Promise<string>((resolve) => {
-      finish = resolve
-    })
-    const saveHint = vi.fn().mockReturnValue(pending)
-    hooks.useDocumentInspectorController.mockReturnValue({ saveHint })
-    const row = (id: string) => ({
-      ...buildDocument({ id }),
-      hintBase: { revisionId: id, documentHint: id },
-    })
-    const view = renderInspector(row('first'), true)
-    await user.click(screen.getByRole('button', { name: 'Edit hint' }))
-    await user.click(screen.getByRole('button', { name: 'Save' }))
-    expect(saveHint).toHaveBeenCalledWith('first', row('first').hintBase)
+  it.each([null, 'Previous document changed'])(
+    'isolates a late hint result (%s) from the next draft',
+    async (result) => {
+      const user = userEvent.setup()
+      let finish!: (error: string | null) => void
+      const pending = new Promise<string | null>((resolve) => {
+        finish = resolve
+      })
+      const saveHint = vi.fn().mockReturnValue(pending)
+      hooks.useDocumentInspectorController.mockReturnValue({ saveHint })
+      const row = (id: string) => ({
+        ...buildDocument({ id }),
+        hintBase: { revisionId: id, documentHint: id },
+      })
+      const view = renderInspector(row('first'), true)
+      await user.click(screen.getByRole('button', { name: 'Edit hint' }))
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      expect(saveHint).toHaveBeenCalledWith('first', row('first').hintBase)
 
-    view.rerender(inspectorElement(row('second'), true))
-    await user.click(screen.getByRole('button', { name: 'Edit hint' }))
-    const draft = screen.getByRole('textbox', { name: /Assistant hint/ })
-    await user.type(draft, ' draft')
-    await act(async () => finish('Previous document changed'))
-    expect(screen.queryByRole('alert')).toBeNull()
-    expect(draft).toHaveValue('second draft')
-    expect(draft).toHaveFocus()
-    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
-  })
+      const onClose = vi.fn()
+      view.rerender(inspectorElement(row('second'), true, onClose))
+      await user.click(screen.getByRole('button', { name: 'Edit hint' }))
+      const draft = screen.getByRole('textbox', { name: /Assistant hint/ })
+      await user.type(draft, ' draft')
+      await act(async () => finish(result))
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(draft).toHaveValue('second draft')
+      expect(draft).toHaveFocus()
+      expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+      await user.click(screen.getByRole('button', { name: 'Close' }))
+      expect(screen.getByRole('dialog', { name: 'Unsaved changes' })).toBeInTheDocument()
+      expect(onClose).not.toHaveBeenCalled()
+    },
+  )
 
   it('shows a localized pipeline stage without exposing its internal identifier', () => {
     renderInspector(buildDocument({ stage: 'extract_graph' }))
@@ -401,5 +439,259 @@ describe('DocumentInspector', () => {
     expect(screen.queryByRole('button', { name: 'Retry Processing' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Replace File' }))
     expect(screen.getByRole('dialog', { name: 'Replace File' })).toBeVisible()
+  })
+
+  it('names and state-marks both document transitions', () => {
+    const previous = buildDocument({ id: 'previous', fileName: 'previous.txt' })
+    const available = buildNavigation({
+      previous: { status: 'available', document: previous },
+    })
+    const view = renderInspector(
+      buildDocument({ id: 'current', fileName: 'current.txt' }),
+      false,
+      vi.fn(),
+      { navigation: available },
+    )
+
+    const previousButton = screen.getByRole('button', { name: 'Previous document: previous.txt' })
+    expect(previousButton).not.toHaveAttribute('aria-disabled')
+    expect(screen.getByRole('button', { name: 'No next document' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    )
+    expect(screen.getByRole('group', { name: 'Document navigation' })).toBeInTheDocument()
+
+    view.rerender(
+      inspectorElement(buildDocument({ id: 'current', fileName: 'current.txt' }), false, vi.fn(), {
+        navigation: buildNavigation({
+          previous: { status: 'available', document: previous },
+          next: { status: 'loading' },
+          pending: 'next',
+        }),
+      }),
+    )
+    expect(screen.getByRole('button', { name: 'Previous document: previous.txt' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    )
+    const nextButton = screen.getByRole('button', { name: 'Loading next document' })
+    expect(nextButton).toHaveAttribute('aria-disabled', 'true')
+    expect(nextButton).toHaveAttribute('aria-busy', 'true')
+  })
+
+  it('keeps a failed neighbor transition retryable', async () => {
+    const user = userEvent.setup()
+    const navigation = buildNavigation({
+      next: { status: 'error' },
+      error: 'Could not open the adjacent document.',
+    })
+    renderInspector(buildDocument({ id: 'current', fileName: 'current.txt' }), false, vi.fn(), {
+      navigation,
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not open the adjacent document.')
+    const retry = screen.getByRole('button', { name: 'Try next document again' })
+    expect(retry).not.toHaveAttribute('aria-disabled')
+    await user.click(retry)
+    expect(navigation.goToNext).toHaveBeenCalledOnce()
+  })
+
+  it('blocks starting a hint edit during a pending neighbor transition', () => {
+    const navigation = buildNavigation({
+      next: { status: 'loading' },
+      pending: 'next',
+    })
+    renderInspector(
+      {
+        ...buildDocument({ id: 'current', fileName: 'current.txt' }),
+        hintBase: { revisionId: 'revision-1', documentHint: 'old' },
+      },
+      true,
+      vi.fn(),
+      { navigation },
+    )
+    expect(screen.getByRole('button', { name: 'Edit hint' })).toBeDisabled()
+  })
+
+  it('cancels a pending neighbor transition when typing starts in an open clean hint editor', async () => {
+    const user = userEvent.setup()
+    const navigation = buildNavigation()
+    const document = {
+      ...buildDocument({ id: 'current', fileName: 'current.txt' }),
+      hintBase: { revisionId: 'revision-1', documentHint: 'old' },
+    }
+    const view = renderInspector(document, true, vi.fn(), { navigation })
+    await user.click(screen.getByRole('button', { name: 'Edit hint' }))
+    const field = screen.getByRole('textbox', { name: /Assistant hint/ })
+    expect(field).toHaveValue('old')
+
+    view.rerender(
+      inspectorElement(document, true, vi.fn(), {
+        navigation: {
+          ...navigation,
+          next: { status: 'loading' },
+          pending: 'next',
+        },
+      }),
+    )
+    await user.type(field, ' draft')
+    expect(navigation.cancelPending).toHaveBeenCalledOnce()
+    expect(field).toHaveValue('old draft')
+  })
+
+  it('blocks opening record modals for the old record during a pending neighbor transition', () => {
+    const navigation = buildNavigation({
+      next: { status: 'loading' },
+      pending: 'next',
+    })
+    renderInspector(
+      buildDocument({
+        id: 'current',
+        fileName: 'current.txt',
+        status: 'ready',
+        readiness: 'graph_ready',
+      }),
+      true,
+      vi.fn(),
+      { canDelete: true, navigation },
+    )
+    expect(screen.getByText('Replace File').closest('button')).toBeDisabled()
+    expect(screen.getByText('View Document').closest('button')).toBeDisabled()
+    expect(screen.getByText('Delete').closest('button')).toBeDisabled()
+    expect(screen.getByText('View in Graph').closest('button')).toBeDisabled()
+  })
+
+  it('ignores a late close callback from a replaced document session', () => {
+    const closes: Record<string, () => void> = {}
+    hooks.useDocumentInspectorController.mockImplementation((input) => {
+      closes[input.document.id] = input.onClose
+      return {
+        download: vi.fn(),
+        isCommandPending: () => false,
+        retry: vi.fn(),
+      }
+    })
+    const onClose = vi.fn()
+    const view = renderInspector(buildDocument({ id: 'doc-a' }), false, onClose)
+    view.rerender(inspectorElement(buildDocument({ id: 'doc-b' }), false, onClose))
+    expect(closes['doc-a']).toBeTypeOf('function')
+    expect(closes['doc-b']).toBeTypeOf('function')
+    act(() => closes['doc-a']!())
+    expect(onClose).not.toHaveBeenCalled()
+    act(() => closes['doc-b']!())
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the active tab and navigation focus when moving to the next document', async () => {
+    const user = userEvent.setup()
+    hooks.useDocumentInspectorController.mockReturnValue({
+      download: vi.fn(),
+      errorMessage: (_error: unknown, fallback: string) => fallback,
+      isCommandPending: () => false,
+      operationErrors: {},
+      retry: vi.fn(),
+      revisions: { data: [], error: null, isLoading: false },
+    })
+    const next = buildDocument({ id: 'next-document', fileName: 'next.txt' })
+    const navigation = buildNavigation({
+      next: { status: 'available', document: next },
+    })
+    const view = renderInspector(
+      buildDocument({ id: 'current-document', fileName: 'current.txt' }),
+      false,
+      vi.fn(),
+      { navigation },
+    )
+    await user.click(screen.getByRole('tab', { name: 'Revisions' }))
+    expect(screen.getByRole('tab', { name: 'Revisions' })).toHaveAttribute('aria-selected', 'true')
+
+    await user.click(screen.getByRole('button', { name: 'Next document: next.txt' }))
+    expect(navigation.goToNext).toHaveBeenCalledOnce()
+
+    view.rerender(inspectorElement(next, false, vi.fn(), { navigation }))
+    expect(screen.getByRole('tab', { name: 'Revisions' })).toHaveAttribute('aria-selected', 'true')
+    expect(globalThis.document.activeElement).toHaveAttribute('data-inspector-nav', 'next')
+  })
+
+  it('protects an unsaved hint draft before moving to a neighbor', async () => {
+    const user = userEvent.setup()
+    const next = buildDocument({ id: 'next-document', fileName: 'next.txt' })
+    const navigation = buildNavigation({
+      next: { status: 'available', document: next },
+    })
+    const current = {
+      ...buildDocument({ id: 'current-document', fileName: 'current.txt' }),
+      hintBase: { revisionId: 'revision-1', documentHint: 'original hint' },
+    }
+    renderInspector(current, true, vi.fn(), { navigation })
+    await user.click(screen.getByRole('button', { name: 'Edit hint' }))
+    const draft = screen.getByRole('textbox', { name: /Assistant hint/ })
+    await user.type(draft, ' changed')
+    await user.click(screen.getByRole('button', { name: 'Next document: next.txt' }))
+
+    const dialog = screen.getByRole('dialog', { name: 'Unsaved changes' })
+    expect(dialog).toHaveAccessibleDescription('Your changes to this document will be lost.')
+    expect(navigation.goToNext).not.toHaveBeenCalled()
+    await user.click(within(dialog).getByRole('button', { name: 'Close without saving' }))
+    expect(navigation.goToNext).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('textbox', { name: /Assistant hint/ })).not.toBeInTheDocument()
+  })
+
+  it('returns focus to the row of the document shown when closing', async () => {
+    const focusDocumentRow = vi.fn(() => true)
+    const onClose = vi.fn()
+    const navigation = buildNavigation()
+    const view = renderInspector(buildDocument({ id: 'first' }), false, onClose, {
+      focusDocumentRow,
+      navigation,
+    })
+    const opener = globalThis.document.createElement('button')
+    globalThis.document.body.append(opener)
+    opener.focus()
+
+    view.rerender(
+      inspectorElement(buildDocument({ id: 'second', fileName: 'second.txt' }), false, onClose, {
+        focusDocumentRow,
+        navigation,
+      }),
+    )
+    await userEvent.setup().keyboard('{Escape}')
+    expect(focusDocumentRow).toHaveBeenCalledWith('second')
+    expect(onClose).toHaveBeenCalledOnce()
+    opener.remove()
+  })
+
+  it('returns focus to the current row after the narrow drawer closes', async () => {
+    vi.spyOn(window, 'matchMedia').mockImplementation(
+      (query) =>
+        ({
+          matches: query === '(width < 1280px)',
+          media: query,
+          onchange: null,
+          addListener: () => undefined,
+          removeListener: () => undefined,
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+          dispatchEvent: () => false,
+        }) as MediaQueryList,
+    )
+    const row = globalThis.document.createElement('button')
+    globalThis.document.body.append(row)
+    const focusDocumentRow = vi.fn(() => {
+      row.focus()
+      return true
+    })
+    const onClose = vi.fn()
+    const view = renderInspector(
+      buildDocument({ id: 'document-a', fileName: 'a.txt' }),
+      false,
+      onClose,
+      { focusDocumentRow },
+    )
+    await userEvent.setup().keyboard('{Escape}')
+    expect(onClose).toHaveBeenCalledOnce()
+    view.unmount()
+    expect(row).toHaveFocus()
+    expect(focusDocumentRow).toHaveBeenCalledWith('document-a')
+    row.remove()
   })
 })

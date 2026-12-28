@@ -8,7 +8,6 @@ import { ScopeSwitcherContext } from '@/app/scope-switcher-context'
 import { GraphPreparationError, type GraphTopologyProgress } from '@/shared/api/knowledge'
 import { ApiError } from '@/shared/api/runtime'
 import i18n from '@/shared/i18n'
-import { chooseOption } from '@/shared/test/chooseOption'
 import GraphPage from './GraphPage'
 
 const mocks = vi.hoisted(() => ({
@@ -158,10 +157,11 @@ describe('GraphPage', () => {
       graphSparseDocumentCount: 1,
     })
     renderGraph()
-    expect(await screen.findByText(/graph covers 348 of 350 ready documents/)).toBeInTheDocument()
-    expect(
-      screen.getByRole('link', { name: 'Review documents with missing relationships (2)' }),
-    ).toHaveAttribute('href', '/documents?status=graphgap')
+    await screen.findByTestId('graph-canvas')
+    expect(screen.getByRole('link', { name: 'Missing links: 2' })).toHaveAttribute(
+      'href',
+      '/documents?status=graphgap',
+    )
     expect(screen.getByTestId('graph-canvas')).toBeInTheDocument()
   })
 
@@ -358,8 +358,13 @@ describe('GraphPage', () => {
     const canvas = await screen.findByTestId('graph-canvas')
     expect(canvas).toHaveAttribute('data-layout', 'force')
 
-    await chooseOption(userEvent.setup(), screen.getByRole('combobox', { name: 'Layout' }), 'Hubs')
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Next layout' }))
     expect(canvas).toHaveAttribute('data-layout', 'hubs')
+    await user.click(screen.getByRole('button', { name: 'Previous layout' }))
+    expect(canvas).toHaveAttribute('data-layout', 'force')
+    await user.keyboard('{ArrowLeft}')
+    expect(canvas).toHaveAttribute('data-layout', 'clusters')
   })
 
   it('does not mark an empty memory with a success tick', async () => {

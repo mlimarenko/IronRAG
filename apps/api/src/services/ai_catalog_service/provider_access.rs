@@ -75,6 +75,15 @@ pub(super) fn provider_validation_extra_parameters(
     merge_binding_request_context(json!({}), model, &provider.profile)
 }
 
+pub(super) fn require_direct_provider_access(state: &AppState) -> Result<(), ApiError> {
+    if state.inference_gateway.is_some() {
+        return Err(ApiError::Forbidden(
+            "Direct provider validation and discovery are disabled by the inference gateway".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn validate_provider_access(
     state: &AppState,
     provider: &ProviderCatalogEntry,
@@ -82,6 +91,7 @@ pub(super) async fn validate_provider_access(
     api_key: Option<&str>,
     base_url: Option<&str>,
 ) -> Result<(), ApiError> {
+    require_direct_provider_access(state)?;
     let policy = provider_credential_policy(provider);
     let normalized_api_key = normalize_optional(api_key);
     let normalized_base_url = resolve_provider_base_url(provider, base_url)?;

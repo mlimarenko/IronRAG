@@ -93,6 +93,7 @@ fn binding_from_env() -> Option<ResolvedRuntimeBinding> {
         binding_purpose: AiBindingPurpose::QueryCompile,
         provider_catalog_id: Uuid::now_v7(),
         provider_kind: "openai".to_string(),
+        embedding_origin: None,
         provider_base_url: Some("https://api.openai.com/v1".to_string()),
         provider_api_style: "openai_compatible".to_string(),
         account_id: Uuid::now_v7(),

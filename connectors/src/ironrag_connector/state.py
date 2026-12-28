@@ -1734,6 +1734,53 @@ class StateStore:
             if actual_copies != copy_membership:
                 raise ValueError("visibility copy membership changed before applied-token commit")
 
+    def confirmed_materialization_matches(
+        self,
+        *,
+        cursor: CursorRow,
+        attempt: MaterializationAttempt,
+        historical_attempts: tuple[MaterializationAttempt, ...],
+        copy_membership: frozenset[tuple[str, str, str]],
+    ) -> bool:
+        """Check the complete no-op evidence in one read-only SQLite snapshot."""
+        with self._transaction() as cur:
+            current, _ = self._target_state(
+                cur,
+                kind=cursor.kind,
+                item_id=cursor.item_id,
+                ironrag_library_id=cursor.current_library_id,
+            )
+            observed = cur.execute(
+                "SELECT episode_id, library_id, materialization_token "
+                "FROM visibility_observation WHERE kind = ? AND item_id = ?",
+                (cursor.kind, cursor.item_id),
+            ).fetchone()
+            if current != cursor or observed != (
+                attempt.episode_id,
+                cursor.current_library_id,
+                cursor.change_token,
+            ):
+                return False
+            for expected in (attempt, *historical_attempts):
+                row = cur.execute(
+                    _SELECT_VISIBILITY_ATTEMPT_SQL,
+                    (expected.episode_id, expected.document_id),
+                ).fetchone()
+                if (
+                    expected.episode_id != attempt.episode_id
+                    or row is None
+                    or self._materialization_attempt(row) != expected
+                ):
+                    return False
+            copies = frozenset(
+                cur.execute(
+                    "SELECT ironrag_library_id, ironrag_document_id, external_key "
+                    "FROM document_location WHERE kind = ? AND item_id = ?",
+                    (cursor.kind, cursor.item_id),
+                ).fetchall()
+            )
+            return copies == copy_membership
+
     def upsert(
         self,
         *,

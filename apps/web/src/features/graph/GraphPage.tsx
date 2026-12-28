@@ -26,7 +26,6 @@ import { GraphCanvas } from './GraphCanvas'
 import { GraphInspector } from './components/GraphInspector'
 import { GraphLayoutPicker } from './components/GraphLayoutPicker'
 import { GraphLegend } from './components/GraphLegend'
-import { GraphNodeSelector } from './components/GraphNodeSelector'
 import { useGraphAdjacency } from './hooks/useGraphAdjacency'
 import { DEFAULT_GRAPH_LAYOUT, GRAPH_EDGE_RENDER_CAP, type GraphLayoutType } from './model/config'
 import { mapGraphTopology } from './model/graphAdapter'
@@ -56,7 +55,7 @@ function useGraphSummary(libraryId: string) {
 }
 
 function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
-  const selectorRef = useRef<HTMLButtonElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
   const selectionFromKeyboard = useRef(false)
   const { t } = useTranslation()
   const { locale } = useApp()
@@ -191,7 +190,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
 
   const closeInspector = useCallback(() => {
     handleSelect(null)
-    if (selectionFromKeyboard.current) selectorRef.current?.focus()
+    if (selectionFromKeyboard.current) searchRef.current?.focus()
     selectionFromKeyboard.current = false
   }, [handleSelect])
 
@@ -267,61 +266,63 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
     setRetryToken((current) => current + 1)
   }
 
-  let description = nodes.length > 0 ? t('graph.subtitle') : undefined
-  if (showGap) {
-    description = t('graph.coverage', {
-      covered: formatNumber(covered, locale),
-      total: formatNumber(ready, locale),
-    })
-  }
+  const coverage = showGap
+    ? t('graph.coverage', {
+        covered: formatNumber(covered, locale),
+        total: formatNumber(ready, locale),
+      })
+    : undefined
 
   return (
     <div className="graph-page">
-      <PageHeader title={t('graph.title')} description={description} />
-
-      <div className="graph-counts" aria-live="polite">
-        {preview ? (
-          <>
-            <span>{t(streamPhase === 'error' ? 'graph.previewOnly' : 'graph.preview')}</span>
-            {streamPhase === 'error' && (
-              <Button size="sm" onClick={retry}>
-                {t('common.tryAgain')}
-              </Button>
-            )}
+      <div className="graph-heading">
+        <PageHeader title={t('graph.title')} />
+        <div className="graph-counts" aria-live="polite">
+          {preview ? (
+            <>
+              <span>{t(streamPhase === 'error' ? 'graph.previewOnly' : 'graph.preview')}</span>
+              {streamPhase === 'error' && (
+                <Button size="sm" onClick={retry}>
+                  {t('common.tryAgain')}
+                </Button>
+              )}
+              <span>
+                {t('graph.previewCounts', {
+                  nodes: formatNumber(nodes.length, locale),
+                  edges: formatNumber(edges.length, locale),
+                })}
+              </span>
+            </>
+          ) : showGap ? (
+            <Tooltip content={`${coverage} ${t('graph.coverageHint')}`}>
+              <Link className="graph-coverage-link" to="/documents?status=graphgap">
+                <FileText size={15} aria-hidden="true" />
+                <span>
+                  {t('graph.reviewGap', { value: formatNumber(ready - covered, locale) })}
+                </span>
+              </Link>
+            </Tooltip>
+          ) : (
+            graphStatus && (
+              <Badge tone={statusTone(graphStatus)}>{graphStatusLabel(graphStatus, t)}</Badge>
+            )
+          )}
+          {!preview && graphStatus && hasPublishedGraphCounts(graphStatus) && (
+            <>
+              <span>
+                {formatNumber(nodeCount, locale)} {t('graph.nodes')}
+              </span>
+              <span>
+                {formatNumber(edgeCount, locale)} {t('graph.edges')}
+              </span>
+            </>
+          )}
+          {hiddenIds.size > 0 && (
             <span>
-              {t('graph.previewCounts', {
-                nodes: formatNumber(nodes.length, locale),
-                edges: formatNumber(edges.length, locale),
-              })}
+              {formatNumber(hiddenIds.size, locale)} {t('graph.hidden')}
             </span>
-          </>
-        ) : showGap ? (
-          <Tooltip content={t('graph.coverageHint')}>
-            <Link className="graph-coverage-link" to="/documents?status=graphgap">
-              <FileText size={15} aria-hidden="true" />
-              {t('graph.reviewGap', { value: formatNumber(ready - covered, locale) })}
-            </Link>
-          </Tooltip>
-        ) : (
-          graphStatus && (
-            <Badge tone={statusTone(graphStatus)}>{graphStatusLabel(graphStatus, t)}</Badge>
-          )
-        )}
-        {!preview && graphStatus && hasPublishedGraphCounts(graphStatus) && (
-          <>
-            <span>
-              {formatNumber(nodeCount, locale)} {t('graph.nodes')}
-            </span>
-            <span>
-              {formatNumber(edgeCount, locale)} {t('graph.edges')}
-            </span>
-          </>
-        )}
-        {hiddenIds.size > 0 && (
-          <span>
-            {formatNumber(hiddenIds.size, locale)} {t('graph.hidden')}
-          </span>
-        )}
+          )}
+        </div>
       </div>
 
       {streamPhase === 'loading' && !preview && (
@@ -380,6 +381,32 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
         <div className={`graph-workbench${selectedBasic ? ' is-inspecting' : ''}`}>
           <div className="graph-toolbar" role="group" aria-label={t('graph.toolbar')}>
             <SearchBox
+              ref={searchRef}
+              title={t('graph.subtitle')}
+              aria-description={t('graph.subtitle')}
+              onKeyDown={(event) => {
+                if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
+                const query = search.trim().toLocaleLowerCase(locale)
+                if (!query) return
+                let match: GraphNode | undefined
+                for (const node of nodes) {
+                  if (
+                    isNodeHiddenByLegend(legendFilter, node) ||
+                    (focusedIds && !focusedIds.has(node.id))
+                  )
+                    continue
+                  const label = node.label.toLocaleLowerCase(locale)
+                  if (label === query) {
+                    match = node
+                    break
+                  }
+                  if (!match && label.includes(query)) match = node
+                }
+                if (match) {
+                  selectionFromKeyboard.current = true
+                  handleSelect(match.id)
+                }
+              }}
               value={search}
               onChange={setSearch}
               placeholder={t('graph.searchPlaceholder')}
@@ -392,7 +419,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
                 )}
               >
                 <Button
-                  variant={showDenseEdges ? 'default' : 'outline'}
+                  variant={showDenseEdges ? 'default' : 'secondary'}
                   aria-pressed={showDenseEdges}
                   aria-label={t('graph.density')}
                   onClick={() => setShowDenseEdges((current) => !current)}
@@ -404,6 +431,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
             )}
             <Tooltip content={t('graph.filters')}>
               <Button
+                variant="secondary"
                 className="graph-filter-trigger"
                 aria-label={t('graph.filters')}
                 onClick={() => setFiltersOpen(true)}
@@ -413,21 +441,15 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
               </Button>
             </Tooltip>
             <Tooltip content={t('graph.fit')}>
-              <Button aria-label={t('graph.fit')} onClick={() => fitViewRef.current?.()}>
+              <Button
+                variant="secondary"
+                aria-label={t('graph.fit')}
+                onClick={() => fitViewRef.current?.()}
+              >
                 <Maximize size={14} />
                 <span>{t('graph.fit')}</span>
               </Button>
             </Tooltip>
-            <GraphNodeSelector
-              nodes={nodes}
-              hiddenIds={hiddenIds}
-              selectedId={selectedId}
-              buttonRef={selectorRef}
-              onSelect={(id) => {
-                selectionFromKeyboard.current = true
-                handleSelect(id)
-              }}
-            />
           </div>
 
           {legend}

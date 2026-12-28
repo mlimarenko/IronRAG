@@ -6,6 +6,7 @@ use std::io::Write;
 use utoipa::OpenApi;
 
 fn main() -> anyhow::Result<()> {
+    ironrag_backend::bind_release_identity!();
     let yaml = ApiDoc::openapi().to_yaml()?;
     std::io::stdout().write_all(yaml.as_bytes())?;
     Ok(())

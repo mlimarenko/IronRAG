@@ -5450,6 +5450,247 @@ async def test_pending_ready_receipt_yields_only_to_a_published_successor(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "none",
+        "checksum",
+        "metadata_missing",
+        "parent",
+        "plan",
+        "job_revision",
+        "attempt",
+        "race",
+        "copy",
+        "cursor",
+        "unfinished",
+        "requested_plan",
+        "intent_superseded",
+        "missing_job",
+        "operation_subject",
+        "active_revision",
+        "file_name",
+        "prior_plan",
+        "attempt_race",
+        "copy_race",
+    ],
+)
+async def test_confirmed_equivalent_successor_requires_complete_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str
+) -> None:
+    ref = _required_page_ref("stable")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"body", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    server, state = FakeIronRag(), _state(tmp_path)
+    _seed_existing_page(state, server, ref, change_token="old")
+    await _orchestrator(adapter, server, state).push_ref(ref)
+    cursor = state.get(ref.kind, ref.item_id)
+    (attempt,) = state.materialization_attempts_for_document(str(DOC_PRE))
+    replacement = attempt.receipt.replacement
+    old_head = server.documents[LIB, ref.external_key]
+    revision, mutation, job, operation, successful = (server._new_op_id() for _ in range(5))
+    head = {
+        "document_id": str(DOC_PRE),
+        "visibility_intent_id": str(old_head.visibility_intent_id),
+        "readable_revision_id": str(revision),
+        "active_revision_id": str(revision),
+        "latest_mutation_id": str(mutation),
+        "latest_successful_attempt_id": str(successful),
+    }
+    mut = {
+        "id": str(mutation),
+        "workspace_id": str(WS),
+        "library_id": str(LIB),
+        "operation_kind": "replace",
+        "mutation_state": "applied",
+    }
+    job_row = {
+        "id": str(job),
+        "workspace_id": str(WS),
+        "library_id": str(LIB),
+        "job_kind": "content_mutation",
+        "queue_state": "completed",
+        "mutation_id": str(mutation),
+        "async_operation_id": str(operation),
+    }
+    row = {
+        "id": str(revision),
+        "document_id": str(DOC_PRE),
+        "workspace_id": str(WS),
+        "library_id": str(LIB),
+        "parent_revision_id": str(old_head.readable_revision_id),
+        **replacement.model_dump(exclude={"file_name"}),
+    }
+    job_response = {
+        "job": {
+            **job_row,
+            "knowledge_document_id": str(DOC_PRE),
+            "knowledge_revision_id": str(revision),
+            "priority": 0,
+            "queued_at": "2026-01-01T00:00:00Z",
+            "available_at": "2026-01-01T00:00:00Z",
+        },
+        "latestAttempt": {
+            "id": str(successful),
+            "job_id": str(job),
+            "attempt_number": 1,
+            "attempt_state": "succeeded",
+        },
+        "readiness": {"textReady": True, "vectorReady": True, "graphReady": True},
+    }
+    status = (
+        _ready_operation(operation)
+        .model_copy(
+            update={
+                "library_id": LIB,
+                "operation_kind": "content_mutation",
+                "subject_kind": "content_mutation",
+                "subject_id": mutation,
+            }
+        )
+        .model_dump(by_alias=True, mode="json")
+    )
+    status["revisionAdmission"] = {"requestFingerprint": "child", "enrichmentScope": None}
+    detail = {
+        "document": {
+            "id": str(DOC_PRE),
+            "library_id": str(LIB),
+            "workspace_id": str(WS),
+            "external_key": ref.external_key,
+            "document_state": "active",
+        },
+        "head": head,
+        "activeRevision": {"id": str(revision)},
+        "fileName": replacement.file_name,
+        "pipeline": {"latest_mutation": mut, "latest_job": job_row},
+    }
+    if defect == "checksum":
+        row["checksum"] = "sha256:" + "0" * 64
+    elif defect == "metadata_missing":
+        del row["language_code"]
+    elif defect == "parent":
+        row["parent_revision_id"] = str(server._new_op_id())
+    elif defect == "plan":
+        status["revisionAdmission"]["enrichmentScope"] = "text_and_embedding"
+    elif defect == "job_revision":
+        job_response["job"]["knowledge_revision_id"] = str(server._new_op_id())
+    elif defect == "attempt":
+        job_response["latestAttempt"]["id"] = str(server._new_op_id())
+    elif defect == "unfinished":
+        state.transition_materialization_attempt(attempt, phase="payload_submitting")
+    elif defect == "intent_superseded":
+        state.transition_materialization_attempt(attempt, phase="intent_superseded")
+    elif defect == "prior_plan":
+        state.change_revision_plan(attempt, "text_and_embedding")
+    elif defect == "operation_subject":
+        status["subjectId"] = str(server._new_op_id())
+    elif defect == "active_revision":
+        detail["activeRevision"]["id"] = str(server._new_op_id())
+    elif defect == "file_name":
+        detail["fileName"] = "different"
+    elif defect == "cursor":
+        state.upsert(
+            kind=ref.kind,
+            item_id=ref.item_id,
+            change_token="different",
+            external_key=ref.external_key,
+            ironrag_document_id=str(DOC_PRE),
+            ironrag_library_id=str(LIB),
+        )
+        cursor = state.get(ref.kind, ref.item_id)
+    reads = 0
+
+    def wire(request: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        assert request.method == "GET"
+        if request.url.path.endswith("/revisions"):
+            return httpx.Response(200, json=[row])
+        if request.url.path == f"/v1/ingest/jobs/{job}":
+            return (
+                httpx.Response(404)
+                if defect == "missing_job"
+                else httpx.Response(200, json=job_response)
+            )
+        if request.url.path == f"/v1/ops/operations/{operation}":
+            return httpx.Response(200, json=status)
+        if request.url.path == f"/v1/content/documents/{DOC_PRE}":
+            reads += 1
+            body = json.loads(json.dumps(detail))
+            if defect == "race" and reads > 1:
+                body["head"]["latest_mutation_id"] = str(server._new_op_id())
+            return httpx.Response(200, json=body)
+        raise AssertionError(request.url.path)
+
+    state.close()
+    reopened = _state(tmp_path)
+    async with wire_client(httpx.MockTransport(wire)) as client:
+        current = await client.get_document(DOC_PRE)
+        reads = 0
+        server.documents[LIB, ref.external_key] = current
+        monkeypatch.setattr(server, "get_document", client.get_document)
+        monkeypatch.setattr(
+            server, "get_inspection_revision", client.get_inspection_revision, raising=False
+        )
+        monkeypatch.setattr(server, "get_ingest_job", client.get_ingest_job, raising=False)
+        original_get_operation = server.get_operation
+
+        async def get_operation(operation_id: UUID) -> OperationStatus:
+            if operation_id == operation:
+                return await client.get_operation(operation_id)
+            return await original_get_operation(operation_id)
+
+        monkeypatch.setattr(server, "get_operation", get_operation)
+        if defect in {"attempt_race", "copy_race"}:
+            original_get_document = server.get_document
+            document_reads = 0
+
+            async def get_document(document_id: UUID | str) -> DocumentResource | None:
+                nonlocal document_reads
+                result = await original_get_document(document_id)
+                document_reads += 1
+                if document_reads == 2:
+                    if defect == "attempt_race":
+                        reopened.change_revision_plan(attempt, "text_and_embedding")
+                    else:
+                        reopened.record_document_location(
+                            kind=ref.kind,
+                            item_id=ref.item_id,
+                            external_key=ref.external_key,
+                            ironrag_library_id=str(LIB2),
+                            ironrag_document_id=str(DOC_OLD),
+                        )
+                return result
+
+            monkeypatch.setattr(server, "get_document", get_document)
+        if defect == "copy":
+            original_find = server.find_document
+            calls = 0
+
+            async def find_document(library_id: UUID, external_key: str) -> DocumentResource | None:
+                nonlocal calls
+                calls += 1
+                return await original_find(library_id, external_key) if calls == 1 else None
+
+            monkeypatch.setattr(server, "find_document", find_document)
+        result = await _orchestrator(adapter, server, reopened).push_ref(
+            ref, enrichment_scope="text_and_embedding" if defect == "requested_plan" else None
+        )
+    assert result.action == ("noop_unchanged" if defect == "none" else "skipped_changed")
+    assert result.deferred == (defect != "none")
+    assert result.admission is None
+    assert reopened.get(ref.kind, ref.item_id) == cursor
+    (after,) = reopened.materialization_attempts_for_document(str(DOC_PRE))
+    if defect not in {"prior_plan", "attempt_race", "unfinished", "intent_superseded"}:
+        assert after == attempt
+    if defect in {"prior_plan", "attempt_race"}:
+        assert after.prior_revision is not None
+        assert after.prior_revision.receipt == attempt.payload_receipt
+    assert len(server.revisions) == len(server.visibility_requests) == 1
+    reopened.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("defect", ["plan", "fingerprint", "workspace", "head"])
 async def test_confirmed_revision_rechecks_operation_and_head_without_post(
     tmp_path: Path, defect: str

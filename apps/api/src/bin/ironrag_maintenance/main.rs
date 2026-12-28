@@ -672,6 +672,7 @@ fn parse_webhook_outbox_resolution_reason_code(value: &str) -> Result<String, St
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    ironrag_backend::bind_release_identity!();
     let cli = Cli::parse();
     let deadline = match &cli.command {
         Command::Rebuild(RebuildCommand::RuntimeGraph {

@@ -147,6 +147,7 @@ function listElement({
   documents,
   list,
   onColumnPreferencesChange = vi.fn(),
+  onOpenDocument,
   url,
 }: {
   canWrite?: boolean
@@ -154,6 +155,7 @@ function listElement({
   documents: DocumentsQueries
   list: DocumentsList
   onColumnPreferencesChange?: (next: TableColumnPreferences) => void
+  onOpenDocument?: (document: DocumentItem) => void
   url: UrlState
 }) {
   return (
@@ -166,6 +168,7 @@ function listElement({
         list={list}
         locale="en"
         onColumnPreferencesChange={onColumnPreferencesChange}
+        onOpenDocument={onOpenDocument ?? documents.selectDoc}
         url={url}
       />
     </MemoryRouter>

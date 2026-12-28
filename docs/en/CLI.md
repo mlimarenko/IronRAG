@@ -26,7 +26,7 @@ Run these commands after `ironrag-cli`:
 
 | Command | Result |
 | --- | --- |
-| `version` | CLI build version |
+| `version` | Release label baked into the CLI, or `unversioned-local-build` if absent |
 | `probe --endpoint ready --port 8080` | Check `/v1/ready` on `127.0.0.1`. Defaults to `/v1/health` on port 8080 |
 | `financial-policy-fingerprint < policy.json` | `sha256:...` fingerprint of one `FinancialAdmission` document up to 1 MiB |
 | `list-users`, `list-tokens` | Users or tokens. Only the token prefix is visible |

@@ -124,6 +124,7 @@ fn sample_runtime_binding() -> ResolvedRuntimeBinding {
         binding_purpose: AiBindingPurpose::ExtractGraph,
         provider_catalog_id: uuid::Uuid::now_v7(),
         provider_kind: "provider-alpha".to_string(),
+        embedding_origin: None,
         provider_base_url: None,
         provider_api_style: "provider-alpha-compatible".to_string(),
         account_id: uuid::Uuid::now_v7(),

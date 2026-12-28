@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.6.11
+
+### Added
+
+- Move to the previous or next document from the inspector without losing
+  the current filters, sort order or tab. Escape closes the inspector and
+  returns focus to the last document you viewed, even across pages.
+- The graph has a wider canvas and a compact toolbar. Press Enter in search
+  to open a matching node, or use the arrow keys to switch layouts. In the
+  legend, Shift-click to show or hide a range of types and Ctrl-click
+  (Command-click on macOS) to isolate one type.
+- Operators can route existing model bindings through an HTTPS inference
+  gateway such as LiteLLM. The gateway must serve the same embedding model
+  and dimensions to reuse the existing index. See
+  [gateway configuration](https://github.com/mlimarenko/IronRAG/blob/v0.6.11/docs/en/AI-BINDINGS.md#route-existing-bindings-through-an-inference-gateway).
+
+### Fixed
+
+- After IronRAG reprocesses a document, the YouTrack connector no longer
+  defers an unchanged source just because the published revision ID changed.
+  It verifies the new revision's parent, content, metadata, enrichment plan
+  and visibility before skipping the upload. The original receipt and sync
+  cursor stay intact.
+- The YouTrack connector now runs 16 sync tasks by default. When IronRAG
+  explicitly rejects a write with `503 database_contention`, the connector
+  staggers retries within the configured budget. It does not replay a write
+  when the server may have accepted it and the receipt was lost.
+- Confluence sync stops on an incomplete search page instead of treating
+  the missing records as absent. Connector state transactions roll back
+  after an interrupted write or a failed commit.
+- Swift code indexing now recognizes backtick-quoted function names that
+  contain spaces, such as `` `load empty page` ``.
+
+### Performance
+
+- Indexing parses each code block once instead of rebuilding its syntax
+  tree for every line.
+- Docker builds can reuse the compiled Rust library when only the release
+  version changes. All five backend executables still embed the new version.
+
+### Changed
+
+- Each server process now accepts up to 32 concurrent `GET /v1/mcp` event
+  streams per principal (previously 4) and 256 in total (previously 64).
+  This reduces HTTP 429 responses when several agents share one account.
+- Updated the Redis client to 1.8.6, Tokio to 1.55.1, FastAPI to 0.169.1,
+  Radix UI to 1.10.1 and TanStack Query to 5.109.0.
+
+### Upgrade notes
+
+- The GitHub source archive for `v0.6.10` was updated after the Docker Hub
+  images shipped. Those images still contain the original build. Upgrade
+  the application and connectors together to use the same revision.
+- The API keeps its RFC 3339 timestamp format. Leap seconds (`:60`) are
+  rejected rather than rounded to the previous second.
+
 ## 0.6.10
 
 ### Fixed

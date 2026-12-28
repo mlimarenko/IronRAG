@@ -179,6 +179,17 @@ class _SweepPushMemo:
     document_id: str | None
 
 
+def _replacement_identity(item: SourceItem) -> ReplacementIdentity:
+    return ReplacementIdentity(
+        checksum=item.payload_checksum,
+        byte_size=len(item.payload),
+        mime_type=item.mime_type,
+        file_name=item.file_name,
+        title=item.title,
+        document_hint=item.document_hint,
+    )
+
+
 def _primary_deferred(outcome: OrchestrationOutcome) -> bool:
     """Primary write is intentionally retried later, so dependents wait too."""
     return outcome.deferred
@@ -962,14 +973,7 @@ class Orchestrator:
         snapshot = await self._discover_exact_targets(item.ref, route)
         self._reconcile_exact_locations(item.ref, snapshot)
         current_id = snapshot.documents.get(route.library_id)
-        descriptor = ReplacementIdentity(
-            checksum=item.payload_checksum,
-            byte_size=len(item.payload),
-            mime_type=item.mime_type,
-            file_name=item.file_name,
-            title=item.title,
-            document_hint=item.document_hint,
-        )
+        descriptor = _replacement_identity(item)
         if current_id is not None:
             result = await self._reuse_created_admission(
                 item, route, current_id, descriptor, snapshot, enrichment_scope, parent_external_key
@@ -2046,14 +2050,7 @@ class Orchestrator:
         replacement = (
             visibility_attempt.receipt.replacement
             if visibility_attempt is not None and visibility_attempt.receipt is not None
-            else ReplacementIdentity(
-                checksum=item.payload_checksum,
-                byte_size=len(item.payload),
-                mime_type=item.mime_type,
-                file_name=item.file_name,
-                title=item.title,
-                document_hint=item.document_hint,
-            )
+            else _replacement_identity(item)
         )
         previous = visibility_attempt.payload_identity if visibility_attempt is not None else None
         pending_operation = previous.pending_intent_operation_id if previous else None
@@ -2299,6 +2296,143 @@ class Orchestrator:
             and await self._required_copy_closure(item, route, head, historical_attempts)
         )
 
+    async def _confirmed_successor_noop(
+        self,
+        item: SourceItem,
+        route: ResolvedRoute,
+        attempt: MaterializationAttempt,
+        head: DocumentResource,
+        historical_attempts: tuple[MaterializationAttempt, ...],
+        enrichment_scope: str | None,
+    ) -> bool:
+        cursor = self._state.get(item.ref.kind, item.ref.item_id)
+        handle, identity = attempt.payload_receipt, attempt.payload_identity
+        receipt = attempt.receipt
+        evidence = head.successor_evidence
+        if (
+            not attempt.payload_applied
+            or attempt.prior_revision is not None
+            or handle is None
+            or identity is None
+            or receipt is None
+            or attempt.request is None
+            or cursor is None
+            or not item.ref.change_token
+            or cursor.change_token != item.ref.change_token
+            or cursor.external_key != item.ref.external_key
+            or cursor.current_library_id != str(route.library_id)
+            or receipt.materialization_token != item.ref.change_token
+            or identity.enrichment_scope
+            != self._resolve_revision_enrichment_scope(attempt, enrichment_scope)
+            or identity.replacement != receipt.replacement
+            or attempt.request.replacement != receipt.replacement
+            or receipt.replacement != _replacement_identity(item)
+        ):
+            return False
+        if (
+            head.id != handle.document_id
+            or head.workspace_id != route.workspace_id
+            or head.library_id != route.library_id
+            or head.external_key != item.ref.external_key
+            or head.status != "active"
+            or head.file_name != receipt.replacement.file_name
+            or head.visibility_intent_id != handle.visibility_intent_id
+            or evidence is None
+        ):
+            return False
+        if (
+            evidence.active_revision_id != head.readable_revision_id
+            or evidence.active_revision != head.readable_revision_id
+            or evidence.readable_revision_id != head.readable_revision_id
+            or evidence.mutation.id != evidence.latest_mutation_id
+            or evidence.mutation.workspace_id != route.workspace_id
+            or evidence.mutation.library_id != route.library_id
+            or evidence.mutation.operation_kind != "replace"
+            or evidence.mutation.mutation_state != "applied"
+            or evidence.job.workspace_id != route.workspace_id
+            or evidence.job.library_id != route.library_id
+            or evidence.job.mutation_id != evidence.latest_mutation_id
+            or evidence.job.job_kind != "content_mutation"
+            or evidence.job.queue_state != "completed"
+        ):
+            return False
+        revision = await self._ironrag.get_inspection_revision(head.id)
+        fields = {
+            "checksum",
+            "byte_size",
+            "mime_type",
+            "title",
+            "language_code",
+            "source_uri",
+            "document_hint",
+        }
+        replacement = receipt.replacement
+        if (
+            revision is None
+            or not fields <= revision.model_fields_set
+            or revision.id != head.readable_revision_id
+            or revision.document_id != head.id
+            or revision.workspace_id != route.workspace_id
+            or revision.library_id != route.library_id
+            or revision.parent_revision_id != handle.result_revision_id
+            or any(getattr(revision, field) != getattr(replacement, field) for field in fields)
+        ):
+            return False
+        ingest = await self._ironrag.get_ingest_job(evidence.job.id)
+        if (
+            ingest is None
+            or ingest.latest_attempt is None
+            or ingest.job.id != evidence.job.id
+            or ingest.job.workspace_id != evidence.job.workspace_id
+            or ingest.job.library_id != evidence.job.library_id
+            or ingest.job.job_kind != evidence.job.job_kind
+            or ingest.job.queue_state != evidence.job.queue_state
+            or ingest.job.mutation_id != evidence.job.mutation_id
+            or ingest.job.async_operation_id != evidence.job.async_operation_id
+            or ingest.job.knowledge_document_id != head.id
+            or ingest.job.knowledge_revision_id != revision.id
+            or ingest.latest_attempt.id != evidence.latest_successful_attempt_id
+            or ingest.latest_attempt.job_id != ingest.job.id
+            or ingest.latest_attempt.attempt_state != "succeeded"
+        ):
+            return False
+        status = await self._ironrag.get_operation(evidence.job.async_operation_id)
+        if (
+            status.status is not OperationStatusValue.READY
+            or not status.matches_content_mutation(
+                evidence.job.async_operation_id,
+                evidence.latest_mutation_id,
+                route.workspace_id,
+                route.library_id,
+            )
+            or status.revision_admission is None
+            or (status.revision_admission.enrichment_scope or OMITTED_SCOPE)
+            != identity.enrichment_scope
+            or not await self._required_copy_closure(item, route, head, historical_attempts)
+        ):
+            return False
+        current = await self._ironrag.get_document(head.id)
+        return (
+            current is not None
+            and current.id == head.id
+            and current.library_id == head.library_id
+            and current.workspace_id == head.workspace_id
+            and current.external_key == head.external_key
+            and current.status == head.status
+            and current.file_name == head.file_name
+            and current.visibility_intent_id == head.visibility_intent_id
+            and current.readable_revision_id == head.readable_revision_id
+            and current.successor_evidence == evidence
+            and self._state.confirmed_materialization_matches(
+                cursor=cursor,
+                attempt=attempt,
+                historical_attempts=historical_attempts,
+                copy_membership=self._required_copy_membership(
+                    item, route, str(head.id), historical_attempts
+                ),
+            )
+        )
+
     def _raise_failed_revision(
         self,
         exc: IronRagOperationFailedError,
@@ -2366,6 +2500,8 @@ class Orchestrator:
         historical_attempts: tuple[MaterializationAttempt, ...],
         *,
         was_ready: bool,
+        enrichment_scope: str | None = None,
+        allow_successor_noop: bool = False,
     ) -> OrchestrationOutcome | None:
         head = await self._ironrag.get_document(attempt.document_id)
         if head is not None:
@@ -2374,6 +2510,20 @@ class Orchestrator:
             )
         if head is None or not self._owns_head(handle, head):
             detail = "READY receipt does not own the current public head"
+            if (
+                allow_successor_noop
+                and head is not None
+                and await self._confirmed_successor_noop(
+                    item, route, attempt, head, historical_attempts, enrichment_scope
+                )
+            ):
+                return _outcome(
+                    item.ref,
+                    route,
+                    "noop_unchanged",
+                    attempt.document_id,
+                    "confirmed equivalent published successor",
+                )
             if (
                 not was_ready
                 and head is not None
@@ -2409,6 +2559,8 @@ class Orchestrator:
         historical_attempts: tuple[MaterializationAttempt, ...],
         *,
         was_ready: bool = False,
+        enrichment_scope: str | None = None,
+        allow_successor_noop: bool = False,
     ) -> MaterializationAttempt | OrchestrationOutcome:
         """Only a proven terminal result can rotate the durable payload key."""
         document_id = attempt.document_id
@@ -2453,7 +2605,14 @@ class Orchestrator:
         if not attempt.intent_required:
             return attempt
         head_outcome = await self._verify_settled_revision_head(
-            item, route, attempt, handle, historical_attempts, was_ready=was_ready
+            item,
+            route,
+            attempt,
+            handle,
+            historical_attempts,
+            was_ready=was_ready,
+            enrichment_scope=enrichment_scope,
+            allow_successor_noop=allow_successor_noop,
         )
         return head_outcome if head_outcome is not None else attempt
 
@@ -2480,6 +2639,8 @@ class Orchestrator:
                 check,
                 historical_attempts,
                 was_ready=check.payload_applied or prior is not None,
+                enrichment_scope=enrichment_scope,
+                allow_successor_noop=prior is None and check.payload_applied,
             )
             if isinstance(settled, OrchestrationOutcome):
                 return settled

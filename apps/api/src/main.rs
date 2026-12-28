@@ -19,6 +19,7 @@ use ironrag_backend::app;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    ironrag_backend::bind_release_identity!();
     #[cfg(feature = "heap-profile")]
     let _profiler = dhat::Profiler::new_heap();
 

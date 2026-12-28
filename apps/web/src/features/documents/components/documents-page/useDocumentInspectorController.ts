@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { TFunction } from 'i18next'
 import { toast } from 'sonner'
 
@@ -40,11 +40,29 @@ export function revisionFileName(fileName: string, revisionNumber: number): stri
 export function useDocumentInspectorController(input: Input) {
   const queryClient = useQueryClient()
   const id = input.document?.id ?? ''
+  const currentIdRef = useRef(id)
+  currentIdRef.current = id
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const isCurrent = useCallback(() => mountedRef.current && currentIdRef.current === id, [id])
   const { isPending, pendingIds, reprocessDocument, submit } = useDocumentCommands(input)
   const [segmentOffset, setSegmentOffset] = useState(0)
   const [factOffset, setFactOffset] = useState(0)
   const downloads = useRef(new Set<string>())
   const [errorKeys, setOperationErrors] = useState<Record<string, string>>({})
+  const [trackedDocumentId, setTrackedDocumentId] = useState(id)
+  if (trackedDocumentId !== id) {
+    setTrackedDocumentId(id)
+    setSegmentOffset(0)
+    setFactOffset(0)
+    downloads.current.clear()
+    setOperationErrors({})
+  }
   const operationErrors = Object.fromEntries(
     Object.entries(errorKeys).map(([action, key]) => [action, key ? input.t(key) : '']),
   )
@@ -87,12 +105,15 @@ export function useDocumentInspectorController(input: Input) {
       if (!id) return input.t('documents.documentHintUpdateFailed')
       try {
         const saved = await documentsApi.updateDocumentHint(id, hint.trim() || null, base)
+        if (!isCurrent()) return null
         const { queryKey } = queries.getContentDocumentOptions({ path: { documentId: id } })
         await queryClient.cancelQueries({ queryKey, exact: true })
+        if (!isCurrent()) return null
         queryClient.setQueryData(queryKey, saved)
         toast.success(input.t('documents.documentHintUpdated'))
         return null
       } catch (error) {
+        if (!isCurrent()) return null
         const conflict = documentEditConflict(error)
         if (!conflict) return input.t('documents.documentHintUpdateFailed')
         await input.fetchSelectedDetail(id).catch(() => {})
@@ -101,7 +122,7 @@ export function useDocumentInspectorController(input: Input) {
           : input.t('documents.hintConflict')
       }
     },
-    [id, input, queryClient],
+    [id, input, isCurrent, queryClient],
   )
 
   const replace = useCallback(
@@ -112,20 +133,24 @@ export function useDocumentInspectorController(input: Input) {
           [id],
           async () => {
             await documentsApi.replace(id, file, key)
-            setOperationErrors((errors) => ({ ...errors, replace: '' }))
-            toast.success(input.t('documents.replaceFileSuccess'))
+            if (isCurrent()) {
+              setOperationErrors((errors) => ({ ...errors, replace: '' }))
+              toast.success(input.t('documents.replaceFileSuccess'))
+            }
           },
           refreshAfterReplacement,
         )
       } catch (error) {
-        setOperationErrors((errors) => ({
-          ...errors,
-          replace: commandFailure(error, 'documents.replaceFileFailed'),
-        }))
+        if (isCurrent()) {
+          setOperationErrors((errors) => ({
+            ...errors,
+            replace: commandFailure(error, 'documents.replaceFileFailed'),
+          }))
+        }
         return false
       }
     },
-    [id, input, refreshAfterReplacement, submit],
+    [id, input, isCurrent, refreshAfterReplacement, submit],
   )
 
   const remove = useCallback(
@@ -136,29 +161,34 @@ export function useDocumentInspectorController(input: Input) {
           [id],
           async () => {
             await documentsApi.delete(id, key)
+            if (!isCurrent()) return
             setOperationErrors((errors) => ({ ...errors, remove: '' }))
             input.onClose()
           },
           input.loadFirstPage,
         )
       } catch (error) {
-        setOperationErrors((errors) => ({
-          ...errors,
-          remove: commandFailure(error, 'documents.deleteFailed'),
-        }))
+        if (isCurrent()) {
+          setOperationErrors((errors) => ({
+            ...errors,
+            remove: commandFailure(error, 'documents.deleteFailed'),
+          }))
+        }
       }
     },
-    [id, input, submit],
+    [id, input, isCurrent, submit],
   )
 
   const download = useCallback(
     async (revision?: { id: string; revisionNumber: number }) => {
       if (!id || !input.document) return
       const action = `download:${revision?.id ?? ''}`
-      if (downloads.current.has(action)) return
-      downloads.current.add(action)
+      const downloadKey = `download:${id}:${revision?.id ?? ''}`
+      if (downloads.current.has(downloadKey)) return
+      downloads.current.add(downloadKey)
       try {
         const blob = await documentsApi.getSourceBlob(id, revision?.id)
+        if (!isCurrent()) return
         // An absent publication name must not be reconstructed from identity.
         const fileName = input.document.fileName
         downloadBlob(
@@ -169,12 +199,14 @@ export function useDocumentInspectorController(input: Input) {
         )
         setOperationErrors((errors) => ({ ...errors, [action]: '' }))
       } catch {
-        setOperationErrors((errors) => ({ ...errors, [action]: 'documents.downloadFailed' }))
+        if (isCurrent()) {
+          setOperationErrors((errors) => ({ ...errors, [action]: 'documents.downloadFailed' }))
+        }
       } finally {
-        downloads.current.delete(action)
+        downloads.current.delete(downloadKey)
       }
     },
-    [id, input],
+    [id, input, isCurrent],
   )
 
   return {

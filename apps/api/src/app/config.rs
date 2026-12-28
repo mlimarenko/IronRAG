@@ -25,6 +25,54 @@ mod validation;
 
 pub(crate) use validation::resolve_ingestion_graph_extract_parallelism;
 
+/// Operator-owned transport for an explicit set of provider accounts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InferenceGateway {
+    pub base_url: Url,
+    pub token: String,
+    pub accounts: std::collections::BTreeMap<uuid::Uuid, BTreeSet<String>>,
+}
+
+impl Drop for InferenceGateway {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+impl InferenceGateway {
+    pub(crate) fn from_env() -> anyhow::Result<Option<Self>> {
+        let Some(value) = std::env::var_os("IRONRAG_INFERENCE_GATEWAY") else {
+            return Ok(None);
+        };
+        let raw = zeroize::Zeroizing::new(
+            value.into_string().map_err(|_| anyhow::anyhow!("invalid gateway encoding"))?,
+        );
+        Self::parse(&raw).map(Some)
+    }
+
+    pub(crate) fn parse(raw: &str) -> anyhow::Result<Self> {
+        let gateway: Self = serde_json::from_str(raw)
+            .map_err(|_| anyhow::anyhow!("invalid inference gateway configuration"))?;
+        let url = &gateway.base_url;
+        anyhow::ensure!(
+            url.scheme() == "https"
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && !crate::shared::provider_base_url::is_private_provider_url(url)
+                && !gateway.token.is_empty()
+                && gateway.token.bytes().all(|b| b.is_ascii_graphic())
+                && !gateway.accounts.is_empty()
+                && gateway.accounts.values().all(|models| !models.is_empty()),
+            "invalid inference gateway configuration"
+        );
+        Ok(gateway)
+    }
+}
+
 const DEFAULT_UI_BOOTSTRAP_ADMIN_NAME: &str = "Admin";
 const BOOTSTRAP_PROVIDER_API_KEYS_JSON_B64_ENV: &str = "IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64";
 const MAX_BOOTSTRAP_PROVIDER_KIND_BYTES: usize = 128;

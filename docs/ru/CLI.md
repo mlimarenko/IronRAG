@@ -26,7 +26,7 @@ cargo build --release -p ironrag-backend --bin ironrag-cli --bin ironrag-mainten
 
 | Команда | Результат |
 | --- | --- |
-| `version` | Версия программы |
+| `version` | Метка выпуска, заданная при сборке CLI, или `unversioned-local-build`, если метка отсутствует |
 | `probe --endpoint ready --port 8080` | Проверка `/v1/ready` на `127.0.0.1`. Без параметров проверяет `/v1/health` на порту 8080 |
 | `financial-policy-fingerprint < policy.json` | Отпечаток `sha256:...` одного документа `FinancialAdmission` размером до 1 МиБ |
 | `list-users`, `list-tokens` | Пользователи или токены. Вместо секрета виден только префикс |

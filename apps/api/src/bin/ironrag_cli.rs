@@ -543,11 +543,13 @@ fn cmd_financial_policy_fingerprint() -> Result<String> {
 )]
 #[tokio::main]
 async fn main() -> Result<()> {
+    ironrag_backend::bind_release_identity!();
     let cli = Cli::parse();
 
     // Commands that don't need a database connection
     if let Commands::Version = cli.command {
-        println!("ironrag-cli {}", env!("CARGO_PKG_VERSION"));
+        let release = ironrag_backend::shared::release_identity::ReleaseIdentity::current();
+        println!("ironrag-cli {}", release.reported_version());
         return Ok(());
     }
     if let Commands::Probe { endpoint, port } = cli.command {

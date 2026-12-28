@@ -70,6 +70,24 @@ preset and never copies `query_answer`. Semantic verification in `query_answer`
 requires JSON schema or JSON object output. Generation and verification are
 billed separately. A failed check does not disprove a claim.
 
+## Route existing bindings through an inference gateway
+
+To change the transport without changing the model, set `IRONRAG_INFERENCE_GATEWAY`
+on the API, worker and startup service. Supply the same secret to all three.
+Compose inherits the variable when set. With Helm, include it in
+`runtimeSecret.existingSecret`. Leave the variable unset for direct access.
+
+The value is a JSON object with three fields: `base_url` (a public HTTPS API
+endpoint without credentials, query or fragment), `token` (the gateway
+credential) and `accounts` (a map from provider account UUIDs to arrays of
+exact model names). Include every account and model in use. IronRAG rejects
+unlisted pairs instead of sending them directly to the provider.
+
+Configure the accounts and bindings before enabling the gateway. While it is
+active, IronRAG skips automatic provider setup and disables direct credential
+checks and model discovery. Keep the same embedding model and dimensions at
+the gateway: changing the route alone preserves the existing vector profile.
+
 ## Change the embedding model
 
 Documents and queries use one `embed_chunk` binding. `extraParametersJson.dimensions`

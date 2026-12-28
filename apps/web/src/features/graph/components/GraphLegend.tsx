@@ -1,4 +1,4 @@
-import { EyeOff } from 'lucide-react'
+import { ChevronDown, ChevronRight, EyeOff, CircleHelp, Focus, RotateCcw } from 'lucide-react'
 import {
   memo,
   useLayoutEffect,
@@ -10,7 +10,7 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { humanizeToken } from '@/shared/lib/enumLabels'
-import { Button } from '@/shared/ui'
+import { Button, DetailPopover, IconButton } from '@/shared/ui'
 import { GRAPH_NODE_COLORS } from '../model/config'
 import {
   NO_SUBTYPE_KEY,
@@ -33,8 +33,6 @@ type GraphLegendProps = Readonly<{
   neighborhoodFocused?: boolean
 }>
 
-const DEFAULT_VISIBLE_SUBTYPES = 6
-
 function GraphLegendImpl({
   legend,
   filter,
@@ -43,7 +41,9 @@ function GraphLegendImpl({
   neighborhoodFocused,
 }: GraphLegendProps) {
   const { t } = useTranslation()
-  const [expandedTypes, setExpandedTypes] = useState<Set<string>>(new Set())
+  const [showAllSubtypes, setShowAllSubtypes] = useState<Set<string>>(new Set())
+  const [collapsedTypes, setCollapsedTypes] = useState<Set<string>>(new Set())
+  const anchor = useRef<{ type: string; key: string | undefined } | null>(null)
   const list = useRef<HTMLDivElement>(null)
   const isolated = legendIsolation(filter, legend)
   const canReset =
@@ -62,7 +62,7 @@ function GraphLegendImpl({
     list.current
       ?.querySelector(':focus-visible')
       ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
-  }, [filter, expandedTypes])
+  }, [filter, collapsedTypes])
 
   function row(type: string, label: string, count: number, canIsolate: boolean, key?: string) {
     const typeLabel = t(`graph.nodeTypes.${type}`)
@@ -84,10 +84,45 @@ function GraphLegendImpl({
           aria-pressed={!hidden}
           onClick={(event) => {
             if (event.ctrlKey || event.metaKey) isolate()
-            else
+            else if (
+              event.shiftKey &&
+              anchor.current &&
+              Boolean(anchor.current.key) === Boolean(key) &&
+              (!key || anchor.current.type === type)
+            ) {
+              const siblings = key
+                ? (types.find((item) => item.type === type)?.subTypes ?? []).map(([subType]) =>
+                    subtypeFilterKey(type, subType),
+                  )
+                : types.map((item) => item.type)
+              const start = siblings.indexOf(key ? anchor.current.key! : anchor.current.type)
+              const end = siblings.indexOf(key ?? type)
+              if (start >= 0 && end >= 0) {
+                onFilterChange((current) => {
+                  const hidden = new Set(key ? current.hiddenSubTypes : current.hiddenTypes)
+                  const hide = !hidden.has(key ?? type)
+                  for (const sibling of siblings.slice(
+                    Math.min(start, end),
+                    Math.max(start, end) + 1,
+                  )) {
+                    if (hide) hidden.add(sibling)
+                    else hidden.delete(sibling)
+                  }
+                  return key
+                    ? { ...current, hiddenSubTypes: hidden }
+                    : { ...current, hiddenTypes: hidden }
+                })
+              } else {
+                onFilterChange((current) =>
+                  key ? toggleLegendSubType(current, key) : toggleLegendType(current, type),
+                )
+              }
+            } else {
               onFilterChange((current) =>
                 key ? toggleLegendSubType(current, key) : toggleLegendType(current, type),
               )
+            }
+            anchor.current = { type, key }
           }}
         >
           {hidden ? (
@@ -112,9 +147,10 @@ function GraphLegendImpl({
             className="graph-legend__only"
             aria-pressed={only}
             aria-label={`${t('graph.only')}: ${target}`}
+            title={t('graph.only')}
             onClick={isolate}
           >
-            {t('graph.only')}
+            <Focus aria-hidden />
           </Button>
         )}
       </div>
@@ -125,33 +161,73 @@ function GraphLegendImpl({
     <aside className="graph-legend" aria-label={t('graph.legend')}>
       <div className="graph-legend__heading">
         <strong>{t('graph.legend')}</strong>
+        <DetailPopover
+          hint={t('graph.legendHelp')}
+          aria-label={t('graph.legend')}
+          trigger={
+            <Button variant="ghost" size="icon-sm" aria-label={t('graph.legendHelp')}>
+              <CircleHelp aria-hidden />
+            </Button>
+          }
+        >
+          {t('graph.legendHelp')}
+        </DetailPopover>
         {canReset && (
-          <Button
-            variant="ghost"
+          <IconButton
+            className="graph-legend__reset"
+            size="icon-sm"
+            label={t('graph.reset')}
             onClick={() => {
               onShowAll()
-              list.current?.querySelector('button')?.focus()
+              anchor.current = null
+              list.current?.querySelector<HTMLButtonElement>('.graph-legend__toggle')?.focus()
             }}
           >
-            {t('graph.reset')}
-          </Button>
+            <RotateCcw aria-hidden />
+          </IconButton>
         )}
       </div>
       <div ref={list} className="graph-legend__list">
         {types.map(({ type, count, subTypes }) => {
           const isHidden = filter.hiddenTypes.has(type)
-          const isExpanded = expandedTypes.has(type)
-          const visibleSubTypes = isExpanded
-            ? subTypes
-            : subTypes.slice(0, DEFAULT_VISIBLE_SUBTYPES)
-          const hiddenSubtypeCount = subTypes.length - visibleSubTypes.length
+          const isExpanded = !collapsedTypes.has(type)
+          const showAll = showAllSubtypes.has(type)
+          const limit = 3
 
           return (
             <div className="graph-legend__group" key={type}>
-              {row(type, t(`graph.nodeTypes.${type}`), count, types.length > 1)}
-              {!isHidden && subTypes.length > 0 && (
+              <div className="graph-legend__type">
+                {!isHidden && subTypes.length > 0 ? (
+                  <Button
+                    variant="ghost"
+                    className="graph-legend__expand"
+                    aria-expanded={isExpanded}
+                    aria-label={t(isExpanded ? 'graph.collapseSubtypes' : 'graph.expandSubtypes', {
+                      type: t(`graph.nodeTypes.${type}`),
+                    })}
+                    onClick={() =>
+                      setCollapsedTypes((current) => {
+                        const next = new Set(current)
+                        if (next.has(type)) next.delete(type)
+                        else next.add(type)
+                        return next
+                      })
+                    }
+                  >
+                    {isExpanded ? (
+                      <ChevronDown aria-hidden="true" />
+                    ) : (
+                      <ChevronRight aria-hidden="true" />
+                    )}
+                  </Button>
+                ) : (
+                  <span />
+                )}
+                {row(type, t(`graph.nodeTypes.${type}`), count, types.length > 1)}
+              </div>
+              {!isHidden && isExpanded && subTypes.length > 0 && (
                 <div className="graph-legend__subtypes">
-                  {visibleSubTypes.map(([subType, count]) =>
+                  {(showAll ? subTypes : subTypes.slice(0, limit)).map(([subType, count]) =>
                     row(
                       type,
                       subType === NO_SUBTYPE_KEY ? t('graph.noSubType') : humanizeToken(subType),
@@ -160,22 +236,22 @@ function GraphLegendImpl({
                       subtypeFilterKey(type, subType),
                     ),
                   )}
-                  {subTypes.length > DEFAULT_VISIBLE_SUBTYPES && (
+                  {subTypes.length > limit && (
                     <Button
                       variant="ghost"
-                      aria-expanded={isExpanded}
+                      aria-expanded={showAll}
                       onClick={() =>
-                        setExpandedTypes((current) => {
+                        setShowAllSubtypes((current) => {
                           const next = new Set(current)
-                          if (next.has(type)) next.delete(type)
+                          if (showAll) next.delete(type)
                           else next.add(type)
                           return next
                         })
                       }
                     >
-                      {isExpanded
+                      {showAll
                         ? t('graph.showLess')
-                        : t('graph.moreSubtypes', { count: hiddenSubtypeCount })}
+                        : t('graph.moreSubtypes', { count: subTypes.length - limit })}
                     </Button>
                   )}
                 </div>

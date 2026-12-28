@@ -589,6 +589,7 @@ mod tests {
             binding_purpose,
             provider_catalog_id: Uuid::now_v7(),
             provider_kind: "openai".to_string(),
+            embedding_origin: None,
             provider_base_url: None,
             provider_api_style: "openai_compatible".to_string(),
             account_id: Uuid::now_v7(),

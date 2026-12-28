@@ -25,6 +25,7 @@ impl AiCatalogService {
         state: &AppState,
         account_id: Uuid,
     ) -> Result<Vec<AvailableProviderModel>, ApiError> {
+        super::provider_access::require_direct_provider_access(state)?;
         let account = self.get_account(state, account_id).await?;
         let providers = self.list_provider_catalog(state).await?;
         let provider =

@@ -468,7 +468,8 @@ async def test_youtrack_connector_real_ironrag_lifecycle() -> None:
                     assert str(hit.get("revision", {}).get("revisionId")) == current_revision
                     assert hit.get("vectorRank") is not None
                     vectors = hit.get("vectorChunkHits")
-                    assert isinstance(vectors, list) and vectors
+                    assert isinstance(vectors, list)
+                    assert vectors
                     assert all(vector.get("revisionId") == current_revision for vector in vectors)
 
             deleted_ids = {

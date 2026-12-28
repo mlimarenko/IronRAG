@@ -16,6 +16,7 @@ struct Arguments {}
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> std::process::ExitCode {
+    ironrag_backend::bind_release_identity!();
     Arguments::parse();
     let started = std::time::Instant::now();
     let request = read_request();

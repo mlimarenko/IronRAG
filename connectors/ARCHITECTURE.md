@@ -78,7 +78,13 @@ With a `REQUIRED` replacement receipt, the connector polls
 It matches the operation, workspace, library, mutation and
 `revisionAdmission.requestFingerprint` against the saved receipt. `READY`
 alone is not enough: the revision must still own the readable head and the
-old copies must still be unreadable.
+old copies must still be unreadable. For an already committed receipt, a
+directly succeeding public revision can instead yield `noop_unchanged` when
+its content, metadata and enrichment plan match, its successful job binds it
+to the current mutation, and two head reads and the exact copy set agree. The
+cursor and original receipt remain unchanged; the successor is not adopted.
+The connector also rechecks the complete saved attempt and observation after
+the remote reads. A pending submission or plan change cannot use this exception.
 
 If a different revision is readable before the cursor commits, the connector
 checks `GET /v1/content/documents/{documentId}/revisions`. It stops polling

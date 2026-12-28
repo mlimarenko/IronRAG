@@ -49,7 +49,7 @@ tiff = "=0.11.3"
 axum = { version = "0.8", features = ["macros", "json", "multipart"] }
 time.workspace = true
 utoipa.workspace = true
-config = "0.15"
+config = { version = "0.15", default-features = false }
 http = "1"
 httpdate = "1"
 reqwest = { version = "0.13.5", features = ["json", "rustls", "stream"] }
@@ -68,8 +68,8 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 pgvector = { version = "0.4.2", features = ["sqlx"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
-thiserror = "2.0.24"
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "sync", "net", "time", "io-util", "process"] }
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread", "signal", "sync", "net", "time", "io-util", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.7", features = ["cors", "trace", "fs", "compression-gzip", "compression-br", "compression-zstd"] }
 axum-prometheus = "0.11.0"
@@ -78,7 +78,7 @@ tracing-appender = "0.2"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["fmt", "json", "env-filter"] }
 uuid = { workspace = true, features = ["v4", "v5"] }
-redis = { version = "1.8.5", features = ["tokio-rustls-comp"] }
+redis = { version = "1.8.6", features = ["tokio-rustls-comp"] }
 anyhow = "1.0"
 futures = "0.3"
 http-body-util = "0.1"
@@ -111,7 +111,7 @@ tree-sitter-c-sharp = "0.25.1"
 tree-sitter-ruby = "0.23.1"
 tree-sitter-php = "0.26.0"
 # Tier 2: common in technical docs
-tree-sitter-swift = "0.7.4"
+tree-sitter-swift = "0.7.6"
 tree-sitter-scala = "0.26.15"
 tree-sitter-yaml = "0.7.2"
 tree-sitter-proto = "0.6"
@@ -173,7 +173,7 @@ path = "src/bin/ironrag_maintenance/main.rs"
 
 [dev-dependencies]
 utoipa-config.workspace = true
-tokio = { version = "1.55.0", features = ["test-util"] }
+tokio = { version = "1.55.1", features = ["test-util"] }
 # `testing` unlocks `InMemoryMetricExporter`, which the IRG-204 metric-emission
 # tests use to assert exported instrument names, labels and values.
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }

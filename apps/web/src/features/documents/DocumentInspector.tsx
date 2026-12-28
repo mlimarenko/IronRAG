@@ -1,4 +1,6 @@
 import {
+  ChevronLeft,
+  ChevronRight,
   Download,
   FilePenLine,
   MoreHorizontal,
@@ -9,7 +11,15 @@ import {
   Upload,
   X,
 } from 'lucide-react'
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { documentStatusLabel } from '@/shared/lib/enumLabels'
@@ -41,10 +51,17 @@ import {
   SegmentsSection,
 } from './components/documents-page/DocumentInspectorSections'
 import { useDocumentInspectorController } from './components/documents-page/useDocumentInspectorController'
+import type {
+  DocumentNavigation,
+  DocumentNavigationDirection,
+  DocumentNeighbor,
+} from './components/documents-page/useDocumentsQueries'
 import { canReprocessDocument, documentProcessingNotice } from './model/documentAdapter'
 import { DOCUMENT_FILE_INPUT_ACCEPT } from './model/uploadAccept'
 
 type Section = 'pipeline' | 'revisions' | 'segments' | 'facts'
+
+export type DocumentSelectionGuard = (proceed: () => void) => void
 
 type Props = {
   activateListPollGrace: () => void
@@ -55,10 +72,35 @@ type Props = {
   errorMessage: (error: unknown, fallback: string) => string
   fallbackFocus: () => HTMLElement | null
   fetchSelectedDetail: (documentId: string) => Promise<void>
+  focusDocumentRow?: (documentId: string) => boolean
   lifecycle: DocumentLifecycleDetail | null
   loadFirstPage: () => Promise<void>
   locale: Locale
+  navigation: DocumentNavigation
   onClose: () => void
+  registerSelectionGuard?: (guard: DocumentSelectionGuard | null) => void
+}
+
+type PendingInspectorAction =
+  | { kind: 'close' }
+  | { kind: 'navigate'; direction: DocumentNavigationDirection }
+  | { kind: 'select'; proceed: () => void }
+
+type ResolvedInspectorProps = Omit<Props, 'document'> & {
+  document: InspectedDocument
+}
+
+type InspectorContentProps = ResolvedInspectorProps & {
+  closeButton: RefObject<HTMLButtonElement | null>
+  externalModalOpen: boolean
+  hintResetVersion: number
+  nextButton: RefObject<HTMLButtonElement | null>
+  onCloseAfterCommand: (documentId: string) => void
+  onHintDirtyChange: (documentId: string, dirty: boolean) => void
+  onNavigate: (direction: DocumentNavigationDirection) => void
+  onSectionChange: (section: Section) => void
+  previousButton: RefObject<HTMLButtonElement | null>
+  section: Section
 }
 
 export function DocumentInspector(props: Readonly<Props>) {
@@ -66,29 +108,201 @@ export function DocumentInspector(props: Readonly<Props>) {
   return <DocumentInspectorSession {...props} document={props.document} />
 }
 
-function DocumentInspectorSession(props: Props & { document: InspectedDocument }) {
+function DocumentInspectorSession(props: ResolvedInspectorProps) {
+  const { t } = useTranslation()
   const closeButton = useRef<HTMLButtonElement>(null)
+  const previousButton = useRef<HTMLButtonElement>(null)
+  const nextButton = useRef<HTMLButtonElement>(null)
   const opener = useRef<HTMLElement | null>(null)
-  // Changing rows resets the draft, but only closing the inspector restores focus.
+  const focusDirection = useRef<DocumentNavigationDirection | null>(null)
+  const hintDirtyRef = useRef(false)
+  const latestProps = useRef(props)
+  const latestDocumentId = useRef(props.document.id)
   useLayoutEffect(() => {
+    latestProps.current = props
+    latestDocumentId.current = props.document.id
+  })
+  const [section, setSection] = useState<Section>('pipeline')
+  const [hintDirtyState, setHintDirtyState] = useState({
+    documentId: props.document.id,
+    dirty: false,
+  })
+  const [hintResetVersion, setHintResetVersion] = useState(0)
+  const [pendingAction, setPendingAction] = useState<PendingInspectorAction | null>(null)
+  const hintDirty = hintDirtyState.documentId === props.document.id && hintDirtyState.dirty
+
+  const restoreFocus = useCallback((documentId: string) => {
+    const latest = latestProps.current
+    if (latest.focusDocumentRow) {
+      if (latest.focusDocumentRow(documentId)) return
+      const fallback = latest.fallbackFocus()
+      if (fallback?.isConnected) fallback.focus()
+      return
+    }
+    const fallback = latest.fallbackFocus()
+    if (fallback?.isConnected) {
+      fallback.focus()
+      return
+    }
+    if (opener.current?.isConnected) opener.current.focus()
+  }, [])
+
+  const closeImmediately = useCallback(
+    (expectedDocumentId: string) => {
+      if (expectedDocumentId !== latestDocumentId.current) return
+      restoreFocus(expectedDocumentId)
+      latestProps.current.onClose()
+    },
+    [restoreFocus],
+  )
+
+  const discardDraft = useCallback(() => {
+    hintDirtyRef.current = false
+    setHintResetVersion((value) => value + 1)
+    setHintDirtyState({ documentId: latestDocumentId.current, dirty: false })
+  }, [])
+
+  const executeNavigation = useCallback(
+    (direction: DocumentNavigationDirection) => {
+      const latest = latestProps.current
+      const neighbor =
+        direction === 'previous' ? latest.navigation.previous : latest.navigation.next
+      if (
+        latest.navigation.pending ||
+        (neighbor.status !== 'available' && neighbor.status !== 'error')
+      ) {
+        return
+      }
+      focusDirection.current = direction
+      discardDraft()
+      if (direction === 'previous') latest.navigation.goToPrevious()
+      else latest.navigation.goToNext()
+    },
+    [discardDraft],
+  )
+
+  const requestNavigate = useCallback(
+    (direction: DocumentNavigationDirection) => {
+      if (hintDirty) {
+        setPendingAction({ kind: 'navigate', direction })
+        return
+      }
+      executeNavigation(direction)
+    },
+    [executeNavigation, hintDirty],
+  )
+
+  const selectionGuard = useCallback<DocumentSelectionGuard>(
+    (proceed) => {
+      if (hintDirty) {
+        setPendingAction({ kind: 'select', proceed })
+        return
+      }
+      proceed()
+    },
+    [hintDirty],
+  )
+
+  useEffect(() => {
+    latestProps.current.registerSelectionGuard?.(selectionGuard)
+    return () => {
+      latestProps.current.registerSelectionGuard?.(null)
+    }
+  }, [selectionGuard])
+
+  const requestClose = useCallback(() => {
+    if (hintDirty) {
+      setPendingAction({ kind: 'close' })
+      return
+    }
+    closeImmediately(latestDocumentId.current)
+  }, [closeImmediately, hintDirty])
+
+  const reportHintDirty = useCallback((documentId: string, dirty: boolean) => {
+    const wasDirty = hintDirtyRef.current
+    hintDirtyRef.current = dirty
+    setHintDirtyState((current) =>
+      current.documentId === documentId && current.dirty === dirty
+        ? current
+        : { documentId, dirty },
+    )
+    if (dirty && !wasDirty && latestProps.current.navigation.pending) {
+      latestProps.current.navigation.cancelPending()
+    }
+  }, [])
+
+  // Changing rows resets the document draft, but only closing the inspector
+  // restores focus; navigation keeps focus on the same transition control.
+  useLayoutEffect(() => {
+    hintDirtyRef.current = false
     const active = document.activeElement
-    if (active instanceof HTMLElement && active !== document.body) opener.current = active
+    const external =
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      !active.closest('[role="dialog"]')
+    if (external) {
+      opener.current = active
+      focusDirection.current = null
+    }
+    const direction = focusDirection.current
+    focusDirection.current = null
+    if (direction) {
+      const button = direction === 'previous' ? previousButton.current : nextButton.current
+      if (button?.isConnected) {
+        button.focus()
+        return
+      }
+    }
     closeButton.current?.focus()
   }, [props.document.id])
+
   useEffect(
     () => () => {
-      const target = opener.current
-      if (target?.isConnected && document.activeElement === document.body) target.focus()
+      const active = document.activeElement
+      if (active && active !== document.body) return
+      restoreFocus(latestDocumentId.current)
     },
-    [],
+    [restoreFocus],
   )
+
   return (
-    <DocumentInspectorContent
-      key={props.document.id}
-      {...props}
-      closeButton={closeButton}
-      document={props.document}
-    />
+    <>
+      <DocumentInspectorContent
+        key={props.document.id}
+        {...props}
+        closeButton={closeButton}
+        document={props.document}
+        externalModalOpen={pendingAction !== null}
+        hintResetVersion={hintResetVersion}
+        nextButton={nextButton}
+        onClose={requestClose}
+        onCloseAfterCommand={closeImmediately}
+        onHintDirtyChange={reportHintDirty}
+        onNavigate={requestNavigate}
+        onSectionChange={setSection}
+        previousButton={previousButton}
+        section={section}
+      />
+      {pendingAction && (
+        <ConfirmDialog
+          label={t('common.unsaved')}
+          action={t('common.discard')}
+          description={t('documents.editor.unsavedConfirm')}
+          fallbackFocus={() => previousButton.current ?? nextButton.current ?? closeButton.current}
+          onClose={() => setPendingAction(null)}
+          onConfirm={() => {
+            const action = pendingAction
+            setPendingAction(null)
+            if (action.kind === 'close') closeImmediately(latestDocumentId.current)
+            else if (action.kind === 'navigate') executeNavigation(action.direction)
+            else {
+              discardDraft()
+              action.proceed()
+            }
+          }}
+        />
+      )}
+    </>
   )
 }
 
@@ -150,22 +364,126 @@ function InspectorPanel({
   )
 }
 
+function neighborLabel(
+  direction: DocumentNavigationDirection,
+  state: DocumentNeighbor,
+  t: ReturnType<typeof useTranslation>['t'],
+): string {
+  const keys =
+    direction === 'previous'
+      ? {
+          named: 'documents.inspectorPreviousNamed',
+          available: 'documents.inspectorPrevious',
+          unavailable: 'documents.inspectorPreviousUnavailable',
+          loading: 'documents.inspectorPreviousLoading',
+          error: 'documents.inspectorPreviousRetry',
+        }
+      : {
+          named: 'documents.inspectorNextNamed',
+          available: 'documents.inspectorNext',
+          unavailable: 'documents.inspectorNextUnavailable',
+          loading: 'documents.inspectorNextLoading',
+          error: 'documents.inspectorNextRetry',
+        }
+  switch (state.status) {
+    case 'available':
+      return state.document?.fileName
+        ? t(keys.named, { name: state.document.fileName })
+        : t(keys.available)
+    case 'loading':
+      return t(keys.loading)
+    case 'error':
+      return t(keys.error)
+    case 'unavailable':
+      return t(keys.unavailable)
+  }
+}
+
+function DocumentInspectorNavigation({
+  busy,
+  navigation,
+  nextButton,
+  onNavigate,
+  previousButton,
+}: Readonly<{
+  busy: boolean
+  navigation: DocumentNavigation
+  nextButton: RefObject<HTMLButtonElement | null>
+  onNavigate: (direction: DocumentNavigationDirection) => void
+  previousButton: RefObject<HTMLButtonElement | null>
+}>) {
+  const { t } = useTranslation()
+  const previousDisabled =
+    busy || (navigation.previous.status !== 'available' && navigation.previous.status !== 'error')
+  const nextDisabled =
+    busy || (navigation.next.status !== 'available' && navigation.next.status !== 'error')
+  return (
+    <div
+      className="inspector-document-navigation"
+      role="group"
+      aria-label={t('documents.inspectorNavigation')}
+    >
+      <Button
+        ref={previousButton}
+        data-inspector-nav="previous"
+        size="sm"
+        variant="outline"
+        aria-label={neighborLabel('previous', navigation.previous, t)}
+        aria-disabled={previousDisabled || undefined}
+        aria-busy={navigation.previous.status === 'loading' || undefined}
+        onClick={previousDisabled ? undefined : () => onNavigate('previous')}
+      >
+        <ChevronLeft size={16} aria-hidden="true" />
+        {t('documents.previous')}
+      </Button>
+      <Button
+        ref={nextButton}
+        data-inspector-nav="next"
+        size="sm"
+        variant="outline"
+        aria-label={neighborLabel('next', navigation.next, t)}
+        aria-disabled={nextDisabled || undefined}
+        aria-busy={navigation.next.status === 'loading' || undefined}
+        onClick={nextDisabled ? undefined : () => onNavigate('next')}
+      >
+        {t('documents.next')}
+        <ChevronRight size={16} aria-hidden="true" />
+      </Button>
+      {navigation.error && (
+        <p className="pui-field__error inspector-document-navigation__error" role="alert">
+          {navigation.error}
+        </p>
+      )}
+    </div>
+  )
+}
+
 function DocumentInspectorHint({
   documentHint,
   editableHint,
   commandPending,
+  onDirtyChange,
   onSaveHint,
+  transitionPending,
 }: Readonly<{
   documentHint: string | null | undefined
   editableHint: DocumentHintBase | null | undefined
   commandPending: boolean
+  onDirtyChange: (dirty: boolean) => void
   onSaveHint: (draft: string, base: DocumentHintBase) => Promise<string | null>
+  transitionPending: boolean
 }>) {
   const { t } = useTranslation()
   const [hintEdit, setHintEdit] = useState<{ base: DocumentHintBase; draft: string } | null>(null)
   const [hintError, setHintError] = useState<string | null>(null)
   const [savingHint, setSavingHint] = useState(false)
   const restoreHintFocus = useRef(false)
+  const dirty = hintEdit !== null && hintEdit.draft !== (hintEdit.base.documentHint ?? '')
+
+  // Only a mounted editor can change the guard, even if an old save finishes later.
+  useLayoutEffect(() => {
+    onDirtyChange(dirty)
+  }, [dirty, onDirtyChange])
 
   function closeHint() {
     restoreHintFocus.current = true
@@ -181,7 +499,7 @@ function DocumentInspectorHint({
   }
 
   async function saveHint() {
-    if (!hintEdit || savingHint || !editableHint) return
+    if (!hintEdit || savingHint || !editableHint || transitionPending) return
     setSavingHint(true)
     setHintError(null)
     const error = await onSaveHint(hintEdit.draft, hintEdit.base)
@@ -208,7 +526,7 @@ function DocumentInspectorHint({
             <Button
               size="sm"
               variant="default"
-              disabled={savingHint || !editableHint || commandPending}
+              disabled={savingHint || !editableHint || commandPending || transitionPending}
               onClick={() => void saveHint()}
             >
               {t('common.save')}
@@ -223,7 +541,9 @@ function DocumentInspectorHint({
               <IconButton
                 ref={focusEditHint}
                 label={t('documents.documentHintEditAria')}
+                disabled={transitionPending}
                 onClick={() => {
+                  if (transitionPending) return
                   setHintError(null)
                   setHintEdit({ base: editableHint, draft: editableHint.documentHint ?? '' })
                 }}
@@ -258,6 +578,7 @@ function DocumentInspectorActions({
   reprocessAvailable,
   reprocessLabel,
   savingHint,
+  transitionPending,
 }: Readonly<{
   canDelete: boolean
   canEdit: boolean
@@ -277,6 +598,7 @@ function DocumentInspectorActions({
   reprocessAvailable: boolean
   reprocessLabel: string
   savingHint: boolean
+  transitionPending: boolean
 }>) {
   const { t } = useTranslation()
   return (
@@ -285,7 +607,7 @@ function DocumentInspectorActions({
         <Button
           size="sm"
           variant={document.status === 'failed' ? 'default' : 'outline'}
-          disabled={commandPending}
+          disabled={commandPending || transitionPending}
           onClick={onOpenReplace}
         >
           <Upload size={14} />
@@ -295,8 +617,8 @@ function DocumentInspectorActions({
       {canEdit && reprocessAvailable && (
         <Button
           size="sm"
-          aria-disabled={commandPending}
-          onClick={commandPending ? undefined : onRetry}
+          aria-disabled={commandPending || transitionPending}
+          onClick={commandPending || transitionPending ? undefined : onRetry}
         >
           <RefreshCw size={14} />
           {reprocessLabel}
@@ -305,7 +627,9 @@ function DocumentInspectorActions({
       {replaceAvailable && (
         <Button
           size="sm"
-          disabled={!editorEnabled || detailPending || savingHint || commandPending}
+          disabled={
+            !editorEnabled || detailPending || savingHint || commandPending || transitionPending
+          }
           onClick={onOpenEditor}
         >
           <FilePenLine size={14} />
@@ -336,13 +660,18 @@ function DocumentInspectorActions({
           </IconButton>
           <div>
             {graphReady && (
-              <Button size="sm" variant="ghost" onClick={onOpenGraph}>
+              <Button size="sm" variant="ghost" disabled={transitionPending} onClick={onOpenGraph}>
                 <Network size={14} />
                 {t('documents.viewInGraph')}
               </Button>
             )}
             {canDelete && (
-              <Button size="sm" variant="destructive" disabled={commandPending} onClick={onDelete}>
+              <Button
+                size="sm"
+                variant="destructive"
+                disabled={commandPending || transitionPending}
+                onClick={onDelete}
+              >
                 <Trash2 size={14} />
                 {t('documents.delete')}
               </Button>
@@ -473,13 +802,10 @@ function DocumentReplaceModal({
   )
 }
 
-function DocumentInspectorContent(
-  props: Props & { closeButton: RefObject<HTMLButtonElement | null>; document: InspectedDocument },
-) {
+function DocumentInspectorContent(props: InspectorContentProps) {
   const { t } = useTranslation()
   const navigate = useNavigate()
-  const { closeButton } = props
-  const [section, setSection] = useState<Section>('pipeline')
+  const { closeButton, document, onHintDirtyChange, section } = props
   const [savingHint, setSavingHint] = useState(false)
   const [deleteKey, setDeleteKey] = useState<string | null>(null)
   const [replaceOpen, setReplaceOpen] = useState(false)
@@ -490,12 +816,15 @@ function DocumentInspectorContent(
     errorMessage: props.errorMessage,
     fetchSelectedDetail: props.fetchSelectedDetail,
     loadFirstPage: props.loadFirstPage,
-    onClose: props.onClose,
+    onClose: () => props.onCloseAfterCommand(document.id),
     section,
     t,
   })
-  const document = props.document
   const { commandPending } = inspector
+  const reportHintDirty = useCallback(
+    (dirty: boolean) => onHintDirtyChange(document.id, dirty),
+    [document.id, onHintDirtyChange],
+  )
   const editableHint = props.canEdit ? document.hintBase : null
   function closeReplacement() {
     if (inspector.isCommandPending()) return
@@ -519,6 +848,15 @@ function DocumentInspectorContent(
     onDocumentSaved: inspector.refreshAfterReplacement,
   })
   const { session } = editor
+  const transitionPending = props.navigation.pending !== null
+  const navigationBusy =
+    transitionPending ||
+    savingHint ||
+    commandPending ||
+    deleteKey !== null ||
+    replaceOpen ||
+    session !== null ||
+    props.externalModalOpen
   const failure = document.failureNotice ?? documentProcessingNotice(document, t)
   const graphReady =
     !failure && ['readable', 'graph_sparse', 'graph_ready'].includes(document.readiness)
@@ -536,7 +874,7 @@ function DocumentInspectorContent(
     <>
       <InspectorPanel
         closeButton={closeButton}
-        modalOpen={deleteKey !== null || replaceOpen || session !== null}
+        modalOpen={deleteKey !== null || replaceOpen || session !== null || props.externalModalOpen}
         onClose={props.onClose}
       >
         <div className="inspector">
@@ -549,6 +887,13 @@ function DocumentInspectorContent(
             </div>
             <Badge tone={document.status}>{documentStatusLabel(document.status, t)}</Badge>
           </div>
+          <DocumentInspectorNavigation
+            busy={navigationBusy}
+            navigation={props.navigation}
+            nextButton={props.nextButton}
+            onNavigate={props.onNavigate}
+            previousButton={props.previousButton}
+          />
           {document.status === 'processing' && (
             <div className="inspector-progress">
               <span>
@@ -567,16 +912,27 @@ function DocumentInspectorContent(
             downloadError={inspector.operationErrors?.['download:']}
             editorEnabled={editor.enabled}
             graphReady={graphReady}
-            onDelete={() => setDeleteKey(crypto.randomUUID())}
+            onDelete={() => {
+              if (!transitionPending) setDeleteKey(crypto.randomUUID())
+            }}
             onDownload={() => void inspector.download()}
-            onOpenEditor={() => void editor.openEditor()}
-            onOpenGraph={() => navigate(`/graph?nodeId=${encodeURIComponent(document.id)}`)}
-            onOpenReplace={() => setReplaceOpen(true)}
+            onOpenEditor={() => {
+              if (!transitionPending) void editor.openEditor()
+            }}
+            onOpenGraph={() => {
+              if (!transitionPending) {
+                void navigate(`/graph?nodeId=${encodeURIComponent(document.id)}`)
+              }
+            }}
+            onOpenReplace={() => {
+              if (!transitionPending) setReplaceOpen(true)
+            }}
             onRetry={inspector.retry}
             replaceAvailable={replaceAvailable}
             reprocessAvailable={reprocessAvailable}
             reprocessLabel={reprocessLabel}
             savingHint={savingHint}
+            transitionPending={transitionPending}
           />
           {props.canEdit && (document.status === 'processing' || document.status === 'queued') && (
             <small>{t('documents.editUnavailableProcessing')}</small>
@@ -624,15 +980,18 @@ function DocumentInspectorContent(
             </dl>
           </details>
           <DocumentInspectorHint
+            key={props.hintResetVersion}
             documentHint={document.documentHint}
             editableHint={editableHint}
             commandPending={commandPending}
+            onDirtyChange={reportHintDirty}
             onSaveHint={handleSaveHint}
+            transitionPending={transitionPending}
           />
           <Tabs
             id="document-inspector-sections"
             value={section}
-            onChange={(value) => setSection(value)}
+            onChange={(value) => props.onSectionChange(value)}
             label={t('common.details')}
             items={[
               { value: 'pipeline', label: t('documents.pipeline') },

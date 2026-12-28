@@ -28,6 +28,54 @@ async function graphFixture() {
   )
 }
 
+test('keeps Russian graph types and reset on one line with large counts', async ({
+  page,
+}, testInfo) => {
+  const issues = watchBrowserIssues(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.addInitScript(() => {
+    localStorage.setItem('ironrag.v1.theme', JSON.stringify('dark'))
+    localStorage.setItem('ironrag.v1.locale', 'ru')
+  })
+  const fixtureModule = './graph-fixture.mjs'
+  const { buildFixtureTopology, topologyToNdjsonFrames } = await import(fixtureModule)
+  const topology = buildFixtureTopology({ nodeCount: 3000, edgeCount: 100 })
+  topology.entities.forEach((node: { type: string; subType: string }, index: number) => {
+    node.type = index < 1500 ? 'natural' : 'organization'
+    node.subType = `group_${index % 5}`
+  })
+  await openMockedApp(page, '/graph', {
+    authenticated: true,
+    graphNdjson:
+      topologyToNdjsonFrames(topology)
+        .map((frame: unknown) => JSON.stringify(frame))
+        .join('\n') + '\n',
+    dashboard: opsLibraryDashboard({
+      graph: { ...opsLibraryDashboard().graph, nodeCount: 3000, edgeCount: 100 },
+    }),
+  })
+  const legend = page.locator('.graph-legend')
+  const heading = legend.locator('.graph-legend__heading')
+  await expect(legend.getByText('Природный', { exact: true })).toBeVisible()
+  const height = (await heading.boundingBox())!.height
+  await legend.getByRole('button', { name: /^Документ / }).click()
+  const reset = legend.getByRole('button', { name: 'Сбросить' })
+  await expect(reset).toBeVisible()
+  expect((await heading.boundingBox())!.height).toBe(height)
+  for (const type of ['Природный', 'Организация']) {
+    const label = legend.getByText(type, { exact: true })
+    expect(
+      await label.evaluate(
+        (el) => el.clientHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1,
+      ),
+    ).toBe(true)
+  }
+  await legend.screenshot({ path: testInfo.outputPath('legend-ru.png') })
+  await reset.click()
+  await expect(reset).toBeHidden()
+  await issues.assertClean()
+})
+
 for (const theme of ['light', 'dark'] as const) {
   test(`keeps the graph usable during processing in ${theme}`, async ({ page }, testInfo) => {
     const issues = watchBrowserIssues(page)
@@ -112,8 +160,7 @@ for (const theme of ['light', 'dark'] as const) {
       })
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
       const search = page.getByRole('searchbox', { name: 'Search nodes' })
-      const selector = page.locator('.graph-node-selector button')
-      await expect(selector).toBeEnabled()
+      await expect(search).toBeEnabled()
       const canvas = page.locator('.graph-canvas__gl')
       await canvas.scrollIntoViewIfNeeded()
       await expect
@@ -129,55 +176,37 @@ for (const theme of ['light', 'dark'] as const) {
           }),
         )
         .toBe(true)
-      await selector.focus()
-      await expect(selector).toHaveCSS('outline-style', 'solid')
-      const colors = await selector.evaluate((button) => {
-        const style = getComputedStyle(button)
-        const toolbar = getComputedStyle(button.closest('.graph-toolbar')!)
-        return {
-          text: style.color,
-          background: style.backgroundColor,
-          focus: style.outlineColor,
-          help: getComputedStyle(button.nextElementSibling!).color,
-          surface: toolbar.backgroundColor,
-        }
+      await search.focus()
+      await expect(search).toHaveCSS('outline-style', 'solid')
+      const colors = await search.evaluate((input) => {
+        const style = getComputedStyle(input)
+        return { text: style.color, background: style.backgroundColor, focus: style.outlineColor }
       })
       expect(contrast(colors.text, colors.background)).toBeGreaterThanOrEqual(4.5)
-      expect(contrast(colors.focus, colors.surface)).toBeGreaterThanOrEqual(3)
-      expect(contrast(colors.help, colors.surface)).toBeGreaterThanOrEqual(4.5)
-      const first = await selector.innerText()
-      await selector.press('End')
-      await expect(selector).not.toHaveText(first)
-      await selector.press('Home')
-      await expect(selector).toHaveText(first)
-      await selector.press('ArrowDown')
-      await expect(selector).not.toHaveText(first)
+      expect(contrast(colors.focus, colors.background)).toBeGreaterThanOrEqual(3)
       await search.fill('Chosen node')
-      await selector.focus()
-      await expect(selector).toContainText('Chosen node')
-      await expect(selector).toHaveAttribute('title', /^Chosen node \([a-f0-9-]{36}\)$/)
       await page.screenshot({ path: testInfo.outputPath('graph-keyboard.png') })
-      await selector.press('Enter')
+      await search.press('Enter')
       const inspector = page.locator('.graph-inspector')
       await expect(inspector.locator('h2')).toHaveText('Chosen node')
       await expect(inspector.locator('.node-summary')).toHaveText(
         'Details from the selected entity',
       )
       expect(new URL(page.url()).searchParams.get('nodeId')).toBe(entityId)
-      await expect(selector).toBeFocused()
-      const selectorBox = (await selector.boundingBox())!
+      await expect(search).toBeFocused()
+      const searchBounds = (await search.boundingBox())!
       const inspectorBox = (await inspector.boundingBox())!
-      expect(selectorBox.y + selectorBox.height).toBeLessThanOrEqual(inspectorBox.y)
+      expect(searchBounds.y + searchBounds.height).toBeLessThanOrEqual(inspectorBox.y)
       await page.screenshot({ path: testInfo.outputPath('graph-inspector-focus.png') })
       await inspector.getByRole('button', { name: 'Close', exact: true }).focus()
       await page.keyboard.press('Escape')
       await expect(inspector).toBeHidden()
-      await expect(selector).toBeFocused()
-      await selector.press('Space')
+      await expect(search).toBeFocused()
+      await search.press('Enter')
       await expect(inspector.locator('h2')).toHaveText('Chosen node')
       await page.keyboard.press('Escape')
       await page.keyboard.press('Tab')
-      await expect(selector).not.toBeFocused()
+      await expect(search).not.toBeFocused()
       await search.clear()
       await canvas.scrollIntoViewIfNeeded()
       const box = (await canvas.boundingBox())!
@@ -194,7 +223,8 @@ for (const theme of ['light', 'dark'] as const) {
       await expect.poll(async () => !(await canvas.screenshot()).equals(beforePan)).toBe(true)
       await expect(inspector).toBeHidden()
       await search.fill('no-such-node')
-      await expect(selector).toBeDisabled()
+      await search.press('Enter')
+      await expect(inspector).toBeHidden()
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
         true,
       )
@@ -228,16 +258,15 @@ for (const width of [1440, 820, 390, 320]) {
         },
       }),
     })
-    const gap = page.getByRole('link', { name: 'Review documents with missing relationships (1)' })
-    await expect(page.getByText(/graph covers 349 of 350 ready documents/)).toBeVisible()
+    const gap = page.getByRole('link', { name: 'Missing links: 1' })
     await expect(gap).toHaveAttribute('href', '/documents?status=graphgap')
     await gap.focus()
-    await expect(page.getByRole('tooltip')).toContainText('graph connects facts')
+    await expect(page.getByRole('tooltip')).toContainText('graph covers 349 of 350 ready documents')
     await page.keyboard.press('Escape')
     await expect(gap).toBeFocused()
     const toolbar = page.getByRole('group', { name: 'Connection view tools' })
     const search = toolbar.getByRole('searchbox', { name: 'Search nodes' })
-    const layout = toolbar.getByRole('combobox', { name: 'Layout' })
+    const layout = toolbar.getByRole('group', { name: 'Layout' })
     const fit = toolbar.getByRole('button', { name: 'Fit graph' })
     await expect(search).toBeVisible()
     await expect(layout).toBeVisible()
@@ -258,12 +287,18 @@ for (const width of [1440, 820, 390, 320]) {
     await expect(page.getByText('No matching nodes')).toBeHidden()
     await expect(search).toBeFocused()
     await page.keyboard.press('Tab')
-    await expect(layout).toBeFocused()
-    await expectSelectToFit(layout)
-    await layout.press('Enter')
-    await page.getByRole('option', { name: 'Hubs', exact: true }).click()
-    await expect(layout).toHaveText('Hubs')
-    await expect(layout).toBeFocused()
+    const previous = layout.getByRole('button', { name: 'Previous layout' })
+    await expect(previous).toBeFocused()
+    await previous.press('Enter')
+    await expect(layout).toContainText('Clusters')
+    await previous.press('ArrowRight')
+    const picker = layout.getByRole('button', { name: 'Layout: Force' })
+    await picker.press('Enter')
+    await expect(page.getByRole('menuitemradio')).toHaveCount(11)
+    await page.getByRole('menuitemradio', { name: 'Hubs', exact: true }).click()
+    await expect(layout.getByRole('button', { name: 'Layout: Hubs' })).toBeFocused()
+    await layout.getByRole('button', { name: 'Next layout' }).click()
+    await expect(layout).toContainText('Sources')
     await fit.click()
     if (width <= 820) {
       const filters = toolbar.getByRole('button', { name: 'Filters' })
@@ -328,7 +363,10 @@ for (const theme of ['light', 'dark'] as const) {
         const more = legend.getByRole('button', { name: ru ? /^ещё \d/ : /^\+\d more/ })
         await more.press('Enter')
         await expect(legend.getByRole('button', { name: /^Group 7/ })).toBeVisible()
-        const less = legend.getByRole('button', { name: ru ? 'Свернуть' : 'Show less' })
+        const less = legend.getByRole('button', {
+          name: ru ? 'Свернуть' : 'Show less',
+          exact: true,
+        })
         await expect(less).toBeFocused()
         await less.press('Space')
         await expect(more).toBeFocused()
@@ -389,12 +427,13 @@ for (const theme of ['light', 'dark'] as const) {
             .filter((el) => {
               const rect = el.getBoundingClientRect()
               const icon = el.querySelector('svg')
+              const label = el.querySelector('.graph-legend__name')
               return (
                 el.scrollWidth > el.clientWidth + 1 ||
                 rect.right > window.innerWidth ||
                 (icon &&
-                  icon.getBoundingClientRect().right >
-                    el.querySelector('span')!.getBoundingClientRect().left) ||
+                  label &&
+                  icon.getBoundingClientRect().right > label.getBoundingClientRect().left) ||
                 (matchMedia('(pointer: coarse)').matches && (rect.height < 44 || rect.width < 44))
               )
             })

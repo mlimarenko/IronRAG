@@ -12,6 +12,7 @@ An operation can also report this disposition after admission.
 import asyncio
 import secrets
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -123,6 +124,7 @@ class DocumentResource(BaseModel):
     uploaded_at: datetime | None = Field(default=None, alias="uploadedAt")
     visibility_intent_id: UUID | None = Field(default=None, alias="visibilityIntentId")
     readable_revision_id: UUID | None = Field(default=None, alias="readableRevisionId")
+    successor_evidence: SuccessorHead | None = Field(default=None, exclude=True)
     admission: OperationHandle | None = Field(default=None, exclude=True)
 
 
@@ -134,6 +136,41 @@ class InspectionRevision(BaseModel):
     workspace_id: UUID
     library_id: UUID
     parent_revision_id: UUID | None
+    checksum: StrictStr | None = None
+    byte_size: StrictInt | None = None
+    mime_type: StrictStr | None = None
+    title: StrictStr | None = None
+    language_code: StrictStr | None = None
+    source_uri: StrictStr | None = None
+    document_hint: StrictStr | None = None
+
+
+class SuccessorMutation(BaseModel):
+    id: UUID
+    workspace_id: UUID
+    library_id: UUID
+    operation_kind: str
+    mutation_state: str
+
+
+class SuccessorJob(BaseModel):
+    id: UUID
+    workspace_id: UUID
+    library_id: UUID
+    job_kind: str
+    queue_state: str
+    mutation_id: UUID
+    async_operation_id: UUID
+
+
+class SuccessorHead(BaseModel):
+    active_revision_id: UUID
+    active_revision: UUID
+    readable_revision_id: UUID
+    latest_mutation_id: UUID
+    latest_successful_attempt_id: UUID
+    mutation: SuccessorMutation
+    job: SuccessorJob
 
 
 class ReplacementIdentity(BaseModel):
@@ -806,6 +843,17 @@ def _extract_document_payload(payload: Mapping[str, Any]) -> Mapping[str, Any]:
                 merged[field] = _optional_uuid(head[field])
         except (KeyError, TypeError, ValueError) as exc:
             raise IronRagError("IronRAG returned malformed document head identity") from exc
+        pipeline = detail.get("pipeline")
+        if isinstance(pipeline, Mapping):
+            with suppress(KeyError, TypeError, ValueError):
+                merged["successor_evidence"] = SuccessorHead.model_validate(
+                    {
+                        **head,
+                        "active_revision": detail["activeRevision"]["id"],
+                        "mutation": pipeline.get("latest_mutation"),
+                        "job": pipeline.get("latest_job"),
+                    }
+                )
     return merged
 
 
@@ -1400,6 +1448,17 @@ class IronRagClient:
             return revision
         except ValueError as exc:
             raise IronRagError("IronRAG returned an invalid inspection revision") from exc
+
+    async def get_ingest_job(self, job_id: UUID) -> IngestJobExecution | None:
+        response = await self._request("GET", f"/v1/ingest/jobs/{job_id}")
+        if response.status_code == 404:
+            return None
+        if response.status_code >= 400:
+            _raise_for_problem(response)
+        try:
+            return IngestJobExecution.model_validate_json(response.content)
+        except ValueError:
+            return None
 
     async def create_document(
         self,

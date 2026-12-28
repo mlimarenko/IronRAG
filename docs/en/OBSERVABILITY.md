@@ -8,9 +8,11 @@ For logs, also set `OTEL_LOGS_EXPORTER=otlp`. See [SLOs](SLO.md) and
 ## Correlation
 
 Filter OTLP by `service.name` (`ironrag-api` or `ironrag-worker`), deployment
-and instance. `service.version` comes from `APP_VERSION` when known. Check
-`ironrag.build.identity` for unidentified builds. To verify the source SHA,
-compare `/v1/version` with the release manifest.
+and instance. The backend image compiles the shared library before applying
+`APP_VERSION` to all five executables. A new label can reuse the library but
+must rebuild the executables. Setting `APP_VERSION` at runtime has no effect.
+Compare `service.version`, `/v1/version` and `ironrag-cli version` with the
+release manifest. For an unidentified local build, check `ironrag.build.identity`.
 
 - **HTTP.** Look up the `request_id` from the `x-request-id` response header.
   Use `x-trace-id` to find the trace when available. The access log records

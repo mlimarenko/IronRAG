@@ -34,6 +34,27 @@ function typeButton(name: RegExp) {
 }
 
 describe('GraphLegend', () => {
+  it('collapses and expands subtype groups without changing filters', async () => {
+    const user = userEvent.setup()
+    render(<LegendHarness />)
+    await user.click(typeButton(/^Collapse Person subtypes$/))
+    expect(screen.queryByRole('button', { name: /^Engineer/ })).not.toBeInTheDocument()
+    await user.click(typeButton(/^Expand Person subtypes$/))
+    expect(typeButton(/^Engineer/)).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('applies the clicked visibility to a shift range of sibling subtypes', async () => {
+    const user = userEvent.setup()
+    render(<LegendHarness />)
+    await user.click(typeButton(/^Engineer/))
+    await user.keyboard('{Shift>}')
+    await user.click(typeButton(/^Manager/))
+    await user.keyboard('{/Shift}')
+    expect(typeButton(/^Engineer/)).toHaveAttribute('aria-pressed', 'false')
+    expect(typeButton(/^Manager/)).toHaveAttribute('aria-pressed', 'false')
+    expect(typeButton(/^Organization/)).toHaveAttribute('aria-pressed', 'true')
+  })
+
   it('hides a type with its sub-types on a plain click', async () => {
     const user = userEvent.setup()
     render(<LegendHarness />)

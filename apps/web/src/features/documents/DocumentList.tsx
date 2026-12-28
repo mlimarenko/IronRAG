@@ -37,6 +37,7 @@ type Props = {
   list: ReturnType<typeof useDocumentsListController>
   locale: Locale
   onColumnPreferencesChange: (next: TableColumnPreferences) => void
+  onOpenDocument: (document: DocumentItem) => void
   url: ReturnType<typeof useDocumentsPageUrlState>
 }
 
@@ -82,10 +83,11 @@ export function DocumentList({
   list,
   locale,
   onColumnPreferencesChange,
+  onOpenDocument,
   url,
 }: Readonly<Props>) {
   const { t } = useTranslation()
-  const selectDoc = documents.selectDoc
+  const selectDoc = onOpenDocument
   const [deleteSelection, setDeleteSelection] = useState<ReadonlySet<string> | null>(null)
   const selectionBar = useCallback(
     (bar: HTMLDivElement | null) => () => {

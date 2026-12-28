@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -95,11 +95,24 @@ function buildDocument(overrides: Partial<DocumentItem> = {}): DocumentItem {
   }
 }
 
+function stubNavigation() {
+  return {
+    previous: { status: 'unavailable' as const },
+    next: { status: 'unavailable' as const },
+    pending: null,
+    error: null,
+    goToPrevious: vi.fn(),
+    goToNext: vi.fn(),
+    cancelPending: vi.fn(),
+  }
+}
+
 function stubDocuments(overrides: Record<string, unknown> = {}) {
   return {
     activateListPollGrace: vi.fn(),
     clearSelectedDoc: vi.fn(),
     debouncedSearch: '',
+    documentNavigation: stubNavigation(),
     errorMessage: (_error: unknown, fallback: string) => fallback,
     fetchSelectedDetail: vi.fn(async () => {}),
     filteredTotal: null as number | null,
@@ -377,6 +390,67 @@ describe('DocumentsPage web ingest tab', () => {
     renderPage('/documents?tab=web')
     expect(screen.getByRole('tab', { name: 'Web Ingest' })).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByText('web panel canWrite=true')).toBeInTheDocument()
+  })
+})
+
+describe('DocumentsPage inspector row focus', () => {
+  beforeEach(() => {
+    mocks.app.activeLibrary = buildLibrary()
+    mocks.app.libraries = [buildLibrary()]
+  })
+
+  it('returns focus to the row of the selected document when the inspector closes', async () => {
+    const selected = buildDocument({ id: 'doc-2', fileName: 'second.txt' })
+    mocks.documents = stubDocuments({
+      filteredTotal: 2,
+      items: [buildDocument(), selected],
+      selectedDoc: selected,
+      selectedDocumentId: selected.id,
+    })
+    renderPage()
+
+    const row = screen.getByRole('row', { name: /second\.txt/ })
+    const opener = row.querySelector<HTMLButtonElement>('[data-slot="row-opener"]')
+    expect(opener).not.toBeNull()
+    expect(screen.getByRole('dialog', { name: 'Document inspector' })).toBeInTheDocument()
+
+    await userEvent.setup().keyboard('{Escape}')
+    expect(opener).toHaveFocus()
+    expect(mocks.documents.clearSelectedDoc).toHaveBeenCalledOnce()
+  })
+
+  it('asks before replacing a dirty hint draft when a row is chosen', async () => {
+    const user = userEvent.setup()
+    const first = {
+      ...buildDocument({ id: 'doc-1', fileName: 'first.txt' }),
+      hintBase: { revisionId: 'revision-1', documentHint: 'old' },
+    }
+    const second = buildDocument({ id: 'doc-2', fileName: 'second.txt' })
+    mocks.documents = stubDocuments({
+      filteredTotal: 2,
+      items: [first, second],
+      selectedDoc: first,
+      selectedDocumentId: first.id,
+    })
+    renderPage()
+    await user.click(screen.getByRole('button', { name: 'Edit hint' }))
+    const draft = screen.getByRole('textbox', { name: /Assistant hint/ })
+    await user.type(draft, ' draft')
+    const opener = screen
+      .getByRole('row', { name: /second\.txt/ })
+      .querySelector<HTMLButtonElement>('[data-slot="row-opener"]')!
+    await user.click(opener)
+
+    let dialog = screen.getByRole('dialog', { name: 'Unsaved changes' })
+    expect(mocks.documents.selectDoc).not.toHaveBeenCalled()
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(mocks.documents.selectDoc).not.toHaveBeenCalled()
+    expect(screen.getByRole('textbox', { name: /Assistant hint/ })).toHaveValue('old draft')
+
+    await user.click(opener)
+    dialog = screen.getByRole('dialog', { name: 'Unsaved changes' })
+    await user.click(within(dialog).getByRole('button', { name: 'Close without saving' }))
+    expect(mocks.documents.selectDoc).toHaveBeenCalledExactlyOnceWith(second)
   })
 })
 

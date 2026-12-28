@@ -26,9 +26,8 @@ use crate::{
 };
 
 use self::identifiers::{
-    extract_code_identifier_candidates, extract_config_key_candidates,
-    extract_environment_variable_candidates, extract_error_code_candidates,
-    extract_version_candidates,
+    code_identifiers, extract_code_identifier_candidates, extract_config_key_candidates,
+    extract_environment_variable_candidates, extract_version_candidates,
 };
 
 use self::literals::{
@@ -131,16 +130,24 @@ impl TechnicalFactService {
                 preferred_block_text(block.block_kind, &block.text, &block.normalized_text);
             candidates.extend(extract_config_key_candidates(block, &block_text));
             let lines = logical_lines(&block_text);
+            if lines.is_empty() {
+                continue;
+            }
+            ensure_not_cancelled(cancellation_token)?;
+            let identifiers = code_identifiers(block);
             for line in &lines {
                 ensure_not_cancelled(cancellation_token)?;
                 candidates.extend(extract_parameter_candidates(block, line));
                 match block.block_kind {
                     StructuredBlockKind::CodeBlock => {
-                        candidates.extend(extract_code_identifier_candidates(block, line));
+                        candidates.extend(extract_code_identifier_candidates(
+                            block,
+                            line,
+                            &identifiers,
+                        ));
                         candidates.extend(extract_environment_variable_candidates(block, line));
                         candidates.extend(extract_url_candidates(block, line));
                         candidates.extend(extract_version_candidates(block, line));
-                        candidates.extend(extract_error_code_candidates(block, line));
                     }
                     StructuredBlockKind::EndpointBlock => {
                         // Endpoint specs: full HTTP surface extraction.
@@ -171,16 +178,11 @@ impl TechnicalFactService {
                         candidates.extend(extract_url_candidates(block, line));
                         candidates.extend(extract_environment_variable_candidates(block, line));
                         candidates.extend(extract_version_candidates(block, line));
-                        candidates.extend(extract_error_code_candidates(block, line));
                     }
                     _ => {
-                        // Paragraphs and other prose: URLs, versions, error
-                        // codes, protocols, env vars ($DATABASE_URL in docs).
-                        // No code identifiers or config keys — those are too
-                        // noisy on narrative text.
+                        // Code identifiers and config keys are too noisy in prose.
                         candidates.extend(extract_url_candidates(block, line));
                         candidates.extend(extract_version_candidates(block, line));
-                        candidates.extend(extract_error_code_candidates(block, line));
                         candidates.extend(extract_protocol_candidates(block, line));
                         candidates.extend(extract_port_candidates(block, line));
                         candidates.extend(extract_environment_variable_candidates(block, line));
@@ -363,12 +365,7 @@ fn table_row_has_formal_technical_signal(pairs: &[(String, String)]) -> bool {
 }
 
 fn logical_lines(block_text: &str) -> Vec<String> {
-    block_text
-        .lines()
-        .map(collapse_literal_whitespace)
-        .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
-        .collect()
+    block_text.lines().map(collapse_literal_whitespace).filter(|line| !line.is_empty()).collect()
 }
 
 fn finalize_candidates(

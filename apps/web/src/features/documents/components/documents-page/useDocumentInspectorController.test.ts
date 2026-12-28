@@ -78,6 +78,7 @@ function renderController(
   queryClient = new QueryClient(),
   selectedDocument = document,
   loadFirstPage = async (): Promise<void> => {},
+  onClose = () => undefined,
 ) {
   function Wrapper({ children }: Readonly<{ children: ReactNode }>) {
     return createElement(QueryClientProvider, { client: queryClient }, children)
@@ -91,7 +92,7 @@ function renderController(
           error instanceof Error ? error.message : fallback,
         fetchSelectedDetail: async () => undefined,
         loadFirstPage,
-        onClose: () => undefined,
+        onClose,
         section: 'pipeline',
         t: ((key: string) => key) as never,
       }),
@@ -127,6 +128,50 @@ it('keeps a document busy across inspector remounts until its replacement settle
       expect(await second.result.current.replace(file, 'second-key')).toBe(true)
     })
     expect(mocks.replace).toHaveBeenCalledTimes(2)
+  } finally {
+    second.unmount()
+    client.clear()
+  }
+})
+
+it('ignores an unmounted session result and keeps duplicate command protection after remount', async () => {
+  vi.clearAllMocks()
+  const client = new QueryClient()
+  const firstClose = vi.fn()
+  let resolveFirst!: () => void
+  mocks.remove.mockReturnValueOnce(
+    new Promise<void>((resolve) => {
+      resolveFirst = resolve
+    }),
+  )
+  const first = renderController(client, document, undefined, firstClose)
+  let pending!: Promise<void>
+  act(() => {
+    pending = first.result.current.remove('first-key')
+  })
+  first.unmount()
+  const secondClose = vi.fn()
+  const second = renderController(client, document, undefined, secondClose)
+  try {
+    await act(async () => {
+      await second.result.current.remove('duplicate-key')
+    })
+    expect(mocks.remove).toHaveBeenCalledTimes(1)
+    expect(firstClose).not.toHaveBeenCalled()
+    expect(secondClose).not.toHaveBeenCalled()
+    await act(async () => {
+      resolveFirst()
+      await pending
+    })
+    expect(firstClose).not.toHaveBeenCalled()
+    expect(secondClose).not.toHaveBeenCalled()
+    expect(second.result.current.operationErrors).toEqual({})
+    mocks.remove.mockResolvedValueOnce(undefined)
+    await act(async () => {
+      await second.result.current.remove('next-key')
+    })
+    expect(mocks.remove).toHaveBeenCalledTimes(2)
+    expect(secondClose).toHaveBeenCalledOnce()
   } finally {
     second.unmount()
     client.clear()

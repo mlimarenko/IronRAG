@@ -26,6 +26,8 @@ pub struct ResolvedRuntimeBinding {
     pub provider_catalog_id: Uuid,
     pub provider_kind: String,
     pub provider_base_url: Option<String>,
+    /// Original vector space endpoint when a transparent gateway carries the request.
+    pub embedding_origin: Option<Option<String>>,
     pub provider_api_style: String,
     pub account_id: Uuid,
     pub api_key: Option<String>,
@@ -165,7 +167,7 @@ impl ResolvedRuntimeBinding {
     pub fn embedding_execution_profile_key(&self) -> String {
         embedding_execution_profile_key_for(
             &self.provider_kind,
-            self.provider_base_url.as_deref(),
+            self.embedding_origin.as_ref().unwrap_or(&self.provider_base_url).as_deref(),
             &self.provider_api_style,
             &self.extra_parameters_json,
             &self.model_name,

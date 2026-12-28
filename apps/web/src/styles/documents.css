@@ -129,6 +129,16 @@ button.cost-strip__item:is(:hover, :active) {
   font-size: 1.25rem;
   letter-spacing: -0.02em;
 }
+.inspector-document-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 0;
+}
+.inspector-document-navigation__error {
+  flex-basis: 100%;
+  margin: 0;
+}
 .failure-card {
   --notice-color: var(--failed);
   --notice-background: var(--failed-bg);

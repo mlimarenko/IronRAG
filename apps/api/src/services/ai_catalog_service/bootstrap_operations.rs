@@ -267,6 +267,10 @@ impl AiCatalogService {
     /// state and base URL remain unchanged. Returns the number of created or
     /// updated rows.
     pub async fn ensure_env_ai_accounts(&self, state: &AppState) -> Result<usize, ApiError> {
+        if state.inference_gateway.is_some() {
+            tracing::info!("inference gateway configured; skipping direct provider account sync");
+            return Ok(0);
+        }
         let Some(configured_ai) = bootstrap_ai_setup_for_operation(state) else {
             return Ok(0);
         };
@@ -396,6 +400,7 @@ impl AiCatalogService {
         state: &AppState,
         command: ApplyBootstrapAiSetupCommand,
     ) -> Result<(), ApiError> {
+        super::provider_access::require_direct_provider_access(state)?;
         let providers = self.list_provider_catalog(state).await?;
         let models = self.list_model_catalog(state, None).await?;
         let binding_inputs =

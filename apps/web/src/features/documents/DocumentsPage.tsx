@@ -8,9 +8,9 @@ import type { TableColumnPreferences } from '@/shared/data-grid'
 import { useApp } from '@/shared/contexts/app-context'
 import { uploadStateLabel } from '@/shared/lib/enumLabels'
 import { Badge, PageHeader, ScreenState, Tabs } from '@/shared/ui'
-import type { Library, Locale, Workspace } from '@/shared/types'
+import type { DocumentItem, Library, Locale, Workspace } from '@/shared/types'
 
-import { DocumentInspector } from './DocumentInspector'
+import { DocumentInspector, type DocumentSelectionGuard } from './DocumentInspector'
 import { DocumentList } from './DocumentList'
 import { UploadDialog } from './UploadDialog'
 import { WebIngestPanel } from './WebIngestPanel'
@@ -111,6 +111,7 @@ function DocumentsTabContent({
   locale,
   onColumnPreferencesChange,
   onDocuments,
+  onOpenDocument,
   uploadReady,
   url,
   web,
@@ -128,6 +129,7 @@ function DocumentsTabContent({
   locale: Locale
   onColumnPreferencesChange: (next: TableColumnPreferences) => void
   onDocuments: boolean
+  onOpenDocument: (document: DocumentItem) => void
   uploadReady: boolean
   url: ReturnType<typeof useDocumentsPageUrlState>
   web: ReturnType<typeof useWebIngestController>
@@ -149,6 +151,7 @@ function DocumentsTabContent({
             list={list}
             locale={locale}
             onColumnPreferencesChange={onColumnPreferencesChange}
+            onOpenDocument={onOpenDocument}
             url={url}
           />
         </div>
@@ -183,8 +186,25 @@ function DocumentsLibraryPage({
   const { t } = useTranslation()
   const { can } = useCan()
   const canConfigure = can('ai.configure')
+  const pageRef = useRef<HTMLDivElement>(null)
   const refreshButton = useRef<HTMLButtonElement>(null)
+  const selectionGuardRef = useRef<DocumentSelectionGuard | null>(null)
   const fallbackFocus = useCallback(() => refreshButton.current, [])
+  const registerSelectionGuard = useCallback((guard: DocumentSelectionGuard | null) => {
+    selectionGuardRef.current = guard
+  }, [])
+  const focusDocumentRow = useCallback((documentId: string) => {
+    const page = pageRef.current
+    if (!page) return false
+    for (const row of page.querySelectorAll<HTMLElement>('[data-row-key]')) {
+      if (row.dataset.rowKey !== documentId) continue
+      const target = row.querySelector<HTMLElement>('[data-slot="row-opener"]') ?? row
+      if (target.hasAttribute('disabled')) return false
+      target.focus()
+      return true
+    }
+    return false
+  }, [])
   const tab = url.tab
   const documents = useDocumentsQueries({
     activeLibrary,
@@ -240,6 +260,18 @@ function DocumentsLibraryPage({
     snapshotAt: documents.snapshotAt,
     t,
   })
+  const selectDoc = documents.selectDoc
+  const selectedDocumentId = documents.selectedDoc?.id ?? null
+  const openDocument = useCallback(
+    (document: DocumentItem) => {
+      if (document.id === selectedDocumentId) return
+      const proceed = () => selectDoc(document)
+      const guard = selectionGuardRef.current
+      if (guard) guard(proceed)
+      else proceed()
+    },
+    [selectDoc, selectedDocumentId],
+  )
   const canUpload = can('content.upload')
   const canIngest = can('content.ingest')
   const onDocuments = tab === 'documents'
@@ -270,7 +302,7 @@ function DocumentsLibraryPage({
     .join(' ')
 
   return (
-    <div className={pageClass} {...(uploadReady ? uploads.dropTargetProps : {})}>
+    <div ref={pageRef} className={pageClass} {...(uploadReady ? uploads.dropTargetProps : {})}>
       {uploadReady && uploads.dragOver && (
         <div className="drop-overlay">
           <FilePlus2 size={34} />
@@ -341,6 +373,7 @@ function DocumentsLibraryPage({
           locale={locale}
           onColumnPreferencesChange={onColumnPreferencesChange}
           onDocuments={onDocuments}
+          onOpenDocument={openDocument}
           uploadReady={uploadReady}
           url={url}
           web={web}
@@ -355,10 +388,13 @@ function DocumentsLibraryPage({
         errorMessage={documents.errorMessage}
         fallbackFocus={fallbackFocus}
         fetchSelectedDetail={documents.fetchSelectedDetail}
+        focusDocumentRow={focusDocumentRow}
         lifecycle={documents.inspectorLifecycle}
         loadFirstPage={documents.loadFirstPage}
         locale={locale}
+        navigation={documents.documentNavigation}
         onClose={documents.clearSelectedDoc}
+        registerSelectionGuard={registerSelectionGuard}
       />
       <UploadDialog controller={uploads} />
     </div>

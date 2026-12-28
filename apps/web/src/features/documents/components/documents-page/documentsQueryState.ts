@@ -55,6 +55,29 @@ export function useDebouncedSearch(searchQuery: string) {
  * that produced it. Nothing is synthesized: a page without a known or provable
  * cursor is absent from the list, and the arrows remain the honest path.
  */
+/**
+ * Whether the chain can name the cursor that starts `targetPage` without
+ * inventing one: either the page cursor is stored, or an earlier stored cursor
+ * proves it within one maximum-limit interval read.
+ */
+export function canProvePageCursor({
+  targetPage,
+  pageCursors,
+  pageSize,
+}: {
+  targetPage: number
+  pageCursors: PageCursorList
+  pageSize: number
+}): boolean {
+  if (targetPage < 1) return false
+  if (pageCursors[targetPage - 1] !== undefined) return true
+  let anchor = targetPage - 1
+  while (anchor >= 1 && pageCursors[anchor - 1] === undefined) anchor -= 1
+  if (anchor < 1) return false
+  const span = (targetPage - anchor) * pageSize
+  return span > 0 && span <= DOCUMENT_CURSOR_PAGE_LIMIT
+}
+
 export function directPageTargets({
   currentPage,
   pageCount,

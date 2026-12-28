@@ -759,6 +759,7 @@ export function DataTable<Row>({
               return (
                 <TableRow
                   key={key}
+                  data-row-key={key}
                   data-selected={selected || undefined}
                   data-activatable={activation ? true : undefined}
                   onClick={activation ? (event) => activateRow(event, row) : undefined}

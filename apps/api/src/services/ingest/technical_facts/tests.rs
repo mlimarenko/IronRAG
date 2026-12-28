@@ -660,13 +660,34 @@ fn extracts_code_identifiers_from_python_code_blocks() {
 }
 
 #[test]
+fn swift_identifiers_keep_their_block_and_quoted_names() {
+    let swift = make_test_block(
+        StructuredBlockKind::CodeBlock,
+        "class Loader {\n    func `load empty page`() {}\n}",
+        Some("swift"),
+    );
+    let block_id = swift.block_id;
+    let facts = extract_facts(vec![
+        swift,
+        make_test_block(StructuredBlockKind::CodeBlock, "// Loader", None),
+    ]);
+    let identifiers: Vec<_> = facts
+        .iter()
+        .filter(|fact| fact.fact_kind == TechnicalFactKind::CodeIdentifier)
+        .map(|fact| {
+            assert_eq!(fact.support_block_ids, [block_id]);
+            fact.display_value.as_str()
+        })
+        .collect();
+    assert_eq!(identifiers, ["Loader", "`load empty page`"]);
+}
+
+#[test]
 fn no_code_identifiers_from_unsupported_language() {
-    // Rust is not yet supported by tree-sitter in our pipeline.
-    // The heuristic fallback was removed — no guessing.
     let facts = extract_facts(vec![make_test_block(
         StructuredBlockKind::CodeBlock,
-        "fn build_router(state: AppState) -> Router {",
-        Some("rust"),
+        "fn build_router() {}",
+        Some("unsupported"),
     )]);
 
     let code_idents: Vec<_> =

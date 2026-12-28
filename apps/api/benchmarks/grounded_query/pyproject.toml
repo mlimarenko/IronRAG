@@ -7,4 +7,4 @@ dependencies = [
 ]
 
 [dependency-groups]
-coverage = ["coverage==7.18.0"]
+coverage = ["coverage==7.18.1"]

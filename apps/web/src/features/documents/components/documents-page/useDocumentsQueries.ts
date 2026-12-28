@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { TFunction } from 'i18next'
 
@@ -31,6 +31,7 @@ import {
 } from './documentsPageState'
 import {
   buildPaginationState,
+  canProvePageCursor,
   directPageTargets,
   DOCUMENT_CURSOR_PAGE_LIMIT,
   isInvalidCursorError,
@@ -83,6 +84,41 @@ export interface DocumentListQueryInput {
   indexing: DocumentIndexingFilter | undefined
   snapshotAt: string | null
   includeTotal?: boolean
+}
+
+export type DocumentNavigationDirection = 'previous' | 'next'
+
+export type DocumentNeighbor =
+  | { status: 'available'; document: DocumentItem | null }
+  | { status: 'loading' }
+  | { status: 'unavailable' }
+  | { status: 'error' }
+
+export interface DocumentNavigation {
+  previous: DocumentNeighbor
+  next: DocumentNeighbor
+  pending: DocumentNavigationDirection | null
+  error: string | null
+  goToPrevious: () => void
+  goToNext: () => void
+  cancelPending: () => void
+}
+
+type PendingNeighborNavigation = {
+  id: number
+  direction: DocumentNavigationDirection
+  originId: string
+  originPage: number
+  targetPage: number
+  scopeKey: string
+}
+
+type NeighborNavigationFailure = {
+  direction: DocumentNavigationDirection
+  originId: string
+  originPage: number
+  scopeKey: string
+  message: string
 }
 
 type DocumentListRequest = Parameters<typeof documentsApi.list>[0]
@@ -157,8 +193,21 @@ export function useDocumentsQueries({
   t,
   updateSearchParamState,
 }: UseDocumentsQueriesInput) {
+  const queryClient = useQueryClient()
   const activeLibraryId = activeLibrary?.id ?? null
-  const [selectedDocSnapshot, setSelectedDocSnapshot] = useState<DocumentItem | null>(null)
+  const [selectedDocSnapshot, setSelectedDocSnapshot] = useState<{
+    document: DocumentItem
+    fromId: string | null
+  } | null>(null)
+  // Keep the visible neighbor until the route commits. Dropping it on Escape
+  // would briefly remount the previous document from the deep-link cache.
+  if (selectedDocSnapshot && selectedDocSnapshot.fromId !== selectedDocumentId) {
+    setSelectedDocSnapshot(
+      selectedDocSnapshot.document.id === selectedDocumentId
+        ? { ...selectedDocSnapshot, fromId: selectedDocumentId }
+        : null,
+    )
+  }
   const [navigating, setNavigating] = useState(false)
   const [navigationFailure, setNavigationFailure] = useState<{
     cursors: PageCursorList
@@ -167,8 +216,12 @@ export function useDocumentsQueries({
     message: string
   } | null>(null)
   const [actualizeVersion, setActualizeVersion] = useState(0)
+  const [pendingNeighbor, setPendingNeighbor] = useState<PendingNeighborNavigation | null>(null)
+  const [neighborFailure, setNeighborFailure] = useState<NeighborNavigationFailure | null>(null)
   const navigationAbortRef = useRef<AbortController | null>(null)
   const navigationGenerationRef = useRef(0)
+  const neighborAbortRef = useRef<AbortController | null>(null)
+  const neighborSequenceRef = useRef(0)
   const previousTotalRef = useRef<number | null>(null)
   const debouncedSearch = useDebouncedSearch(searchQuery)
   const { cursorScopeKey, currentPage, pageCursors, setCursorPages } = useCursorPages({
@@ -185,9 +238,13 @@ export function useDocumentsQueries({
 
   const listQueryRefetchRef = useRef<(() => Promise<unknown>) | null>(null)
   const cursorScopeKeyRef = useRef(cursorScopeKey)
+  const selectedDocumentIdRef = useRef(selectedDocumentId)
+  const currentPageRef = useRef(currentPage)
   useEffect(() => {
     cursorScopeKeyRef.current = cursorScopeKey
-  }, [cursorScopeKey])
+    selectedDocumentIdRef.current = selectedDocumentId
+    currentPageRef.current = currentPage
+  }, [cursorScopeKey, currentPage, selectedDocumentId])
   /**
    * One generation owns one navigation. A newer request aborts the older
    * interval read and the older generation may no longer write page state.
@@ -201,6 +258,7 @@ export function useDocumentsQueries({
   const resetCursorChain = useCallback(() => {
     cancelPageNavigation()
     setNavigationFailure(null)
+    setNeighborFailure(null)
     setCursorPages({ cursors: [null], currentPage: 1 })
   }, [cancelPageNavigation, setCursorPages])
   const activeCursor = pageCursors[currentPage - 1] ?? null
@@ -272,6 +330,9 @@ export function useDocumentsQueries({
   useEffect(() => {
     navigationAbortRef.current?.abort()
     navigationAbortRef.current = null
+    neighborAbortRef.current?.abort()
+    neighborAbortRef.current = null
+    neighborSequenceRef.current += 1
   }, [cursorScopeKey])
   useEffect(() => {
     if (!isInvalidCursorError(listQuery.error, activeCursor)) return
@@ -421,7 +482,10 @@ export function useDocumentsQueries({
   // buckets client-side.
   const isSelectedOnPage =
     !!selectedDocumentId && items.some((doc) => doc.id === selectedDocumentId)
-  const needsSelectedFallback = !!activeLibraryId && !!selectedDocumentId && !isSelectedOnPage
+  const snapshotDocument =
+    selectedDocSnapshot?.fromId === selectedDocumentId ? selectedDocSnapshot.document : null
+  const needsSelectedFallback =
+    !!activeLibraryId && !!selectedDocumentId && !isSelectedOnPage && !snapshotDocument
   const selectedFallbackQuery = useQuery({
     ...queries.listContentDocumentsOptions({
       path: { libraryId: activeLibraryId ?? '' },
@@ -445,26 +509,35 @@ export function useDocumentsQueries({
   const selectedDoc = useMemo(() => {
     if (!selectedDocumentId) return null
     return (
-      items.find((doc) => doc.id === selectedDocumentId) ??
-      (selectedDocSnapshot?.id === selectedDocumentId ? selectedDocSnapshot : null) ??
-      selectedFallbackDoc
+      items.find((doc) => doc.id === selectedDocumentId) ?? snapshotDocument ?? selectedFallbackDoc
     )
-  }, [items, selectedDocSnapshot, selectedDocumentId, selectedFallbackDoc])
+  }, [items, snapshotDocument, selectedDocumentId, selectedFallbackDoc])
   const inspector = useInspectorQueries(selectedDoc)
 
   const selectDoc = useCallback(
-    (doc: DocumentItem, syncQuery = true) => {
-      if (syncQuery) updateSearchParamState({ documentId: doc.id })
-      setSelectedDocSnapshot(doc)
+    (doc: DocumentItem) => {
+      neighborSequenceRef.current += 1
+      neighborAbortRef.current?.abort()
+      neighborAbortRef.current = null
+      setPendingNeighbor(null)
+      setNeighborFailure(null)
+      updateSearchParamState({ documentId: doc.id })
+      setSelectedDocSnapshot({ document: doc, fromId: selectedDocumentId })
     },
-    [updateSearchParamState],
+    [selectedDocumentId, updateSearchParamState],
   )
+  // The next page can render its inspector before the router commits the new ID.
+  const inspectedDocumentId = selectedDoc?.id ?? selectedDocumentId
   const clearSelectedDoc = useCallback(() => {
-    setSelectedDocSnapshot((current) => (current?.id === selectedDocumentId ? null : current))
+    neighborSequenceRef.current += 1
+    neighborAbortRef.current?.abort()
+    neighborAbortRef.current = null
+    setPendingNeighbor(null)
+    setNeighborFailure(null)
     updateSearchParamState((params) =>
-      params.get('documentId') === selectedDocumentId ? { documentId: null } : {},
+      params.get('documentId') === inspectedDocumentId ? { documentId: null } : {},
     )
-  }, [selectedDocumentId, updateSearchParamState])
+  }, [inspectedDocumentId, updateSearchParamState])
   const errorMessage = useCallback(
     (error: unknown, fallback: string) =>
       documentEditConflict(error) === 'busy' ? t('documents.mutationConflict') : fallback,
@@ -534,11 +607,16 @@ export function useDocumentsQueries({
   )
 
   const navigateToPage = useCallback(
-    async (target: number) => {
-      if (!activeLibraryId || target < 1) return
-      if (pageCount != null && target > pageCount) return
+    async (target: number): Promise<boolean> => {
+      if (!activeLibraryId || target < 1) return false
+      if (pageCount != null && target > pageCount) return false
       const startPage = currentPage
-      if (target === startPage) return
+      if (target === startPage) return false
+      neighborSequenceRef.current += 1
+      neighborAbortRef.current?.abort()
+      neighborAbortRef.current = null
+      setPendingNeighbor(null)
+      setNeighborFailure(null)
       const generation = navigationGenerationRef.current + 1
       navigationGenerationRef.current = generation
       navigationAbortRef.current?.abort()
@@ -555,13 +633,13 @@ export function useDocumentsQueries({
           // concurrent inserts and deletions. Rebuild the suffix on the next visit.
           return { cursors: prev.cursors.slice(0, target), currentPage: target }
         })
-        return
+        return true
       }
       let anchor = target - 1
       while (anchor >= 1 && pageCursors[anchor - 1] === undefined) anchor -= 1
-      if (anchor < 1) return
+      if (anchor < 1) return false
       const span = (target - anchor) * pageSize
-      if (span <= 0 || span > DOCUMENT_CURSOR_PAGE_LIMIT) return
+      if (span <= 0 || span > DOCUMENT_CURSOR_PAGE_LIMIT) return false
 
       const controller = new AbortController()
       navigationAbortRef.current = controller
@@ -572,11 +650,12 @@ export function useDocumentsQueries({
           pageCursors[anchor - 1] ?? null,
           controller.signal,
         )
-        if (controller.signal.aborted || navigationGenerationRef.current !== generation) return
-        if (cursorScopeKeyRef.current !== cursorScopeKey) return
+        if (controller.signal.aborted || navigationGenerationRef.current !== generation)
+          return false
+        if (cursorScopeKeyRef.current !== cursorScopeKey) return false
         switch (result.kind) {
           case 'aborted':
-            return
+            return false
           case 'cursor':
             setCursorPages((prev) => {
               if (navigationGenerationRef.current !== generation) return prev
@@ -585,7 +664,7 @@ export function useDocumentsQueries({
               cursors[target - 1] = result.cursor
               return { cursors, currentPage: target }
             })
-            return
+            return true
           case 'invalid-cursor':
           case 'end':
             // A cursor the server rejects, or an interval with no continuation,
@@ -594,7 +673,7 @@ export function useDocumentsQueries({
             // cannot prove.
             resetCursorChain()
             setActualizeVersion((value) => value + 1)
-            return
+            return false
           case 'failed':
             setNavigationFailure({
               cursors: pageCursors,
@@ -602,7 +681,7 @@ export function useDocumentsQueries({
               target,
               message: t('documents.paginationFailed'),
             })
-            return
+            return false
         }
       } finally {
         if (navigationGenerationRef.current === generation) {
@@ -650,8 +729,8 @@ export function useDocumentsQueries({
    * the response for the page in view supplied a real continuation for this
    * exact composition.
    */
-  const hasConfirmedNext =
-    !listQuery.isPlaceholderData && (listQuery.data?.nextCursor ?? null) != null
+  const nextCursor = listQuery.data?.nextCursor ?? null
+  const hasConfirmedNext = !listQuery.isPlaceholderData && nextCursor != null
   const canGoNext =
     !navigating && hasConfirmedNext && (pageCount == null || currentPage < pageCount)
   const pageTargets = directPageTargets({
@@ -678,14 +757,247 @@ export function useDocumentsQueries({
     retryPagination: retryPageNavigation,
   }
 
+  const activePendingNeighbor =
+    pendingNeighbor &&
+    pendingNeighbor.originId === selectedDocumentId &&
+    pendingNeighbor.scopeKey === cursorScopeKey &&
+    (currentPage === pendingNeighbor.originPage || currentPage === pendingNeighbor.targetPage)
+      ? pendingNeighbor
+      : null
+  const selectedPageIndex = selectedDoc ? items.findIndex((item) => item.id === selectedDoc.id) : -1
+  const activeNeighborFailure =
+    neighborFailure &&
+    neighborFailure.originId === selectedDocumentId &&
+    neighborFailure.originPage === currentPage &&
+    neighborFailure.scopeKey === cursorScopeKey &&
+    selectedPageIndex >= 0
+      ? neighborFailure
+      : null
+  const isScopePending =
+    searchQuery !== debouncedSearch ||
+    pinningSnapshot ||
+    listQuery.isPlaceholderData ||
+    scopePending
+  const neighborsReady = !isScopePending && !navigating && !listQuery.isError
+
+  const neighborFor = (direction: DocumentNavigationDirection): DocumentNeighbor => {
+    if (activePendingNeighbor?.direction === direction) return { status: 'loading' }
+    if (activeNeighborFailure?.direction === direction) return { status: 'error' }
+    if (!neighborsReady) {
+      return {
+        status:
+          isScopePending || navigating || listQuery.isPlaceholderData ? 'loading' : 'unavailable',
+      }
+    }
+    if (!selectedDoc || selectedPageIndex < 0) return { status: 'unavailable' }
+    if (direction === 'previous') {
+      if (selectedPageIndex > 0) {
+        return { status: 'available', document: items[selectedPageIndex - 1] ?? null }
+      }
+      if (
+        currentPage > 1 &&
+        canProvePageCursor({ targetPage: currentPage - 1, pageCursors, pageSize })
+      ) {
+        return { status: 'available', document: null }
+      }
+      return { status: 'unavailable' }
+    }
+    if (selectedPageIndex < items.length - 1) {
+      return { status: 'available', document: items[selectedPageIndex + 1] ?? null }
+    }
+    if (hasConfirmedNext && (pageCount == null || currentPage < pageCount)) {
+      return { status: 'available', document: null }
+    }
+    return { status: 'unavailable' }
+  }
+
+  const previousNeighbor = neighborFor('previous')
+  const nextNeighbor = neighborFor('next')
+
+  const navigateAdjacent = useCallback(
+    (direction: DocumentNavigationDirection) => {
+      if (!activeLibraryId || !selectedDocumentId || activePendingNeighbor) return
+      const neighbor = direction === 'previous' ? previousNeighbor : nextNeighbor
+      if (neighbor.status !== 'available' && neighbor.status !== 'error') return
+      if (neighbor.status === 'available' && neighbor.document) {
+        selectDoc(neighbor.document)
+        return
+      }
+      const targetPage = direction === 'next' ? currentPage + 1 : currentPage - 1
+      const originId = selectedDocumentId
+      const originPage = currentPage
+      const scopeKey = cursorScopeKey
+      const requestId = neighborSequenceRef.current + 1
+      neighborSequenceRef.current = requestId
+      neighborAbortRef.current?.abort()
+      const controller = new AbortController()
+      neighborAbortRef.current = controller
+      setNeighborFailure(null)
+      setPendingNeighbor({
+        id: requestId,
+        direction,
+        originId,
+        originPage,
+        targetPage,
+        scopeKey,
+      })
+
+      const stale = () =>
+        neighborSequenceRef.current !== requestId ||
+        cursorScopeKeyRef.current !== scopeKey ||
+        selectedDocumentIdRef.current !== originId ||
+        currentPageRef.current !== originPage
+      const clearPending = () => {
+        if (neighborAbortRef.current === controller) neighborAbortRef.current = null
+        setPendingNeighbor((current) => (current?.id === requestId ? null : current))
+      }
+      const fail = (message: string) => {
+        if (neighborSequenceRef.current !== requestId) return
+        neighborSequenceRef.current += 1
+        clearPending()
+        setNeighborFailure({ direction, originId, originPage, scopeKey, message })
+      }
+
+      void (async () => {
+        try {
+          let targetCursor: string | null
+          let anchorPage: number | null = null
+          if (direction === 'next') {
+            if (!nextCursor) {
+              fail(t('documents.adjacentDocumentFailed'))
+              return
+            }
+            targetCursor = nextCursor
+          } else {
+            const stored = pageCursors[targetPage - 1]
+            if (stored !== undefined) {
+              targetCursor = stored
+            } else {
+              let anchor = targetPage - 1
+              while (anchor >= 1 && pageCursors[anchor - 1] === undefined) anchor -= 1
+              if (anchor < 1) {
+                fail(t('documents.adjacentDocumentFailed'))
+                return
+              }
+              const span = (targetPage - anchor) * pageSize
+              if (span <= 0 || span > DOCUMENT_CURSOR_PAGE_LIMIT) {
+                fail(t('documents.adjacentDocumentFailed'))
+                return
+              }
+              const result = await fetchSpanCursor(
+                span,
+                pageCursors[anchor - 1] ?? null,
+                controller.signal,
+              )
+              if (stale()) {
+                clearPending()
+                return
+              }
+              if (result.kind !== 'cursor') {
+                fail(t('documents.adjacentDocumentFailed'))
+                return
+              }
+              targetCursor = result.cursor
+              anchorPage = anchor
+            }
+          }
+
+          const page = await queryClient.fetchQuery(
+            queries.listContentDocumentsOptions({
+              path: { libraryId: activeLibraryId },
+              query: buildDocumentListQuery({
+                cursor: targetCursor,
+                pageSize,
+                sortValue,
+                derivation,
+                columnFilters,
+                indexing,
+                snapshotAt,
+              }),
+            }),
+          )
+          if (stale()) {
+            clearPending()
+            return
+          }
+          const targetItems = (page.items ?? []).map((raw) =>
+            mapListItem(raw, t, page.costRollupFreshness),
+          )
+          const target = direction === 'next' ? targetItems[0] : targetItems[targetItems.length - 1]
+          if (!target) {
+            fail(t('documents.adjacentDocumentFailed'))
+            return
+          }
+          if (neighborSequenceRef.current === requestId) {
+            neighborSequenceRef.current += 1
+          }
+          if (neighborAbortRef.current === controller) neighborAbortRef.current = null
+          setCursorPages((prev) => {
+            if (prev.currentPage !== originPage) return prev
+            const cursors =
+              anchorPage != null
+                ? prev.cursors.slice(0, anchorPage)
+                : prev.cursors.slice(0, targetPage)
+            cursors[targetPage - 1] = targetCursor
+            return { cursors, currentPage: targetPage }
+          })
+          selectDoc(target)
+        } catch (error) {
+          if (stale()) {
+            clearPending()
+            return
+          }
+          fail(errorMessage(error, t('documents.adjacentDocumentFailed')))
+        }
+      })()
+    },
+    [
+      activeLibraryId,
+      activePendingNeighbor,
+      columnFilters,
+      cursorScopeKey,
+      currentPage,
+      derivation,
+      errorMessage,
+      fetchSpanCursor,
+      indexing,
+      nextCursor,
+      nextNeighbor,
+      pageCursors,
+      pageSize,
+      previousNeighbor,
+      queryClient,
+      selectDoc,
+      selectedDocumentId,
+      setCursorPages,
+      snapshotAt,
+      sortValue,
+      t,
+    ],
+  )
+  const goToPreviousDocument = useCallback(() => navigateAdjacent('previous'), [navigateAdjacent])
+  const goToNextDocument = useCallback(() => navigateAdjacent('next'), [navigateAdjacent])
+  const cancelPendingNeighbor = useCallback(() => {
+    neighborSequenceRef.current += 1
+    neighborAbortRef.current?.abort()
+    neighborAbortRef.current = null
+    setPendingNeighbor(null)
+  }, [])
+  const documentNavigation: DocumentNavigation = {
+    previous: previousNeighbor,
+    next: nextNeighbor,
+    pending: activePendingNeighbor?.direction ?? null,
+    error: activeNeighborFailure?.message ?? null,
+    goToPrevious: goToPreviousDocument,
+    goToNext: goToNextDocument,
+    cancelPending: cancelPendingNeighbor,
+  }
+
   return {
     snapshotAt: listQuery.data?.snapshotAt ?? snapshotAt,
     costReconciling,
-    isScopePending:
-      searchQuery !== debouncedSearch ||
-      pinningSnapshot ||
-      listQuery.isPlaceholderData ||
-      scopePending,
+    documentNavigation,
+    isScopePending,
     activateListPollGrace,
     clearSelectedDoc,
     debouncedSearch,
